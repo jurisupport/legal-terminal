@@ -97,6 +97,14 @@
   accent-color: var(--accent);
 }
 
+.case-sidebar-filter-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
 .case-sidebar-filter button {
   padding: 4px;
 }

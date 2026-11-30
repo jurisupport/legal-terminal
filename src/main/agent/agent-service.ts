@@ -170,6 +170,7 @@ interface AgentSession {
   remoteRestoring?: boolean
   remoteRestoreTimer?: NodeJS.Timeout
   remoteReplay?: boolean
+  remoteHistoricalRestore?: boolean
   detached?: boolean
   lastStatus?: AgentStatus
   authProcess?: ChildProcessWithoutNullStreams
@@ -513,6 +514,7 @@ function restoreRemoteSession(session: AgentSession, retryDelay = 3000): void {
       const running = new AbortController()
       session.running = running
       session.remoteReplay = true
+      session.remoteHistoricalRestore = !info.running
       session.remoteRestoring = false
       // Hydration includes this turn already; restore its saved baseline before replay.
       await session.usageHydration
@@ -548,7 +550,10 @@ function restoreRemoteSession(session: AgentSession, retryDelay = 3000): void {
         if (!session.detached) {
           finishClaudeTasks(session, running.signal.aborted)
           if (!failed && session.lastStatus !== 'error') emitCurrentSessionStatus(session)
+          session.remoteHistoricalRestore = false
           startNextQueuedMessage(session)
+        } else {
+          session.remoteHistoricalRestore = false
         }
       })
     } catch (error) {
@@ -1560,7 +1565,12 @@ function requestUserDialog(
 }
 
 function emit(session: AgentSession, event: AgentEvent): void {
-  if (event.type === 'status') session.lastStatus = event.status
+  if (event.type === 'status') {
+    session.lastStatus = event.status
+    if (session.remoteReplay || session.remoteHistoricalRestore) {
+      event = { ...event, replay: true }
+    }
+  }
   if (session.managedSecrets?.size) event = redactManagedSecrets(event, session.managedSecrets)
   if (event.type === 'tool:start' && managedToolName(event.name)) {
     session.managedToolIds ??= new Map()
@@ -4408,6 +4418,7 @@ async function runAntigravityMessage(
       if (restoring?.running && !restoring.hasTurnInput) {
         emitProcessEvent(session, 'remote-connection', '원격 연결됨', '첫 요청을 전송하는 중입니다. 응답 없이 계속 대기하면 작업을 중지한 뒤 다시 보내 주세요.', 'completed')
       }
+      if (restoring?.running && session.lastStatus !== 'error') emitCurrentSessionStatus(session)
     })
     try {
       await runRemoteAntigravityTurn(proc, restoring ? undefined : prompt, running.signal, onEvent)

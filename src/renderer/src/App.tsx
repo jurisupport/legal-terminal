@@ -444,7 +444,7 @@ interface TermTab {
 
 type WorkTabKind = 'doc' | 'terminal'
 type WorkTabKey = `${WorkTabKind}:${string}`
-type TermRunStatus = 'idle' | 'working' | 'done' | 'question'
+type TermRunStatus = 'idle' | 'working' | 'done' | 'question' | 'error'
 type TermDisplayStatus = TermRunStatus | 'doneWithoutReply'
 
 const docSide = (tab?: DocTab): DockSide => tab?.side ?? 'left'
@@ -910,7 +910,11 @@ const describeTermStatus = (term: TermTab | undefined, status?: TermDisplayStatu
         ? agent
           ? 'Agent 확인 대기'
           : `${terminalLabel} 질문 대기`
-        : status === 'done' || status === 'doneWithoutReply'
+        : status === 'error'
+          ? agent
+            ? 'Agent 오류'
+            : `${terminalLabel} 오류`
+          : status === 'done' || status === 'doneWithoutReply'
           ? agent
             ? 'Agent 완료'
             : `${terminalLabel} 완료`
@@ -1793,16 +1797,42 @@ export default function App(): JSX.Element {
     const term = termTabsRef.current.find((item) => item.id === id)
     const tab = term && sharedUiCase(caseIdForTerm(term))
     const activityId = term && sharedUiActivityId(term)
-    const activity = tab && activityId ? sharedUiActivitiesRef.current.get(tab.id)?.[activityId] : undefined
-    if (tab && activity?.attention) sharedUiSendRef.current(tab, {
-      id: newId(), type: 'ack', caseKey: sharedUiCaseKey(tab), agentId: activityId!, runId: activity.runId, sequence: activity.sequence
-    })
+    const caseActivities = tab ? sharedUiActivitiesRef.current.get(tab.id) : undefined
+    const activity = activityId ? caseActivities?.[activityId] : undefined
+    if (tab && activity?.attention) {
+      sharedUiSendRef.current(tab, {
+        id: newId(), type: 'ack', caseKey: sharedUiCaseKey(tab), agentId: activityId!, runId: activity.runId, sequence: activity.sequence
+      })
+      sharedUiActivitiesRef.current.set(tab.id, { ...caseActivities, [activityId!]: { ...activity, attention: false } })
+    }
   }
   const clearSharedTermActivity = (term: TermTab): void => {
     const tab = sharedUiCase(caseIdForTerm(term))
+    const activityId = sharedUiActivityId(term)
     const run = sharedUiRunsRef.current.get(term.id)
-    if (tab && run) sharedUiSendRef.current(tab, { id: newId(), type: 'activity', caseKey: sharedUiCaseKey(tab),
-      agentId: sharedUiActivityId(term), runId: run.runId, sequence: ++run.sequence, status: 'idle', attention: false, start: false })
+    const existing = tab ? sharedUiActivitiesRef.current.get(tab.id)?.[activityId] : undefined
+    const target = run
+      ? { runId: run.runId, sequence: ++run.sequence }
+      : existing && (existing.attention || existing.status !== 'idle')
+        ? { runId: existing.runId, sequence: existing.sequence + 1 }
+        : undefined
+    if (tab && target) {
+      sharedUiSendRef.current(tab, {
+        id: newId(), type: 'activity', caseKey: sharedUiCaseKey(tab),
+        agentId: activityId, runId: target.runId, sequence: target.sequence,
+        status: 'idle', attention: false, start: false
+      })
+      const current = sharedUiActivitiesRef.current.get(tab.id)
+      if (current && Object.hasOwn(current, activityId)) {
+        const nextCase = { ...current }
+        delete nextCase[activityId]
+        const nextMap = new Map(sharedUiActivitiesRef.current)
+        nextMap.set(tab.id, nextCase)
+        sharedUiActivitiesRef.current = nextMap
+        setSharedUiActivities(nextMap)
+      }
+    }
+    if (tab) sharedUiOpenAgentsRef.current.get(tab.id)?.delete(term.id)
     sharedUiRunsRef.current.delete(term.id)
   }
   const automaticCasesLoadingRef = useRef(false)
@@ -4203,13 +4233,20 @@ export default function App(): JSX.Element {
   // 창 포커스 중 → 앱 내 알림음 + 토스트. 비포커스 → OS 네이티브 알림(소리·집중 모드는 OS가 결정) + 독 주목.
   const onTermStatus = (id: string, status: TermRunStatus, detail?: string, hasReply = true): void => {
     const previousStatus = termStatusRef.current.get(id)
-    // 같은 렌더 사이에 done → idle이 도착해도 최신 완료 상태를 유지한다.
+    // 같은 렌더 사이에 done/error → idle이 도착해도 최신 완료·오류 상태를 유지한다.
     const wasDone = previousStatus === 'done' || previousStatus === 'doneWithoutReply'
-    const nextStatus = wasDone && (status === 'idle' || status === 'done') ? previousStatus
-      : status === 'done' && !hasReply ? 'doneWithoutReply' : status
+    const wasTerminal = wasDone || previousStatus === 'error'
+    const nextStatus =
+      (wasTerminal && status === 'idle') || (wasDone && status === 'done') || (previousStatus === 'error' && status === 'error')
+        ? previousStatus
+        : status === 'done' && !hasReply ? 'doneWithoutReply' : status
     const term = termTabsRef.current.find((item) => item.id === id)
-    const notice = status === 'done' || status === 'question'
-      ? { title: notificationTitle(term), body: detail?.trim().slice(0, 4096) || notificationBody(status) }
+    const urgency: 'done' | 'question' = status === 'done' ? 'done' : 'question'
+    const notice = status === 'done' || status === 'question' || status === 'error'
+      ? {
+          title: notificationTitle(term),
+          body: detail?.trim().slice(0, 4096) || (status === 'error' ? '작업 중 오류가 발생했습니다' : notificationBody(status))
+        }
       : undefined
     const sharedCase = term ? sharedUiCase(caseIdForTerm(term)) : undefined
     const activityId = term ? sharedUiActivityId(term) : id
@@ -4220,10 +4257,11 @@ export default function App(): JSX.Element {
       sharedUiRunsRef.current.set(id, run)
     }
     if (sharedCase && run && (start || previousStatus !== nextStatus)) {
-      const attention = (status === 'done' || status === 'question') &&
+      const sharedStatus: SharedUiActivity['status'] = status === 'error' ? 'done' : status
+      const attention = (status === 'done' || status === 'question' || status === 'error') &&
         !(isTermVisibleInCurrentWorkspace(id) && document.hasFocus())
       const expectedRunId = sharedUiActivitiesRef.current.get(sharedCase.id)?.[activityId]?.runId ?? null
-      const activity = { runId: run.runId, sequence: ++run.sequence, status, attention,
+      const activity = { runId: run.runId, sequence: ++run.sequence, status: sharedStatus, attention,
         ...(nextStatus === 'doneWithoutReply' && { hasReply: false }), ...(attention && notice && { notice }) }
       sharedUiActivitiesRef.current.set(sharedCase.id, { ...sharedUiActivitiesRef.current.get(sharedCase.id), [activityId]: activity })
       sharedUiSendRef.current(sharedCase, { id: newId(), type: 'activity', caseKey: sharedUiCaseKey(sharedCase),
@@ -4247,7 +4285,7 @@ export default function App(): JSX.Element {
       window.lt.app.dismissNotify(id)
     }
     if (status === 'idle') {
-      if (!wasDone) clearNotices()
+      if (!wasTerminal) clearNotices()
       return
     }
     if (status === 'working') {
@@ -4258,23 +4296,23 @@ export default function App(): JSX.Element {
       clearNotices()
       return
     }
-    if (status === 'done' && wasDone) return
+    if ((status === 'done' && wasDone) || (status === 'error' && previousStatus === 'error')) return
     setTermAttention((s) => new Set(s).add(id))
     if (status === 'done' && !notifyDone) {
       dismissToastForTerm(id)
       return
     }
     if (!notice) return
-    pushToast(id, status, notice.title, undefined, notice.body)
+    pushToast(id, urgency, notice.title, undefined, notice.body)
     if (document.hasFocus()) {
       playNotificationSound(notificationSound, notificationVolume)
       return
     }
-    window.lt.app.requestAttention(status)
+    window.lt.app.requestAttention(urgency)
     window.lt.app.notify({
       termId: id,
       ...notice,
-      urgency: status
+      urgency
     })
   }
   const onTermBracketedPasteMode = (id: string, enabled: boolean): void => {
@@ -5830,8 +5868,11 @@ export default function App(): JSX.Element {
       if (!shared || !tab.profileId) continue
       const previous = sharedUiActivitiesRef.current.get(tab.id) ?? {}
       const openAgents = sharedUiOpenAgentsRef.current.get(tab.id)
-      const visibleActivity = Object.fromEntries(Object.entries(shared.activity).filter(([id]) =>
-        id.startsWith('terminal:') || !openAgents || openAgents.has(id) || termTabsRef.current.some((term) => term.id === id && caseIdForTerm(term) === tab.id)))
+      const visibleActivity = Object.fromEntries(Object.entries(shared.activity).filter(([id]) => {
+        if (termTabsRef.current.some((term) => sharedUiActivityId(term) === id && caseIdForTerm(term) === tab.id)) return true
+        if (id.startsWith('terminal:')) return false
+        return openAgents ? openAgents.has(id) : unloadedSharedCasesRef.current.has(tab.id)
+      }))
       if (observedSharedUiHostsRef.current.has(host)) {
         for (const [id, activity] of Object.entries(visibleActivity)) {
           const prior = previous[id]
@@ -7340,8 +7381,8 @@ export default function App(): JSX.Element {
       ...terms.map((term) => ({ id: sharedUiActivityId(term), term, status: termStatus.get(term.id), attention: termAttention.has(term.id) })),
       ...unloadedActivities.map(([id, activity]) => ({ id, term: undefined, status: activity.status, attention: activity.attention && activity.hasReply !== false }))
     ]
-    const noticeSessions = activities.filter(({ status, attention }) => status === 'question' || (status === 'done' && attention))
-    const questionTaskCount = noticeSessions.filter(({ status }) => status === 'question').length
+    const noticeSessions = activities.filter(({ status, attention }) => status === 'question' || ((status === 'done' || status === 'error') && attention))
+    const questionTaskCount = noticeSessions.filter(({ status }) => status === 'question' || status === 'error').length
     const doneTaskCount = noticeSessions.length - questionTaskCount
     const tabCount = terms.length + docs.length
     const status = joinStatus([
@@ -7439,7 +7480,8 @@ export default function App(): JSX.Element {
         active: tab.id === activeCaseTabId && isTermVisibleInCurrentWorkspace(term.id),
         status: termStatus.get(term.id) === 'working' ? '작업 중'
           : termStatus.get(term.id) === 'question' ? '확인 대기'
-            : termStatus.get(term.id) === 'done' && termAttention.has(term.id) ? '새 답변' : undefined
+            : termStatus.get(term.id) === 'error' && termAttention.has(term.id) ? '확인 필요'
+              : termStatus.get(term.id) === 'done' && termAttention.has(term.id) ? '새 답변' : undefined
       }))
     }
   })
@@ -7605,6 +7647,77 @@ export default function App(): JSX.Element {
     } else {
       openCaseTab(target.tab, undefined, true)
       if (!target.id.startsWith('terminal:')) shareSelection(target.tab, { kind: 'agent', id: target.id })
+    }
+  }
+
+  const acknowledgeAllCaseAttention = (): void => {
+    const noticeIds = new Set<string>(termAttention)
+    const questionTermIds = new Set<string>()
+    for (const [id, status] of termStatusRef.current) {
+      if (status === 'question') {
+        noticeIds.add(id)
+        questionTermIds.add(id)
+      }
+    }
+    for (const { noticeSessions } of caseTabRows) {
+      for (const { id, term } of noticeSessions) {
+        noticeIds.add(id)
+        if (term) noticeIds.add(term.id)
+      }
+    }
+    caseAttentionOrderRef.current = []
+    if (termAttention.size > 0) setTermAttention(new Set())
+    if (questionTermIds.size > 0) {
+      const nextStatus = new Map(termStatusRef.current)
+      for (const id of questionTermIds) nextStatus.set(id, 'idle')
+      termStatusRef.current = nextStatus
+      setTermStatus(nextStatus)
+    }
+    let sharedChanged = false
+    const sourceShared = sharedUiActivitiesRef.current.size > 0 ? sharedUiActivitiesRef.current : sharedUiActivities
+    const nextShared = new Map(sourceShared)
+    for (const [tabId, caseActivities] of nextShared) {
+      const tab = sharedUiCase(tabId)
+      let tabChanged = false
+      const updatedCase = { ...caseActivities }
+      for (const [activityId, activity] of Object.entries(caseActivities)) {
+        if (activity.status === 'question') {
+          const loadedTerm = termTabsRef.current.find((term) => caseIdForTerm(term) === tabId && sharedUiActivityId(term) === activityId)
+          const run = loadedTerm ? sharedUiRunsRef.current.get(loadedTerm.id) : undefined
+          const nextSeq = Math.max(activity.sequence ?? 0, run?.sequence ?? 0) + 1
+          if (run && run.runId === activity.runId) run.sequence = nextSeq
+          if (tab && activity.runId) {
+            sharedUiSendRef.current(tab, {
+              id: newId(), type: 'activity', caseKey: sharedUiCaseKey(tab),
+              agentId: activityId, runId: activity.runId, sequence: nextSeq,
+              status: 'idle', attention: false, start: false
+            })
+          }
+          updatedCase[activityId] = { ...activity, sequence: nextSeq, status: 'idle', attention: false }
+          tabChanged = true
+        } else if (activity.attention) {
+          if (tab && activity.runId) {
+            sharedUiSendRef.current(tab, {
+              id: newId(), type: 'ack', caseKey: sharedUiCaseKey(tab),
+              agentId: activityId, runId: activity.runId, sequence: activity.sequence
+            })
+          }
+          updatedCase[activityId] = { ...activity, attention: false }
+          tabChanged = true
+        }
+      }
+      if (tabChanged) {
+        nextShared.set(tabId, updatedCase)
+        sharedChanged = true
+      }
+    }
+    if (sharedChanged) {
+      sharedUiActivitiesRef.current = nextShared
+      setSharedUiActivities(nextShared)
+    }
+    for (const id of noticeIds) {
+      dismissToastForTerm(id)
+      window.lt.app.dismissNotify(id)
     }
   }
 
@@ -8830,9 +8943,9 @@ export default function App(): JSX.Element {
               : isAgentTab(t)
                 ? `Agent · ${t.title}`
                 : t.title,
-          attention: termAttention.has(t.id) && termStatus.get(t.id) !== 'question',
+          attention: termAttention.has(t.id) && termStatus.get(t.id) !== 'question' && termStatus.get(t.id) !== 'error',
           working: termStatus.get(t.id) === 'working',
-          question: termStatus.get(t.id) === 'question' && termAttention.has(t.id),
+          question: (termStatus.get(t.id) === 'question' || termStatus.get(t.id) === 'error') && termAttention.has(t.id),
           renamable: true,
           dragPayload: { kind: 'terminal', tab: { ...t } } as TabPayload,
           tooltip: [
@@ -9104,9 +9217,9 @@ export default function App(): JSX.Element {
             : isAgentTab(t)
               ? generalChatSide ? t.title : `Agent · ${t.title}`
               : t.title,
-        attention: termAttention.has(t.id) && termStatus.get(t.id) !== 'question',
+        attention: termAttention.has(t.id) && termStatus.get(t.id) !== 'question' && termStatus.get(t.id) !== 'error',
         working: termStatus.get(t.id) === 'working',
-        question: termStatus.get(t.id) === 'question' && termAttention.has(t.id),
+        question: (termStatus.get(t.id) === 'question' || termStatus.get(t.id) === 'error') && termAttention.has(t.id),
         renamable: true,
         dragPayload: { kind: 'terminal', tab: { ...t, side } } as TabPayload,
         tooltip: [
@@ -10359,6 +10472,7 @@ export default function App(): JSX.Element {
               onAttentionOnlyChange={setCaseAttentionOnly}
               noticeCount={totalCaseNoticeCount}
               onNextAttention={openNextCaseAttention}
+              onAcknowledgeAllAttention={acknowledgeAllCaseAttention}
               onManageCase={(id, x, y) => setCaseTabContextMenu({
                 tabId: id,
                 x: Math.max(8, Math.min(x, window.innerWidth - 228)),

@@ -265,6 +265,10 @@ try {
     assert.equal(fourth.events.some((event) => event.type === 'error'), false)
     assert.ok(['done', 'idle'].includes(fourth.events.filter((event) => event.type === 'status').at(-1)?.status),
       'completed-run restoration must not leave the renderer working')
+    const restoredIndex = fourth.events.findIndex((event) => event.type === 'session:restored')
+    const replayStatuses = fourth.events.slice(restoredIndex + 1).filter((event) => event.type === 'status')
+    assert.ok(replayStatuses.length > 0 && replayStatuses.every((event) => event.replay === true),
+      'historical completed-run replay must mark all status events as replay so they do not raise fresh unread notices')
     const inputs = (await trace(identity.id)).flatMap((entry) => entry.input ? [entry.input] : [])
     assert.equal(inputs.filter((message) => provider === 'claude' ? message.type === 'user' : message.method === 'turn/start').length, 1,
       'reopening the app must never re-send the original instruction')

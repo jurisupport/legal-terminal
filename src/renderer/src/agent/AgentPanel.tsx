@@ -95,7 +95,7 @@ import type {
 export { DiffPreview } from './DiffPreview'
 export type { DiffView } from './diff'
 
-type AgentRunStatus = 'idle' | 'working' | 'done' | 'question'
+type AgentRunStatus = 'idle' | 'working' | 'done' | 'question' | 'error'
 type AgentSendDelivery = 'normal' | 'queue' | 'steer'
 type AgentAuthStatus = 'checking' | 'authenticated' | 'unauthenticated' | 'unavailable' | 'error'
 type AgentPanelStatus = 'idle' | 'working' | 'waiting_permission' | 'waiting_user' | 'done' | 'error'
@@ -2521,6 +2521,7 @@ export default function AgentPanel({
       }
       if (event.type === 'status') {
         const next = stringValue(event.status)
+        const isReplay = event.replay === true
         if (
           next === 'working' ||
           next === 'waiting_permission' ||
@@ -2529,13 +2530,15 @@ export default function AgentPanel({
           next === 'error'
         ) {
           setStatus(next)
-          if (next === 'working') onStatus?.('working')
-          else if (next === 'waiting_permission' || next === 'waiting_user') onStatus?.('question', noticeDetail)
-          else if (next === 'done') onStatus?.('done', noticeDetail, hasReply)
-          else onStatus?.('question', noticeDetail)
+          if (!isReplay) {
+            if (next === 'working') onStatus?.('working')
+            else if (next === 'waiting_permission' || next === 'waiting_user') onStatus?.('question', noticeDetail)
+            else if (next === 'done') onStatus?.('done', noticeDetail, hasReply)
+            else onStatus?.('error', noticeDetail)
+          }
         } else if (next === 'idle') {
           setStatus('idle')
-          onStatus?.('idle')
+          if (!isReplay) onStatus?.('idle')
         }
       }
     })

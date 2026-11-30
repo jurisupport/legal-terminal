@@ -89,8 +89,10 @@ fn({ host: 'office' }, state)
 assert.equal(dismissed, 1, 'an acknowledgment on another device dismisses the old notice')
 context.sharedUiOpenAgentsRef.current.set('case', new Set())
 context.termTabsRef.current = []
+state.cases['["/cases/a",""]'].activity['terminal:closed-shell'] = { runId: 'term-run', sequence: 2, status: 'done', attention: true }
 fn({ host: 'office' }, state)
 assert.equal(context.sharedUiActivitiesRef.current.get('case').agent, undefined, 'a closed agent cannot leave a ghost activity')
+assert.equal(context.sharedUiActivitiesRef.current.get('case')['terminal:closed-shell'], undefined, 'a closed PTY terminal cannot leave a ghost activity')
 state.notifications = [{ id: 'historic', termId: 'closed-agent', title: '닫힌 사건 알림', status: 'done', createdAt: 1 }]
 fn({ host: 'office' }, state)
 assert.equal(context.notificationHistoryRef.current.length, 2, 'history syncs even for closed agents while local history remains')

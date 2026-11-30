@@ -240,6 +240,19 @@ async function electronCheck({ root, temp, output, channels, pdf }) {
     await wait("document.querySelector('.case-sidebar-trigger')?.title.includes('새 답변 1개')", 'New turn gets a completion badge')
     await run(`openCases(); click('.case-sidebar-case[title*="/synthetic/case-a"]')`)
     await wait("!document.querySelector('.case-sidebar-trigger .activity-badge')", 'Reading new completion clears badge')
+    // Historical replay status events must not raise unread notices, and bulk ack clears all pending notices at once.
+    w.webContents.send('agent:event', { type: 'message:assistant_delta', sessionId: 'fixture-b', messageId: 'replay-msg', text: '이전 답변' })
+    w.webContents.send('agent:event', { type: 'status', sessionId: 'fixture-b', status: 'done', replay: true })
+    await pause(100)
+    await run(`check(!document.querySelector('.case-sidebar-trigger .activity-badge'), 'Historical replay completion does not raise unread badge')`)
+    await status('fixture-b', 'working')
+    w.webContents.send('agent:event', { type: 'message:assistant_delta', sessionId: 'fixture-b', messageId: 'bulk-reply', text: '검토 완료' })
+    await status('fixture-b', 'done')
+    await status('fixture-c', 'waiting_permission')
+    await wait("document.querySelector('.case-sidebar-trigger')?.title.includes('확인 대기 1개') && document.querySelector('.case-sidebar-trigger')?.title.includes('새 답변 1개')", 'Pending question and reply both appear before bulk ack')
+    await run(`openCases(); click('.case-sidebar-ack-all')`)
+    await wait("!document.querySelector('.case-sidebar-trigger .activity-badge') && document.querySelector('.case-sidebar-ack-all').disabled", 'Mark all confirmed clears every pending notice')
+    assert.equal(badgeCounts.at(-1), 0, 'Mark all confirmed clears the Dock badge')
     await run(`openCases(); click('.case-sidebar-filter input')`)
     await run(`
       click('.case-sidebar-filter input');

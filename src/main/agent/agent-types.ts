@@ -326,7 +326,7 @@ export type AgentEvent =
       rateLimit?: AgentRateLimitUsage
       rateLimits?: AgentRateLimitUsage[]
     }
-  | { type: 'status'; sessionId: string; status: AgentStatus }
+  | { type: 'status'; sessionId: string; status: AgentStatus; replay?: boolean }
   | { type: 'error'; sessionId: string; message: string; recoverable: boolean }
   | { type: 'raw'; sessionId: string; message: unknown }
 

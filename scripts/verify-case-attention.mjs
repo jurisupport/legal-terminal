@@ -64,7 +64,8 @@ const context = {
   notificationTitle: (term) => term.title, notificationBody: () => '작업이 완료되었습니다',
   sharedUiCase: noop, sharedUiDocumentPath: noop, shareSelection: noop, shareAcknowledgement: noop,
   sharedUiActivities: new Map(), sharedUiActivitiesRef: { current: new Map() }, sharedUiRunsRef: { current: new Map() },
-  sharedUiSendRef: { current: noop }, sharedUiCaseKey: noop,
+  setSharedUiActivities: (next) => { context.sharedUiActivities = next },
+  sharedUiSendRef: { current: noop }, sharedUiCaseKey: (tab) => tab?.id ?? '',
   sharedUiActivityId: term => term.kind === 'agent' ? term.id : `terminal:${term.id}`,
   window: { lt: { app: { dismissNotify: noop, requestAttention: noop, notify: noop } } },
   document: { hasFocus: () => true }, notifyDone: true, notificationSound: '', notificationVolume: 0,
@@ -82,7 +83,7 @@ const names = [
   'normalizedCasePathKey', 'compareCaseTabOrder', 'orderedCaseTabs',
   'termsForCaseTab', 'docsForCaseTab', 'caseTabRows', 'sidebarCases',
   'updateCaseTabActivity', 'activateTermTab',
-  'selectTerm', 'onTermStatus', 'openCaseTab', 'openNextCaseAttention'
+  'selectTerm', 'onTermStatus', 'openCaseTab', 'openNextCaseAttention', 'acknowledgeAllCaseAttention'
 ]
 function render() {
   context.termStatusRef.current = state.termStatus
@@ -203,6 +204,46 @@ assert.deepEqual(searchCases('대한건설', true), ['damages'])
 assert.deepEqual(searchCases('없는사건'), [], 'unmatched queries return no cases')
 assert.deepEqual(searchCases('   '), searchCases(''), 'whitespace restores the full list')
 assert.match(sidebarSource, /disabled=\{noticeCount === 0\}/)
+assert.match(sidebarSource, /onClick=\{onAcknowledgeAllAttention\}/)
 assert.match(sidebarSource, /type="checkbox" checked=\{attentionOnly\}/)
 assert.doesNotMatch(source, /case-tabs-flyout|visibleCaseTabRows/, 'attention navigation belongs to one sidebar')
+
+// Errors in background sessions require confirmation until viewed, while errors on the visible session do not linger.
+context.shareSelection = noop
+context.setTermStatus(new Map())
+context.setTermAttention(new Set())
+context.setCaseAttentionOnly(true)
+render().selectTerm('a1')
+render().onTermStatus('a1', 'error', 'visible error')
+assert.equal(row('a').questionTaskCount, 0, 'error on the already-visible session does not linger in attention list')
+render().onTermStatus('a2', 'error', 'background error')
+assert.equal(row('a').questionTaskCount, 1, 'background error requires confirmation until viewed')
+render().selectTerm('a2')
+assert.equal(row('a').questionTaskCount, 0, 'viewing an errored session clears it from the attention list')
+
+// Mark-all-confirmed clears loaded done/error/question notices and syncs remote activities.
+const sharedSent = []
+const dismissedIds = []
+context.sharedUiCase = (id) => state.caseTabs.find((tab) => tab.id === id)
+context.sharedUiSendRef.current = (tab, op) => sharedSent.push({ tab: tab.id, op })
+context.dismissToastForTerm = (id) => dismissedIds.push(id)
+render().onTermStatus('a2', 'question', '권한 대기')
+render().onTermStatus('a3', 'done', '새 답변')
+render().onTermStatus('b1', 'error', '오류 발생')
+const sharedMap = new Map([
+  ['a', {
+    'remote-done': { runId: 'r1', sequence: 2, status: 'done', attention: true },
+    'remote-question': { runId: 'r2', sequence: 3, status: 'question', attention: true }
+  }]
+])
+context.sharedUiActivities = sharedMap
+context.sharedUiActivitiesRef.current = sharedMap
+assert.equal(render().sidebarCases.reduce((sum, item) => sum + item.noticeCount, 0), 5, 'counts loaded and remote pending items before bulk ack')
+render().acknowledgeAllCaseAttention()
+assert.equal(render().sidebarCases.reduce((sum, item) => sum + item.noticeCount, 0), 0, 'bulk ack clears every pending item')
+assert.equal(state.termAttention.size, 0, 'bulk ack empties termAttention')
+assert.equal(state.termStatus.get('a2'), 'idle', 'bulk ack clears pending question status')
+assert.equal(sharedSent.some(({ tab, op }) => tab === 'a' && op.type === 'ack' && op.agentId === 'remote-done' && op.runId === 'r1' && op.sequence === 2), true, 'bulk ack sends ack for remote unread completion')
+assert.equal(sharedSent.some(({ tab, op }) => tab === 'a' && op.type === 'activity' && op.agentId === 'remote-question' && op.status === 'idle' && op.attention === false && op.sequence === 4), true, 'bulk ack clears remote question activity')
+assert.equal(dismissedIds.includes('a2') && dismissedIds.includes('a3') && dismissedIds.includes('b1'), true, 'bulk ack dismisses active toasts')
 console.log('case attention ok')

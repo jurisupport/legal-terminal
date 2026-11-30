@@ -51,6 +51,7 @@ interface CaseSidebarProps {
   onAttentionOnlyChange: (value: boolean) => void
   noticeCount: number
   onNextAttention: () => void
+  onAcknowledgeAllAttention: () => void
   onManageCase: (id: string, x: number, y: number) => void
   loadSessions: (caseId: string, limit: number, refresh: boolean) => Promise<SessionListEntry[]>
 }
@@ -338,7 +339,7 @@ function CaseGroup({
   )
 }
 
-export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onAddCase, attentionOnly, onAttentionOnlyChange, noticeCount, onNextAttention, ...callbacks }: CaseSidebarProps): JSX.Element {
+export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onAddCase, attentionOnly, onAttentionOnlyChange, noticeCount, onNextAttention, onAcknowledgeAllAttention, ...callbacks }: CaseSidebarProps): JSX.Element {
   const [days, setDays] = useState(readPeriod)
   const [visibleCases, setVisibleCases] = useState(6)
   const [search, setSearch] = useState('')
@@ -350,7 +351,7 @@ export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onAd
       (a.open && b.open ? (a.openOrder ?? 0) - (b.openOrder ?? 0) : b.updatedAt - a.updatedAt))
   const count = Math.max(visibleCases, orderedCases.filter((item) => item.open).length)
   const recentTasks = recentSidebarTasks(cases, sessionVisits)
-    .filter(({ item, task }) => (!attentionOnly || task.status === '새 답변' || task.status === '확인 대기') &&
+    .filter(({ item, task }) => (!attentionOnly || task.status === '새 답변' || task.status === '확인 대기' || task.status === '확인 필요') &&
       matchesSearch([task.title, item.title, item.participants, item.court, item.division, item.subtitle], search))
 
   return (
@@ -392,9 +393,20 @@ export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onAd
           <input type="checkbox" checked={attentionOnly} onChange={(event) => onAttentionOnlyChange(event.target.checked)} />
           확인 필요만{noticeCount > 0 ? ` (${noticeCount})` : ''}
         </label>
-        <button type="button" disabled={noticeCount === 0} onClick={onNextAttention}>
-          다음 확인 →
-        </button>
+        <div className="case-sidebar-filter-actions">
+          <button type="button" disabled={noticeCount === 0} onClick={onNextAttention}>
+            다음 확인 →
+          </button>
+          <button
+            type="button"
+            className="case-sidebar-ack-all"
+            disabled={noticeCount === 0}
+            title="확인이 필요한 작업을 모두 확인 처리합니다"
+            onClick={onAcknowledgeAllAttention}
+          >
+            모두 확인
+          </button>
+        </div>
       </div>
       <div className="case-sidebar-list">
         {orderedCases.slice(0, count).map((item, index) => <CaseGroup key={`${item.id}:${item.historyKey ?? ''}`} item={item} days={days}
