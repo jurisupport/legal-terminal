@@ -2403,14 +2403,15 @@ export default function HearingRecordPanel({
             />
             화자 자동 분리
           </label>
-          <span>
-            {diarize
-              ? 'A·B·C로 화자 구분 · 이름 변경은 같은 화자의 모든 발언에 적용 · 목소리 참고는 이 기록을 열어 둔 동안 최대 4명 · '
-              : 'Ctrl/Cmd+Shift+D: 시작·정지 · '}
-            2분마다 자동 전사 · 녹음은 계속 유지 · 정지하면 남은 구간 전사 · 최대 80분 ·
-            음성은 OpenAI API로 전송
-            · 관련 법령·고지 절차 확인
-          </span>
+          <details className="hearing-info-popover">
+            <summary>전사 안내</summary>
+            <div className="hearing-info-body">
+              {diarize
+                ? 'A·B·C로 화자 구분 · 이름 변경은 같은 화자의 모든 발언에 적용 · 목소리 참고는 이 기록을 열어 둔 동안 최대 4명 · '
+                : 'Ctrl/Cmd+Shift+D: 시작·정지 · '}
+              2분마다 자동 전사 · 녹음은 계속 유지 · 정지하면 남은 구간 전사 · 최대 80분 · 음성은 OpenAI API로 전송 · 관련 법령·고지 절차 확인
+            </div>
+          </details>
           {dictationMessage && (
             <strong role="status" aria-live="polite">
               {dictationMessage}

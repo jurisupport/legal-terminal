@@ -1,4 +1,4 @@
-import { boardDelegates, maxDepartmentRoutines, boardRouted, boardChildren, isBoardChiefTask, boardDepartmentTools, boardInstructionCost, descriptionsOverlap, formatUsd, isBoardDepartmentTask, boardFollowUpRevision, boardRequestsTodoRead, boardResultKind, isBoardReport, isBoardDecisionPending, canRetryAsReport, boardReferencePaths, boardDocumentPaths, boardMutationIssue, boardReportAvailable, boardRevision, requestsCurrentBoardCase, isBoardTodoReview, boardWorkLogReviewBody } from '../../../shared/workBoard'
+import { boardDelegates, maxDepartmentRoutines, maxWorkspaceRoutines, boardRouted, boardChildren, isBoardChiefTask, boardDepartmentTools, boardInstructionCost, descriptionsOverlap, formatUsd, isBoardDepartmentTask, boardFollowUpRevision, boardRequestsTodoRead, boardResultKind, isBoardReport, isBoardDecisionPending, canRetryAsReport, boardReferencePaths, boardDocumentPaths, boardMutationIssue, boardReportAvailable, boardRevision, requestsCurrentBoardCase, isBoardTodoReview, boardWorkLogReviewBody } from '../../../shared/workBoard'
 import DOMPurify from 'dompurify'
 import { marked, Renderer } from 'marked'
 import { createPortal } from 'react-dom'
@@ -15,13 +15,19 @@ import type {
   BoardRoutine,
   BoardTeam,
   BoardToolLevel,
-  BoardTodoScope
+  BoardTodoScope,
+  BoardWorkspaceRoutine,
+  DepartmentBundleSave,
+  DepartmentDraftInput,
+  DepartmentDraftResult
 } from '../../../shared/workBoard'
 import { isBoardDueSoon, isBoardRunning } from '../../../shared/workBoardSummary'
 import { JS_TOKEN_UPDATED_EVENT } from './CasesDashboard'
+import DepartmentWizard from '../departments/DepartmentWizard'
+import '../departments/Departments.css'
 import './WorkBoard.css'
 
-export type WorkBoardView = 'board' | 'reports' | 'approvals' | 'daily' | 'bulk'
+export type WorkBoardView = 'board' | 'reports' | 'approvals' | 'daily' | 'bulk' | 'routines'
 interface Props {
   workspace: string
   view: WorkBoardView
@@ -55,10 +61,10 @@ const lanes: { title: string; statuses: BoardStatus[] }[] = [
   { title: '완료', statuses: ['done', 'approved'] }
 ]
 const stats = [
-  { label: '수행 중', matches: isBoardRunning, color: '#2161c7' },
-  { label: '결재 대기', matches: isBoardDecisionPending, color: '#ad660d' },
-  { label: '기한 임박 (3일 이내)', matches: (t: BoardTask) => isBoardDueSoon(t), color: '#bd3037' },
-  { label: '실패', matches: (t: BoardTask) => t.status === 'failed', color: '#172033' }
+  { label: '수행 중', matches: isBoardRunning, color: 'var(--link, #60a5fa)' },
+  { label: '결재 대기', matches: isBoardDecisionPending, color: 'var(--warn, #f59e0b)' },
+  { label: '기한 임박 (3일 이내)', matches: (t: BoardTask) => isBoardDueSoon(t), color: 'var(--danger, #f87171)' },
+  { label: '실패', matches: (t: BoardTask) => t.status === 'failed', color: 'var(--fg-strong, #f3f4f6)' }
 ]
 const agentName = (t: BoardTask) => t.agent || '기본 세션'
 const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err))
@@ -600,8 +606,10 @@ function Organization({ data, edit }: { data: BoardSnapshot; edit?: () => void }
             {team.description && <p className="wb-muted wb-team-description">{team.description}</p>}
             <div className="wb-split-label wb-org-lead">
               <span>
-                {leading && <i className="wb-dot" aria-label="부서장 수행 중" />}
-                부서장 · 앱 기본 지침{team.leadGuide ? ' + 추가 지침' : ''}
+                {leading && <i className="wb-dot" aria-label="부서 수행 중" />}
+                {team.mode === 'single'
+                  ? `단일 실행${team.defaultModel ? ' · ' + team.defaultModel : ''}`
+                  : `부서장 · 앱 기본 지침${team.leadGuide ? ' + 추가 지침' : ''}`}
               </span>
               <span>부서 업무 {work.filter(active).length}건</span>
             </div>
@@ -611,12 +619,15 @@ function Organization({ data, edit }: { data: BoardSnapshot; edit?: () => void }
                 {formatUsd(data.departments!.usage[team.name])}{team.warnMonthlyUsd ? ' / 경고선 ' + formatUsd(team.warnMonthlyUsd) : ''}
               </span>
             </div>}
-            {team.agents.map(member)}
-            {!team.agents.length && <p className="wb-muted">부서원이 없습니다.</p>}
-            {(team.routines ?? []).map((routine) => (
+            {team.mode !== 'single' && team.agents.map(member)}
+            {team.mode !== 'single' && !team.agents.length && <p className="wb-muted">부서원이 없습니다.</p>}
+            {[
+              ...(data.routines ?? []).filter((r) => r.team === team.name).map((r) => ({ ...r, otherBoard: false })),
+              ...(team.routines ?? []).filter((r) => !(data.routines ?? []).some((wr) => wr.id === r.id)).map((r) => ({ ...r, otherBoard: r.workspace !== data.workspace }))
+            ].map((routine) => (
               <div className="wb-split-label wb-org-routine" key={routine.id}>
                 <span>정기 · {routine.title}</span>
-                <span>{routine.days === 'weekdays' ? '평일' : '매일'} {routine.time}{routine.workspace === data.workspace ? '' : ' · 다른 보드'}</span>
+                <span>{routine.days === 'weekdays' ? '평일' : '매일'} {routine.time}{routine.otherBoard ? ' · 다른 보드' : ''}</span>
               </div>
             ))}
           </section>
@@ -703,6 +714,125 @@ function RoutineEditor({ workspace, routines, change }: { workspace: string; rou
         </button>
       </div>
     </div>
+  )
+}
+
+/** Workspace-scoped scheduled routines separated from office-wide department definitions. */
+function WorkspaceRoutinesPage({
+  teams,
+  routines,
+  readOnly,
+  save
+}: {
+  teams: BoardTeam[]
+  routines: BoardWorkspaceRoutine[]
+  readOnly?: boolean
+  save: (next: BoardWorkspaceRoutine[]) => Promise<void>
+}) {
+  const [rows, setRows] = useState<BoardWorkspaceRoutine[]>(() => routines.map((r) => ({ ...r })))
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  useEffect(() => {
+    setRows(routines.map((r) => ({ ...r })))
+  }, [routines])
+  const setRow = (index: number, patch: Partial<BoardWorkspaceRoutine>) =>
+    setRows((current) => current.map((row, i) => (i === index ? { ...row, ...patch } : row)))
+  const defaultTeam = teams[0]?.name ?? ''
+  const full = rows.length >= maxWorkspaceRoutines
+  const submit = async () => {
+    if (busy || readOnly) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      await save(rows)
+      setNotice('이 업무 보드의 정기 업무를 저장했습니다.')
+    } catch (err) {
+      setError(errMsg(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <main className="wb-page" aria-label="정기 업무">
+      <div className="wb-page-head">
+        <h2>정기 업무 · {rows.length}건</h2>
+        <button type="button" className="wb-btn wb-primary" disabled={busy || readOnly} onClick={() => void submit()}>
+          {busy ? '저장 중…' : '정기 업무 저장'}
+        </button>
+      </div>
+      <p className="wb-muted">
+        이 작업 폴더의 업무 보드에서만 정해진 시각(한국 시간)에 자동으로 카드가 생성됩니다. 부서 자체는 사무실 전역으로 유지되며, 여기서는 어느 부서에 맡길지만 지정합니다.
+      </p>
+      {!teams.length && (
+        <p className="wb-error">먼저 부서를 하나 이상 만들어 주세요. 상단 「부서 관리」에서 AI로 부서를 만들 수 있습니다.</p>
+      )}
+      {error && <p className="wb-error" role="alert">{error}</p>}
+      {notice && <p className="wb-status" role="status">{notice}</p>}
+      <div className="wb-routines" style={{ maxWidth: 720 }}>
+        {rows.map((routine, i) => (
+          <fieldset className="wb-routine" key={routine.id} disabled={busy || readOnly}>
+            <div className="wb-fields">
+              <label>
+                담당 부서
+                <select value={routine.team} onChange={(e) => setRow(i, { team: e.target.value })}>
+                  {teams.map((t) => <option key={t.name} value={t.name}>{t.name}</option>)}
+                </select>
+              </label>
+              <label>
+                제목
+                <input required maxLength={120} value={routine.title} onChange={(e) => setRow(i, { title: e.target.value })} />
+              </label>
+              <label className="wb-wide">
+                지시 내용
+                <textarea required rows={2} maxLength={20000} value={routine.body} onChange={(e) => setRow(i, { body: e.target.value })} />
+              </label>
+              <label>
+                시각
+                <input type="time" required value={routine.time} onChange={(e) => setRow(i, { time: e.target.value })} />
+              </label>
+              <label>
+                요일
+                <select value={routine.days} onChange={(e) => setRow(i, { days: e.target.value as BoardWorkspaceRoutine['days'] })}>
+                  <option value="weekdays">평일</option>
+                  <option value="daily">매일</option>
+                </select>
+              </label>
+              <label>
+                업무 결과
+                <select value={routine.approval ?? 'none'} onChange={(e) => setRow(i, { approval: e.target.value as 'none' | 'required' })}>
+                  <option value="none">보고서 받기</option>
+                  <option value="required">최종안 승인받기</option>
+                </select>
+              </label>
+            </div>
+            <div className="wb-actions">
+              <button type="button" className="wb-btn wb-remove" onClick={() => setRows(rows.filter((_, j) => j !== i))}>
+                정기 업무 삭제
+              </button>
+            </div>
+          </fieldset>
+        ))}
+        <div className="wb-actions wb-team-start">
+          <button type="button" className="wb-btn" disabled={busy || readOnly || full || !defaultTeam} onClick={() =>
+            setRows([...rows, { id: routineId(), team: defaultTeam, title: '', body: '', time: '09:00', days: 'weekdays' }])
+          }>
+            ＋ 정기 업무 추가
+          </button>
+          <button type="button" className="wb-btn" disabled={busy || readOnly || full || !defaultTeam} onClick={() =>
+            setRows([...rows, { id: routineId(), team: defaultTeam, title: '매일 할일 점검', body: '할일 점검', time: '09:00', days: 'weekdays', todoScope: { kind: 'all' } }])
+          }>
+            매일 할일 점검 추가
+          </button>
+          <button type="button" className="wb-btn" disabled={busy || readOnly || full || !defaultTeam} onClick={() =>
+            setRows([...rows, { id: routineId(), team: defaultTeam, title: '오늘 작업일지 정리', body: boardWorkLogReviewBody, time: '18:00', days: 'weekdays' }])
+          }>
+            저녁 작업일지 정리 추가
+          </button>
+        </div>
+      </div>
+    </main>
   )
 }
 
@@ -799,9 +929,11 @@ function MemberEditor({ mode, initial, files, close, saved, removed }: {
   )
 }
 
-function TeamEditor({ data, save, close, restore, importLegacy, suggest, members }: {
+function TeamEditor({ data, save, saveBundle, draftWithAi, close, restore, importLegacy, suggest, members }: {
   data: BoardSnapshot
   save: (teams: BoardTeam[]) => Promise<void>
+  saveBundle: (bundle: DepartmentBundleSave) => Promise<void>
+  draftWithAi: (input: DepartmentDraftInput) => Promise<DepartmentDraftResult>
   close: () => void
   restore: (versionId: string) => Promise<void>
   importLegacy: () => Promise<void>
@@ -811,6 +943,7 @@ function TeamEditor({ data, save, close, restore, importLegacy, suggest, members
   const [rows, setRows] = useState<BoardTeam[]>(() => data.teams.map((team) => structuredClone(team)))
   // One department at a time: the list shows them all, a click opens one.
   const [opened, setOpened] = useState<number | null>(null)
+  const [wizardOpen, setWizardOpen] = useState(false)
   const [member, setMember] = useState<{ mode: 'create' | 'update'; file: BoardAgentFile } | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -851,6 +984,27 @@ function TeamEditor({ data, save, close, restore, importLegacy, suggest, members
   const history = data.departments?.history ?? []
   const legacy = data.departments?.legacy ?? []
   const row = opened === null ? undefined : rows[opened]
+  if (wizardOpen) {
+    return (
+      <Dialog title="AI로 부서 만들기" close={() => setWizardOpen(false)}>
+        <div className="dept-view" style={{ height: 'auto', padding: 4, borderRadius: 8 }}>
+          <DepartmentWizard
+            existingTeams={rows}
+            onDraft={draftWithAi}
+            onSaveBundle={async (bundle) => {
+              await saveBundle(bundle)
+              setRows(bundle.teams.map((t) => structuredClone(t)))
+            }}
+            onCancel={() => setWizardOpen(false)}
+            onManualCreate={() => {
+              setWizardOpen(false)
+              addDepartment()
+            }}
+          />
+        </div>
+      </Dialog>
+    )
+  }
   if (member) {
     return (
       <Dialog title="부서 관리" close={() => setMember(null)}>
@@ -915,6 +1069,7 @@ function TeamEditor({ data, save, close, restore, importLegacy, suggest, members
               </ul>
             )}
             <div className="wb-actions wb-team-start">
+              <button type="button" className="wb-btn wb-primary" disabled={busy} onClick={() => setWizardOpen(true)}>✨ AI로 부서 만들기</button>
               <button type="button" className="wb-btn" disabled={busy} onClick={addDepartment}>＋ 부서 추가</button>
               {!rows.length && (
                 <button type="button" className="wb-btn" disabled={busy} onClick={() => void run(async () => {
@@ -1851,6 +2006,9 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
       <button disabled={!data} onClick={() => navigate('bulk')}>
         ＋ 일괄 지시
       </button>
+      <button disabled={!data} aria-pressed={tab === 'routines'} onClick={() => navigate(tab === 'routines' ? 'board' : 'routines')}>
+        정기 업무{data?.routines?.length ? ` (${data.routines.length})` : ''}
+      </button>
       <button disabled={!data || data.readOnly} onClick={() => setSettings(true)}>
         설정
       </button>
@@ -2003,6 +2161,17 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
               )}
             </main>
           )}
+          {tab === 'routines' && (
+            <WorkspaceRoutinesPage
+              teams={data.teams}
+              routines={data.routines ?? []}
+              readOnly={data.readOnly}
+              save={async (next) => {
+                await api.saveRoutines(workspace, next)
+                await refresh()
+              }}
+            />
+          )}
           {tab === 'bulk' && (
             <Dialog title="일괄 지시" close={() => navigate('board')}>
               <InstructionForm
@@ -2041,6 +2210,11 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
                 await api.saveTeams(workspace, teams)
                 await refresh()
               }}
+              saveBundle={async (bundle) => {
+                await api.saveDepartmentBundle(workspace, bundle)
+                await refresh()
+              }}
+              draftWithAi={(input) => api.draftDepartment(workspace, input)}
               restore={async (versionId) => {
                 await api.restoreTeams(workspace, versionId)
                 await refresh()

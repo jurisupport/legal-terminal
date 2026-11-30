@@ -5,12 +5,14 @@ import { mkdir, open, readFile, rename, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { dump, JSON_SCHEMA, load } from 'js-yaml'
-import { boardDepartmentTools, descriptionsOverlap, maxDepartmentRoutines } from '../shared/workBoard.ts'
-import type { BoardAgent, BoardRoutine, BoardTeam, BoardTeamVersion, BoardToolLevel } from '../shared/workBoard'
+import { boardDepartmentTools, descriptionsOverlap, maxDepartmentRoutines, maxWorkspaceRoutines } from '../shared/workBoard.ts'
+import type { BoardAgent, BoardDepartmentMode, BoardRoutine, BoardTeam, BoardTeamVersion, BoardToolLevel, BoardWorkspaceRoutine } from '../shared/workBoard'
 
 const maxRuleChars = 20_000
 const maxHistory = 50
 const levels: BoardToolLevel[] = ['allow', 'ask', 'off']
+const modes: BoardDepartmentMode[] = ['single', 'team']
+const modelPattern = /^[\w.:-]{1,100}$/
 
 function record(value: unknown, what: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(what + ' 형식을 확인해 주세요.')
@@ -77,6 +79,16 @@ export function validDepartments(rows: unknown[]): BoardTeam[] {
       }
     }
     const team: BoardTeam = { name, color: value.color.toLowerCase(), agents: [...new Set((value.agents as string[]).map(agent => agent.trim()))] }
+    let mode: BoardDepartmentMode | undefined
+    if (value.mode != null && value.mode !== '') {
+      if (!modes.includes(value.mode as BoardDepartmentMode)) throw new Error('부서 실행 방식은 single 또는 team이어야 합니다: ' + name)
+      mode = value.mode as BoardDepartmentMode
+    }
+    let defaultModel: string | undefined
+    if (value.defaultModel != null && value.defaultModel !== '') {
+      if (typeof value.defaultModel !== 'string' || !modelPattern.test(value.defaultModel.trim())) throw new Error('부서 기본 모델 이름을 확인해 주세요: ' + name)
+      defaultModel = value.defaultModel.trim()
+    }
     const description = optionalText(value.description, '부서 설명', 300)
     const rules = optionalText(value.rules, '부서 규칙', maxRuleChars)
     const leadGuide = optionalText(value.leadGuide, '부서장 추가 지침', maxRuleChars)
@@ -86,10 +98,40 @@ export function validDepartments(rows: unknown[]): BoardTeam[] {
     if (stopInstructionUsd && warnInstructionUsd && stopInstructionUsd < warnInstructionUsd) throw new Error('지시 1건 정지선은 경고선보다 낮을 수 없습니다: ' + name)
     const routines = validRoutines(value.routines, name, routineIds)
     return {
-      ...team, ...(description && { description: description.trim() }), ...(rules && { rules }), ...(leadGuide && { leadGuide }),
+      ...team, ...(mode && { mode }), ...(defaultModel && { defaultModel }), ...(description && { description: description.trim() }), ...(rules && { rules }), ...(leadGuide && { leadGuide }),
       ...(Object.keys(tools).length && { tools }), ...(warnInstructionUsd && { warnInstructionUsd }), ...(warnMonthlyUsd && { warnMonthlyUsd }),
       ...(stopInstructionUsd && { stopInstructionUsd }), ...(routines.length && { routines })
     }
+  })
+}
+
+/** Validates workspace-scoped scheduled routines stored on a specific WorkBoard. */
+export function validWorkspaceRoutines(rows: unknown, allowedTeams?: readonly string[]): BoardWorkspaceRoutine[] {
+  if (rows == null) return []
+  if (!Array.isArray(rows) || rows.length > maxWorkspaceRoutines) throw new Error(`정기 업무는 보드마다 ${maxWorkspaceRoutines}건까지입니다.`)
+  const ids = new Set<string>()
+  const teamSet = allowedTeams ? new Set(allowedTeams) : undefined
+  return rows.map(row => {
+    const v = record(row, '정기 업무')
+    const team = typeof v.team === 'string' ? v.team.trim() : ''
+    const title = typeof v.title === 'string' ? v.title.trim() : ''
+    const body = typeof v.body === 'string' ? v.body.trim() : ''
+    if (!team || team.length > 40) throw new Error('정기 업무를 맡을 부서를 선택해 주세요.')
+    if (teamSet && !teamSet.has(team)) throw new Error('등록되지 않은 부서입니다: ' + team)
+    if (typeof v.id !== 'string' || !/^[a-z\d-]{4,40}$/.test(v.id) || ids.has(v.id)) throw new Error('정기 업무 번호를 확인해 주세요: ' + title)
+    ids.add(v.id)
+    if (!title || title.length > 120 || !body || body.length > 20_000) throw new Error('정기 업무의 제목과 지시 내용을 입력해 주세요.')
+    if (typeof v.time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(v.time)) throw new Error('정기 업무 시각(HH:MM)을 확인해 주세요: ' + title)
+    if (v.days !== 'daily' && v.days !== 'weekdays') throw new Error('정기 업무 요일을 확인해 주세요: ' + title)
+    if (v.approval != null && v.approval !== 'none' && v.approval !== 'required') throw new Error('정기 업무 결재 방식을 확인해 주세요: ' + title)
+    let todoScope: BoardWorkspaceRoutine['todoScope']
+    if (v.todoScope != null) {
+      const scope = record(v.todoScope, '할일 조회 범위')
+      if (scope.kind === 'all') todoScope = { kind: 'all' }
+      else if (scope.kind === 'case' && typeof scope.caseId === 'string' && /^[\w-]{1,100}$/.test(scope.caseId)) todoScope = { kind: 'case', caseId: scope.caseId }
+      else throw new Error('정기 업무의 할일 조회 범위를 확인해 주세요: ' + title)
+    }
+    return { id: v.id, team, title, body, time: v.time, days: v.days, ...(v.approval && { approval: v.approval as 'none' | 'required' }), ...(todoScope && { todoScope }) }
   })
 }
 
@@ -213,6 +255,11 @@ export class Departments {
     return new Departments(home, localFiles(home))
   }
 
+  /** Office-wide departments for either 'local' or an SSH scope ('ssh://<profileId>/'). */
+  static forScope(scope?: string): Promise<Departments> {
+    return Departments.forWorkspace(scope && scope.startsWith('ssh://') ? scope : '')
+  }
+
   // Several case boards on one machine share these files.
   private serial<T>(work: () => Promise<T>): Promise<T> {
     const result = (queues.get(this.home) ?? Promise.resolve()).then(work)
@@ -239,9 +286,11 @@ export class Departments {
           if (text === null) warnings.push('부서 규칙 파일이 없습니다: ' + path)
           else value[key] = text
         }
+        if (value.default_model != null) value.defaultModel = value.default_model
         if (value.warn_instruction_usd != null) value.warnInstructionUsd = value.warn_instruction_usd
         if (value.warn_monthly_usd != null) value.warnMonthlyUsd = value.warn_monthly_usd
         if (value.stop_instruction_usd != null) value.stopInstructionUsd = value.stop_instruction_usd
+        delete value.default_model
         delete value.warn_instruction_usd
         delete value.warn_monthly_usd
         delete value.stop_instruction_usd
@@ -282,6 +331,8 @@ export class Departments {
       for (const team of teams) {
         const stem = fileStem(team.name)
         const row: Record<string, unknown> = { name: team.name, color: team.color }
+        if (team.mode) row.mode = team.mode
+        if (team.defaultModel) row.default_model = team.defaultModel
         if (team.description) row.description = team.description
         if (team.rules) {
           row.rules = 'rules/' + stem + '.md'

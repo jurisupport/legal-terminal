@@ -837,6 +837,9 @@ const workBoard: BoardApi = {
   reorder: (workspace, ids) => ipcRenderer.invoke('workBoard:reorder', workspace, ids),
   configure: (workspace, patch) => ipcRenderer.invoke('workBoard:configure', workspace, patch),
   saveTeams: (workspace, teams) => ipcRenderer.invoke('workBoard:saveTeams', workspace, teams),
+  saveDepartmentBundle: (workspace, bundle) => ipcRenderer.invoke('workBoard:saveDepartmentBundle', workspace, bundle),
+  draftDepartment: (workspace, input) => ipcRenderer.invoke('workBoard:draftDepartment', workspace, input),
+  saveRoutines: (workspace, routines) => ipcRenderer.invoke('workBoard:saveRoutines', workspace, routines),
   restoreTeams: (workspace, id) => ipcRenderer.invoke('workBoard:restoreTeams', workspace, id),
   importLegacyTeams: (workspace) => ipcRenderer.invoke('workBoard:importLegacyTeams', workspace),
   suggestedTeams: (workspace) => ipcRenderer.invoke('workBoard:suggestedTeams', workspace),
@@ -857,8 +860,21 @@ const workBoard: BoardApi = {
   }
 }
 
+const departments: import('../shared/workBoard').DepartmentsApi = {
+  snapshot: (scope) => ipcRenderer.invoke('departments:snapshot', scope),
+  save: (scope, teams) => ipcRenderer.invoke('departments:save', scope, teams),
+  saveBundle: (scope, bundle) => ipcRenderer.invoke('departments:saveBundle', scope, bundle),
+  restore: (scope, versionId) => ipcRenderer.invoke('departments:restore', scope, versionId),
+  suggested: (scope) => ipcRenderer.invoke('departments:suggested', scope),
+  agentFile: (scope, name) => ipcRenderer.invoke('departments:agentFile', scope, name),
+  saveAgentFile: (scope, file, mode) => ipcRenderer.invoke('departments:saveAgentFile', scope, file, mode),
+  removeAgentFile: (scope, name) => ipcRenderer.invoke('departments:removeAgentFile', scope, name),
+  draftWithAi: (scope, input) => ipcRenderer.invoke('departments:draftWithAi', scope, input)
+}
+
 const api = {
   workBoard,
+  departments,
   claudeRemoteControl: {
     open: (input) => ipcRenderer.invoke('claudeRemoteControl:open', input),
     bounds: (id, bounds) => ipcRenderer.invoke('claudeRemoteControl:bounds', id, bounds),

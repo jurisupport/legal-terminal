@@ -3,6 +3,21 @@ import * as pdfjs from 'pdfjs-dist'
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist'
 import PdfJsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?worker&inline'
 import { parseRecordOutline, type ParsedRecord } from './recordOutline'
+import { appToast } from '../ui/AppFeedback'
+import {
+  IconChevronLeft,
+  IconChevronRight,
+  IconClaude,
+  IconCrop,
+  IconDownload,
+  IconFitPage,
+  IconFitWidth,
+  IconHand,
+  IconMinus,
+  IconPlus,
+  IconRotateLeft,
+  IconRotateRight
+} from '../icons/Icons'
 
 export type PdfZoomMode = 'fit_page' | 'fit_width' | 'custom'
 export interface PdfViewStatus {
@@ -720,11 +735,12 @@ export default function PdfViewer({
   return (
     <div className="pdf-viewer">
       <div className="pdf-toolbar">
-        <button className="tb-btn" onClick={goPrev} disabled={page <= 1 && !onPrevDoc} title="이전 페이지">
-          ◀
+        <button className="tb-btn" onClick={goPrev} disabled={page <= 1 && !onPrevDoc} title="이전 페이지" aria-label="이전 페이지">
+          <IconChevronLeft size={14} />
         </button>
         <input
           className="pdf-page-input"
+          aria-label="페이지 번호"
           value={page}
           onChange={(e) => {
             const n = parseInt(e.target.value.replace(/\D/g, ''), 10)
@@ -737,56 +753,61 @@ export default function PdfViewer({
           onClick={goNext}
           disabled={numPages === 0 || (page >= numPages && !onNextDoc)}
           title="다음 페이지"
+          aria-label="다음 페이지"
         >
-          ▶
+          <IconChevronRight size={14} />
         </button>
 
         <span className="tb-divider" />
 
-        <button className={`tb-btn ${mode === 'fit_page' ? 'on' : ''}`} title="쪽 맞춤" onClick={() => setMode('fit_page')}>
-          쪽
+        <button className={`tb-btn ${mode === 'fit_page' ? 'on' : ''}`} title="쪽 맞춤" aria-label="쪽 맞춤" aria-pressed={mode === 'fit_page'} onClick={() => setMode('fit_page')}>
+          <IconFitPage size={14} />
         </button>
-        <button className={`tb-btn ${mode === 'fit_width' ? 'on' : ''}`} title="폭 맞춤" onClick={() => setMode('fit_width')}>
-          폭
+        <button className={`tb-btn ${mode === 'fit_width' ? 'on' : ''}`} title="폭 맞춤" aria-label="폭 맞춤" aria-pressed={mode === 'fit_width'} onClick={() => setMode('fit_width')}>
+          <IconFitWidth size={14} />
         </button>
-        <button className="tb-btn" onClick={() => zoomBy(1 / 1.1)} title="축소">
-          －
+        <button className="tb-btn" onClick={() => zoomBy(1 / 1.1)} title="축소" aria-label="축소">
+          <IconMinus size={14} />
         </button>
         <button className="tb-btn pct" title="100%로" onClick={() => { setMode('custom'); setCustomScale(1) }}>
           {effPct}%
         </button>
-        <button className="tb-btn" onClick={() => zoomBy(1.1)} title="확대">
-          ＋
+        <button className="tb-btn" onClick={() => zoomBy(1.1)} title="확대" aria-label="확대">
+          <IconPlus size={14} />
         </button>
 
         <button
           className={`tb-btn ${panMode ? 'on' : ''}`}
           title={panMode ? '손 도구 켜짐' : '손 도구'}
+          aria-label={panMode ? '손 도구 켜짐' : '손 도구'}
+          aria-pressed={panMode}
           onClick={() => setPanMode((v) => !v)}
         >
-          손
+          <IconHand size={14} />
         </button>
 
         <span className="tb-divider" />
 
-        <button className={`tb-btn ${cropOn ? 'on' : ''}`} title="여백 자르기 (전체 문서 적용)" onClick={() => onCropOn(!cropOn)}>
-          ✂
+        <button className={`tb-btn ${cropOn ? 'on' : ''}`} title="여백 자르기 (전체 문서 적용)" aria-label="여백 자르기" aria-pressed={cropOn} onClick={() => onCropOn(!cropOn)}>
+          <IconCrop size={14} />
         </button>
         {cropOn && (
           <>
             <button
               className="tb-btn"
               title="여백 비율 감소"
+              aria-label="여백 비율 감소"
               onClick={() =>
                 onCropRatio(CROP_OPTIONS[Math.max(0, CROP_OPTIONS.indexOf(cropRatio) - 1)] ?? cropRatio)
               }
             >
-              －
+              <IconMinus size={13} />
             </button>
             <span className="tb-pct">{Math.round(cropRatio * 100)}%</span>
             <button
               className="tb-btn"
               title="여백 비율 증가"
+              aria-label="여백 비율 증가"
               onClick={() =>
                 onCropRatio(
                   CROP_OPTIONS[Math.min(CROP_OPTIONS.length - 1, CROP_OPTIONS.indexOf(cropRatio) + 1)] ??
@@ -794,18 +815,18 @@ export default function PdfViewer({
                 )
               }
             >
-              ＋
+              <IconPlus size={13} />
             </button>
           </>
         )}
 
         <span className="tb-divider" />
 
-        <button className="tb-btn" title="좌회전" onClick={() => setRotation((rot) => (rot + 270) % 360)}>
-          ↺
+        <button className="tb-btn" title="좌회전" aria-label="좌회전" onClick={() => setRotation((rot) => (rot + 270) % 360)}>
+          <IconRotateLeft size={14} />
         </button>
-        <button className="tb-btn" title="우회전" onClick={() => setRotation((rot) => (rot + 90) % 360)}>
-          ↻
+        <button className="tb-btn" title="우회전" aria-label="우회전" onClick={() => setRotation((rot) => (rot + 90) % 360)}>
+          <IconRotateRight size={14} />
         </button>
 
         <span className="tb-divider" />
@@ -813,23 +834,26 @@ export default function PdfViewer({
         <button
           className="tb-btn"
           title="이 서류를 내 컴퓨터에 저장"
+          aria-label="이 서류를 내 컴퓨터에 저장"
           onClick={() => {
             void window.lt.fs
               .download(path)
               .then((r) => {
-                if (!r.canceled && !r.ok) void window.lt.dialog.alert('다운로드 실패: ' + (r.error ?? '알 수 없는 오류'))
+                if (!r.canceled && !r.ok) appToast('다운로드 실패: ' + (r.error ?? '알 수 없는 오류'), 'error')
+                else if (!r.canceled && r.ok) appToast('서류를 저장했습니다.', 'success')
               })
-              .catch((e) => void window.lt.dialog.alert('다운로드 실패: ' + String(e)))
+              .catch((e) => appToast('다운로드 실패: ' + String(e), 'error'))
           }}
         >
-          ⬇
+          <IconDownload size={14} />
         </button>
 
         {onAskDoc && (
           <>
             <span className="tb-divider" />
-            <button className="tb-btn tb-ask" title="이 문서에 대해 Claude에 묻기" onClick={onAskDoc}>
-              ✳ Claude
+            <button className="tb-btn tb-ask" title="이 문서에 대해 AI에 묻기" onClick={onAskDoc}>
+              <IconClaude size={13} />
+              <span>AI 질문</span>
             </button>
           </>
         )}

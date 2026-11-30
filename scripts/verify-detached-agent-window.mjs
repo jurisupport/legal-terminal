@@ -115,6 +115,7 @@ function runApp({ root, temp, closeMode }) {
       return { ok: true, session: sessions.get(args[0]) }
     }
     if (channel === 'agent:models') return { ok: true, models: [] }
+    if (channel === 'agent:departments') return { ok: true, departments: [] }
     if (channel === 'fs:stat') return { ok: true, isDir: false }
     if (channel === 'agent:send') {
       if (failSend) { failSend = false; return { ok: false, error: '포크 질문 전송 실패 검증' } }
@@ -334,7 +335,7 @@ function runApp({ root, temp, closeMode }) {
         const sendCount = sends().length
         await writeDraft('일반 Fork에서 이어서 쓸 입력')
         await attach()
-        await evaluate(source, `${panel}.querySelector('button[aria-label="Fork"]').click()`)
+        await evaluate(source, `${panel}.querySelector('button[aria-label="새 대화로 분기"], button[aria-label="Fork"]').click()`)
         await wait('original Fork primes context', () => sends().length === sendCount + 1)
         assert.equal(windows.length, 1)
         assert.equal(await evaluate(source, `${input}.value`), '일반 Fork에서 이어서 쓸 입력')

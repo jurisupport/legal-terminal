@@ -149,7 +149,7 @@ export class WorkBoardStore {
     const taskName = /^([A-Za-z0-9_-]+)(?:\.(?:report|review))?\.md$/.exec(name)
     const archived = /^_보관\/([a-zA-Z0-9_-]+)\/\1(?:\.(?:report|review))?\.md$/.exec(name)
     const edited = /^_보관\/수정-[a-f0-9]{64}\.(?:report|review)\.md$/.test(name)
-    if (!edited && !(archived && validId(archived[1])) && !(taskName && validId(taskName[1])) && name !== '_보고서양식.md' && name !== 'teams.yaml' && name !== '_배분기' && name !== '_배분기-활동' && !/^_일일보고\/\d{4}-\d\d-\d\d\.(?:md|html)$/.test(name)) {
+    if (!edited && !(archived && validId(archived[1])) && !(taskName && validId(taskName[1])) && name !== '_보고서양식.md' && name !== 'teams.yaml' && name !== 'routines.yaml' && name !== '_배분기' && name !== '_배분기-활동' && !/^_일일보고\/\d{4}-\d\d-\d\d\.(?:md|html)$/.test(name)) {
       throw new Error('올바르지 않은 보드 파일 이름입니다.')
     }
     return this.location(name)

@@ -1,13 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
-import type { BoardAgent, BoardDecision, BoardDepartments, BoardDraft, BoardSettings, BoardSnapshot, BoardTask, BoardTeam, BoardTodoScope } from '../shared/workBoard'
+import { dump, JSON_SCHEMA, load } from 'js-yaml'
+import type { BoardAgent, BoardDecision, BoardDepartments, BoardDraft, BoardSettings, BoardSnapshot, BoardTask, BoardTeam, BoardTodoScope, BoardWorkspaceRoutine, DepartmentBundleSave } from '../shared/workBoard'
 import { boardDelegates, boardRoutineDue, boardRouted, isBoardChiefTask, boardInstructionCost, formatUsd, isBoardDepartmentTask, boardDocumentPaths, boardFollowUpContext, boardFollowUpRevision, boardReferencePaths, boardMutationIssue, boardReportAvailable, boardRequestsTodoRead, boardResultKind, boardRevision, canRetryAsReport, isBoardReport, isBoardDecisionPending, isBoardDocumentPath, isBoardTodoReview, isBoardWorkLogReview } from '../shared/workBoard'
 import { workspaceDocumentPath } from '../shared/workBoardDocuments'
 import { kstDateKey } from '../shared/todoSummary'
 import { WorkBoardStore, followUpSnapshot, maxCardSessions, unreadReportReceipt } from './workBoardStore'
 import { boardRunCost, runBoardAgent, listBoardAgents, type BoardDepartmentContext } from './workBoardRunner'
-import { Departments, departmentOverlaps, fromLegacyTeams, suggestedDepartments } from './departments'
+import { Departments, departmentOverlaps, fromLegacyTeams, suggestedDepartments, validWorkspaceRoutines } from './departments'
 import { readBoardAgentFile, removeBoardAgentFile, writeBoardAgentFile } from './boardAgentFiles'
 import { getBoardTodoAccount, readBoardMcpTodos, readBoardTodos } from './workBoardTodos'
 import { verifyBoardTodoScope } from './workBoardScope'
@@ -107,6 +108,7 @@ export class WorkBoard {
   private prefs = defaults
   private agents: BoardAgent[] = []
   private teams: BoardTeam[] = []
+  private routines: BoardWorkspaceRoutine[] = []
   private departmentInfo: BoardDepartments = { home: '', history: [], usage: {}, legacy: [], overlaps: [] }
   private office?: Promise<Departments>
   private tasks: BoardTask[] = []
@@ -267,17 +269,33 @@ export class WorkBoard {
       return []
     })
     const { teams, departments } = await this.loadDepartments(agents)
+    const routines = await this.loadRoutines()
     const warnings = this.store.warnings.join('\n')
     if (warnings !== this.warnings) {
       this.warnings = warnings
       if (warnings) this.changed(warnings)
     }
-    if (wasWritable !== this.writable || JSON.stringify([tasks, teams, agents, departments]) !== JSON.stringify([this.tasks, this.teams, this.agents, this.departmentInfo])) {
+    if (wasWritable !== this.writable || JSON.stringify([tasks, teams, agents, departments, routines]) !== JSON.stringify([this.tasks, this.teams, this.agents, this.departmentInfo, this.routines])) {
       this.tasks = tasks
       this.teams = teams
+      this.routines = routines
       this.departmentInfo = departments
       this.agents = agents
       this.changed()
+    }
+  }
+
+  private async loadRoutines(): Promise<BoardWorkspaceRoutine[]> {
+    try {
+      const source = await this.store.readText('routines.yaml')
+      if (source === null) return []
+      const data = load(source, { schema: JSON_SCHEMA })
+      const rows = data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, unknown>).routines ?? [] : []
+      return validWorkspaceRoutines(rows)
+    } catch (error) {
+      const text = '정기 업무 설정 · ' + (error instanceof Error ? error.message : String(error))
+      if (!this.store.warnings.includes(text)) this.store.warnings.push(text)
+      return this.routines
     }
   }
 
@@ -307,7 +325,7 @@ export class WorkBoard {
     await this.tail
     return {
       workspace: this.workspace, tasks: structuredClone(this.tasks), settings: { ...this.prefs }, agents: this.agents,
-      teams: this.teams, departments: structuredClone(this.departmentInfo), folder: this.folder, warnings: [...this.store.warnings], readOnly: !this.writable, ownerRevision: this.observedOwner ? ownerRevision(this.observedOwner) : undefined
+      teams: this.teams, routines: structuredClone(this.routines), departments: structuredClone(this.departmentInfo), folder: this.folder, warnings: [...this.store.warnings], readOnly: !this.writable, ownerRevision: this.observedOwner ? ownerRevision(this.observedOwner) : undefined
     }
   }
 
@@ -563,6 +581,36 @@ export class WorkBoard {
 
   saveTeams(input: BoardTeam[]) {
     return this.updateDepartments(office => office.save(input))
+  }
+
+  /** Atomically writes any newly drafted specialist files and saves the updated department list. */
+  async saveDepartmentBundle(bundle: DepartmentBundleSave) {
+    await this.serialOwner(async () => {
+      const office = await this.departments()
+      const existingNames = new Set(this.agents.map(agent => agent.name))
+      for (const file of bundle.newMembers ?? []) {
+        const mode = existingNames.has(file.name) ? 'update' : 'create'
+        const previous = await writeBoardAgentFile(this.workspace, file, mode, [...existingNames])
+        if (previous !== null) await office.keepAgent(file.name, previous)
+        existingNames.add(file.name)
+      }
+      this.teams = await office.save(bundle.teams)
+      this.agents = await listBoardAgents(this.workspace)
+      this.departmentInfo = (await this.loadDepartments(this.agents)).departments
+      this.changed()
+    })
+    this.tick()
+  }
+
+  async saveRoutines(input: BoardWorkspaceRoutine[]) {
+    await this.serialOwner(async () => {
+      const teams = await (await this.departments()).teams()
+      const valid = validWorkspaceRoutines(input, teams.map(team => team.name))
+      await this.store.writeText('routines.yaml', dump({ routines: valid }, { noRefs: true, lineWidth: -1 }))
+      this.routines = valid
+      this.changed()
+    })
+    this.tick()
   }
 
   restoreTeams(versionId: string) {
@@ -935,10 +983,23 @@ export class WorkBoard {
 
   private dueRoutines() {
     const here = new Set([this.workspace, ...this.workspaceAliases()])
-    return this.teams.flatMap(team => (team.routines ?? []).filter(routine => here.has(routine.workspace)).flatMap(routine => {
+    const seen = new Set<string>()
+    const due: { team: BoardTeam; routine: Pick<BoardWorkspaceRoutine, 'id' | 'title' | 'body' | 'time' | 'days' | 'approval' | 'todoScope'>; date: string }[] = []
+    for (const routine of this.routines) {
+      const team = this.teams.find(candidate => candidate.name === routine.team)
+      if (!team) continue
+      seen.add(routine.id)
       const date = boardRoutineDue(routine, this.routineRuns[routine.id])
-      return date ? [{ team, routine, date }] : []
-    }))
+      if (date) due.push({ team, routine, date })
+    }
+    for (const team of this.teams) {
+      for (const routine of team.routines ?? []) {
+        if (seen.has(routine.id) || !here.has(routine.workspace)) continue
+        const date = boardRoutineDue(routine, this.routineRuns[routine.id])
+        if (date) due.push({ team, routine, date })
+      }
+    }
+    return due
   }
 
   /**
@@ -1099,24 +1160,34 @@ export class WorkBoard {
         await this.transition(task, 'blocked', '부서를 찾을 수 없습니다: ' + task.team + '. 업무 보드의 부서 설정을 확인해 주세요.')
         return
       }
-      departmentContext = { team: team.name, role: 'head', rules: team.rules, leadGuide: team.leadGuide, tools: team.tools }
-      delegates = boardDelegates(task, this.tasks)
-      if (delegates.length && !task.log.some(entry => entry.text.startsWith('부서 배분 · '))) {
-        // Sub-cards were saved but the head's state was not, e.g. the app closed in between.
-        await this.transition(task, 'delegated', `부서 배분 · ${team.name} · ${delegates.length}건 (복구)`)
-        return
-      }
-      if (!delegates.length) {
-        const members = team.agents.map(name => this.agents.find(agent => agent.name === name)).filter(agent => !!agent)
-        if (team.agents.length && !members.length) {
-          await this.transition(task, 'blocked', '부서원 에이전트 정의를 찾을 수 없습니다: ' + team.agents.join(', ') + '. 에이전트 폴더와 부서 설정을 확인해 주세요.')
+      if (team.mode === 'single') {
+        departmentContext = {
+          team: team.name,
+          role: 'single',
+          rules: team.rules,
+          ...(team.defaultModel ? { defaultModel: team.defaultModel } : {}),
+          tools: team.tools
+        }
+      } else {
+        departmentContext = { team: team.name, role: 'head', rules: team.rules, leadGuide: team.leadGuide, tools: team.tools }
+        delegates = boardDelegates(task, this.tasks)
+        if (delegates.length && !task.log.some(entry => entry.text.startsWith('부서 배분 · '))) {
+          // Sub-cards were saved but the head's state was not, e.g. the app closed in between.
+          await this.transition(task, 'delegated', `부서 배분 · ${team.name} · ${delegates.length}건 (복구)`)
           return
         }
-        delegation = { team: team.name, members }
-      } else if (!task.log.some(entry => entry.text.startsWith('부서 보완 배분 · '))) {
-        // After reading the members' reports the head may send one, last round of follow-up work.
-        const members = team.agents.map(name => this.agents.find(agent => agent.name === name)).filter(agent => !!agent)
-        if (members.length) delegation = { team: team.name, members, supplement: true }
+        if (!delegates.length) {
+          const members = team.agents.map(name => this.agents.find(agent => agent.name === name)).filter(agent => !!agent)
+          if (team.agents.length && !members.length) {
+            await this.transition(task, 'blocked', '부서원 에이전트 정의를 찾을 수 없습니다: ' + team.agents.join(', ') + '. 에이전트 폴더와 부서 설정을 확인해 주세요.')
+            return
+          }
+          delegation = { team: team.name, members }
+        } else if (!task.log.some(entry => entry.text.startsWith('부서 보완 배분 · '))) {
+          // After reading the members' reports the head may send one, last round of follow-up work.
+          const members = team.agents.map(name => this.agents.find(agent => agent.name === name)).filter(agent => !!agent)
+          if (members.length) delegation = { team: team.name, members, supplement: true }
+        }
       }
     }
     let chief = phase === 'work' && isBoardChiefTask(task)

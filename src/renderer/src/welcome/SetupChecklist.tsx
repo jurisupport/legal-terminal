@@ -98,18 +98,29 @@ export default function SetupChecklist(): JSX.Element | null {
 
       {open && installAction && installCommand && (
         <div className="setup-install">
+          <div className="setup-install-title">처음 한 번만 AI 연결을 마쳐 주세요</div>
           <p>
-            설치기 한 번으로 Claude Code, JuriSupport 플러그인, 연결 키 등록까지 이어서 진행합니다.
-            명령을 복사해 이 컴퓨터의 {localTerminalName()}에 붙여넣고 Enter를 누르세요.
+            아래 버튼을 눌러 설치 명령을 복사한 뒤, 이 컴퓨터의 {localTerminalName()}에 붙여넣고 Enter를 누르면
+            Claude Code·JuriSupport 연동까지 자동으로 설정됩니다.
           </p>
-          <code className="setup-command">{installCommand}</code>
-          <button
-            className="setup-primary"
-            type="button"
-            onClick={() => void runAction(installAction)}
-          >
-            {copied === installCommand ? '복사했습니다' : '설치 명령 복사'}
-          </button>
+          <ol className="setup-install-steps">
+            <li><span>1</span> 설치 명령 복사</li>
+            <li><span>2</span> {localTerminalName()}에 붙여넣기 후 Enter</li>
+            <li><span>3</span> 이 화면으로 돌아오면 자동 확인</li>
+          </ol>
+          <div className="setup-install-actions">
+            <button
+              className="setup-primary"
+              type="button"
+              onClick={() => void runAction(installAction)}
+            >
+              {copied === installCommand ? '복사했습니다 ✓' : '설치 명령 복사'}
+            </button>
+          </div>
+          <details className="setup-cmd-details">
+            <summary>설치 명령어 직접 보기</summary>
+            <code className="setup-command">{installCommand}</code>
+          </details>
         </div>
       )}
 

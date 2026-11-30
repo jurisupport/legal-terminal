@@ -130,6 +130,7 @@ function runApp({ root, temp, screenshot }) {
     if (channel === 'agent:create') { agents.set(args[0].id, args[0]); return { ok: true } }
     if (channel === 'agent:snapshot') return { ok: true, session: agents.get(args[0]) }
     if (channel === 'agent:models') return { ok: true, models: [] }
+    if (channel === 'agent:departments') return { ok: true, teams: [], current: {} }
     if (channel === 'agent:close') return { ok: true }
     if (channel === 'dialog:message') return { response: 0 }
     throw Error(`Unexpected IPC: ${channel}`)
@@ -368,7 +369,7 @@ function runApp({ root, temp, screenshot }) {
       assert.equal(await evaluate(`document.querySelectorAll('#case-sidebar').length === 1 && !document.querySelector('.case-tabs-flyout')`), true, 'repeated case navigation keeps one sidebar visible')
       await evaluate(`document.querySelector('.activity-item[title^="탐색기 표시"]').click()`)
       await wait(() => evaluate(`!document.querySelector('.side-col')`))
-      await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: '0', code: 'Digit0', metaKey: ${process.platform === 'darwin'}, ctrlKey: ${process.platform !== 'darwin'}, bubbles: true }))`)
+      await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'O', code: 'KeyO', shiftKey: true, metaKey: ${process.platform === 'darwin'}, ctrlKey: ${process.platform !== 'darwin'}, bubbles: true }))`)
       await wait(() => evaluate(`!!document.querySelector('#case-sidebar')`))
       await evaluate(`[...document.querySelectorAll('.side-view-switch button')].find(el => el.textContent.includes('파일')).click()`)
       await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'O', code: 'KeyO', shiftKey: true, metaKey: ${process.platform === 'darwin'}, ctrlKey: ${process.platform !== 'darwin'}, bubbles: true }))`)

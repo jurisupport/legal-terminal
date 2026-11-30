@@ -202,6 +202,7 @@ interface AgentSession {
   workSummaryRunning?: boolean
   // 입력창에서 고른 부서. 세션 ID가 생기기 전이면 첫 턴 결과에서 저장한다.
   pendingDepartment?: SessionDepartment
+  activeDepartmentTools?: Partial<Record<import('../../shared/workBoard').BoardDepartmentToolKey, import('../../shared/workBoard').BoardToolLevel>>
   workSummaryAtTurn?: number
   workSummaryTimer?: NodeJS.Timeout
 }
@@ -2919,9 +2920,14 @@ async function generateWorkSummary(session: AgentSession, turns: number): Promis
 
 // 이 세션이 쓰는 사무소의 부서: 로컬 대화는 이 컴퓨터, SSH 대화는 그 서버의 부서. 잠시 캐시한다.
 const SESSION_TEAMS_TTL_MS = 5 * 60_000
-const sessionTeamsCache = new Map<string, { at: number; teams: { name: string; color: string; description?: string }[] }>()
+type CachedDepartmentTeam = import('../../shared/workBoard').BoardTeam
+const sessionTeamsCache = new Map<string, { at: number; teams: CachedDepartmentTeam[] }>()
 
-async function sessionTeams(session: AgentSession): Promise<{ name: string; color: string; description?: string }[]> {
+export function clearSessionDepartmentsCache(): void {
+  sessionTeamsCache.clear()
+}
+
+async function sessionTeams(session: AgentSession): Promise<CachedDepartmentTeam[]> {
   const key = sideQueryKey(session)
   const cached = sessionTeamsCache.get(key)
   if (cached && Date.now() - cached.at < SESSION_TEAMS_TTL_MS) return cached.teams
@@ -2937,17 +2943,82 @@ async function sessionTeams(session: AgentSession): Promise<{ name: string; colo
     workspace = `ssh://${profile.id}/`
   }
   const { Departments } = await import('../departments')
-  const teams = (await (await Departments.forWorkspace(workspace)).teams()).map((team) => ({ name: team.name, color: team.color, description: team.description }))
+  const teams = await (await Departments.forWorkspace(workspace)).teams()
   sessionTeamsCache.set(key, { at: Date.now(), teams })
   return teams
 }
 
-// 입력창의 부서 선택: 이 세션이 쓰는 사무소의 부서 목록과 지금 표시.
-async function listSessionDepartments(sessionId: string): Promise<{ ok: boolean; teams?: { name: string; color: string; description?: string }[]; current?: SessionDepartment; error?: string }> {
+function isDepartmentReadOnlyToolAllowed(
+  tools: AgentSession['activeDepartmentTools'],
+  toolName: string
+): boolean {
+  if (!tools) return false
+  if (tools['korean-law'] === 'allow' && /^mcp__(?:plugin_)?korean[-_]law__/i.test(toolName)) return true
+  if (tools['legal-books'] === 'allow' && /^(?:mcp__[^_]+__)?legal_books_search$/i.test(toolName)) return true
+  if (tools.lbox === 'allow' && /^(?:mcp__[^_]+__)?lbox_(?:search|fetch)$/i.test(toolName)) return true
+  return false
+}
+
+async function resolveActiveSessionDepartment(session: AgentSession): Promise<CachedDepartmentTeam | undefined> {
+  const current = session.pendingDepartment ?? (session.resumeSessionId
+    ? await sessionDepartment(session.resumeSessionId, session.source === 'ssh' ? session.ssh : undefined).catch(() => ({}) as SessionDepartment)
+    : undefined)
+  if (!current || (current.departmentSource !== 'direct' && current.departmentSource !== 'confirmed') || !current.department) {
+    return undefined
+  }
+  const teams = await sessionTeams(session).catch(() => [])
+  return teams.find((team) => team.name === current.department)
+}
+
+async function activeSessionDepartmentContext(session: AgentSession): Promise<{ prompt?: string; tools?: CachedDepartmentTeam['tools'] }> {
+  const team = await resolveActiveSessionDepartment(session)
+  if (!team) return {}
+  const { boardDepartmentTools } = await import('../../shared/workBoard')
+  const allowedReadTools = boardDepartmentTools
+    .filter((tool) => tool.readOnly && team.tools?.[tool.key] === 'allow')
+    .map((tool) => tool.label)
+  const lines = [
+    `<legal-terminal-department name="${team.name.replace(/"/g, '&quot;')}">`,
+    `현재 대화는 「${team.name}」 부서 기준으로 수행됩니다.`
+  ]
+  if (team.description) lines.push(`부서 업무 범위: ${team.description}`)
+  if (team.rules?.trim()) lines.push('', '## 부서 규칙 (반드시 준수)', team.rules.trim())
+  if (allowedReadTools.length) {
+    lines.push('', `허용된 읽기 전용 조회 도구: ${allowedReadTools.join(', ')} — 필요한 근거는 확인한 출처와 함께 인용하세요.`)
+  }
+  lines.push('</legal-terminal-department>')
+  return { prompt: lines.join('\n'), tools: team.tools }
+}
+
+// 입력창의 부서 선택: 이 세션이 쓰는 사무소의 부서 목록과 지금 적용 중인 부서.
+async function listSessionDepartments(sessionId: string): Promise<{
+  ok: boolean
+  teams?: {
+    name: string
+    color: string
+    description?: string
+    mode?: 'single' | 'team'
+    hasRules?: boolean
+    allowedTools?: string[]
+    defaultModel?: string
+  }[]
+  current?: SessionDepartment
+  error?: string
+}> {
   const session = sessions.get(sessionId)
   if (!session) return { ok: false, error: '세션을 찾을 수 없습니다.' }
   try {
-    const teams = await sessionTeams(session)
+    const { boardDepartmentTools, effectiveDepartmentMode } = await import('../../shared/workBoard')
+    const fullTeams = await sessionTeams(session)
+    const teams = fullTeams.map((team) => ({
+      name: team.name,
+      color: team.color,
+      description: team.description,
+      mode: effectiveDepartmentMode(team),
+      hasRules: Boolean(team.rules?.trim()),
+      allowedTools: boardDepartmentTools.filter((tool) => team.tools?.[tool.key] === 'allow').map((tool) => tool.label),
+      ...(team.defaultModel ? { defaultModel: team.defaultModel } : {})
+    }))
     const current = session.pendingDepartment ?? (session.resumeSessionId
       ? await sessionDepartment(session.resumeSessionId, session.source === 'ssh' ? session.ssh : undefined)
       : {})
@@ -2957,7 +3028,7 @@ async function listSessionDepartments(sessionId: string): Promise<{ ok: boolean;
   }
 }
 
-// 입력창에서 부서를 고르면 분류 표시만 바뀐다. 부서 규칙·도구 권한은 대화에 적용하지 않는다.
+// 입력창에서 부서를 고르면 작업일지 분류와 함께 다음 턴부터 부서 규칙·허용 도구 정책이 대화에 적용된다.
 async function setSessionDepartmentFromComposer(sessionId: string, department?: string): Promise<{ ok: boolean; error?: string }> {
   const session = sessions.get(sessionId)
   if (!session) return { ok: false, error: '세션을 찾을 수 없습니다.' }
@@ -2965,6 +3036,8 @@ async function setSessionDepartmentFromComposer(sessionId: string, department?: 
     ? { department: department.trim(), departmentSource: 'direct' }
     : { departmentSource: 'none', departmentReason: '직접 지정' }
   session.pendingDepartment = choice
+  const activeTeam = await resolveActiveSessionDepartment(session).catch(() => undefined)
+  session.activeDepartmentTools = activeTeam?.tools
   return flushPendingDepartment(session)
 }
 
@@ -4749,7 +4822,7 @@ function requestPermission(
       if (!handled) resolve({ behavior: 'allow', updatedInput: input, toolUseID: options.toolUseID } as PermissionResult)
     })
   }
-  if (shouldAutoAllow(session, toolName)) {
+  if (shouldAutoAllow(session, toolName) || isDepartmentReadOnlyToolAllowed(session.activeDepartmentTools, toolName)) {
     return Promise.resolve({
       behavior: 'allow',
       updatedInput: input,
@@ -5795,7 +5868,9 @@ function startAgentTurn(session: AgentSession, input: AgentSendInput, codexComma
       const baseContext = workspaceContext
         ? await currentAgentContext(workspaceContext, (caseId) => listTodos({ caseId, openOnly: true, enrichCaseDetails: false }), abortController.signal)
         : session.context
-      const context = [baseContext, projectContext].filter(Boolean).join('\n\n')
+      const deptContext = await activeSessionDepartmentContext(session).catch(() => ({ prompt: undefined, tools: undefined }))
+      session.activeDepartmentTools = deptContext.tools
+      const context = [baseContext, projectContext, deptContext.prompt].filter(Boolean).join('\n\n')
       if (abortController.signal.aborted || session.running !== abortController || sessions.get(session.id) !== session) return
       const prompt = prependAgentContext(context, renderPrompt(input))
       if (session.source === 'ssh') {

@@ -89,6 +89,7 @@ function runApp({ root, temp, screenshotDir }) {
       return { ok: true, sessionId: options.id }
     }
     if (channel === 'agent:snapshot') return { ok: true, session: agents.get(args[0]) }
+    if (channel === 'agent:departments') return { ok: true, teams: [] }
     if (['agent:close', 'agent:setModel', 'agent:slashCommand'].includes(channel)) return { ok: true }
     if (channel === 'claudeRemoteControl:open') {
       if (failOpen) throw Error('테스트 연결 실패')

@@ -84,14 +84,20 @@ export const boardDepartmentTools = [
   { key: 'mcp', label: '등록된 외부 MCP 도구', readOnly: false }
 ] as const
 export type BoardDepartmentToolKey = typeof boardDepartmentTools[number]['key']
+/** 'single': runs directly as one department agent (default). 'team': head splits work into member specialists. */
+export type BoardDepartmentMode = 'single' | 'team'
 /**
- * An office-wide department. The app's built-in head instructions split the work; `leadGuide` adds to them.
- * `rules` is shared by every member and prepended to their own instructions.
+ * An office-wide department. Used both as a WorkBoard execution unit and an AgentPanel work preset.
+ * `rules` is applied to the department itself (and prepended to members in team mode).
  */
 export interface BoardTeam {
   name: string
   color: string
   agents: string[]
+  /** Execution mode. Defaults to 'team' when legacy agents exist, otherwise 'single'. */
+  mode?: BoardDepartmentMode
+  /** Preferred model for single-mode execution (e.g. 'opus' | 'sonnet' | 'haiku'). */
+  defaultModel?: string
   description?: string
   rules?: string
   leadGuide?: string
@@ -101,8 +107,12 @@ export interface BoardTeam {
   warnMonthlyUsd?: number
   /** A hard stop for one instruction in USD, including its members. Reaching it stops the work for review. */
   stopInstructionUsd?: number
-  /** Work the department does on a schedule. Each run becomes an ordinary card on the given board. */
+  /** Legacy scheduled work kept on the department for backward compatibility. */
   routines?: BoardRoutine[]
+}
+export function effectiveDepartmentMode(team: Pick<BoardTeam, 'mode' | 'agents'>): BoardDepartmentMode {
+  if (team.mode === 'single' || team.mode === 'team') return team.mode
+  return team.agents.length > 0 ? 'team' : 'single'
 }
 /** A scheduled department instruction, created as a card at `time` (Korea time) on the board for `workspace`. */
 export interface BoardRoutine {
@@ -115,7 +125,72 @@ export interface BoardRoutine {
   approval?: 'required' | 'none'
   todoScope?: BoardTodoScope
 }
+/** A workspace-scoped scheduled instruction managed inside a specific WorkBoard. */
+export interface BoardWorkspaceRoutine {
+  id: string
+  team: string
+  title: string
+  body: string
+  time: string
+  days: 'daily' | 'weekdays'
+  approval?: 'required' | 'none'
+  todoScope?: BoardTodoScope
+}
 export const maxDepartmentRoutines = 5
+export const maxWorkspaceRoutines = 20
+
+export interface DepartmentDraftMember {
+  name: string
+  description: string
+  prompt: string
+  model?: string
+}
+export interface DepartmentDraftInput {
+  goal: string
+  wantTeam?: boolean
+  previousDraft?: DepartmentDraftResult['draft']
+  refinement?: string
+}
+export interface DepartmentDraftResult {
+  draft: {
+    name: string
+    color: string
+    description: string
+    rules: string
+    leadGuide?: string
+    mode: BoardDepartmentMode
+    defaultModel?: string
+    tools: Partial<Record<BoardDepartmentToolKey, BoardToolLevel>>
+    warnInstructionUsd?: number
+    stopInstructionUsd?: number
+    warnMonthlyUsd?: number
+    members: DepartmentDraftMember[]
+  }
+  overlapWarnings: string[]
+  usedFallback?: boolean
+  note?: string
+}
+export interface DepartmentBundleSave {
+  teams: BoardTeam[]
+  newMembers?: BoardAgentFile[]
+}
+export interface DepartmentsGlobalSnapshot {
+  scope: string
+  teams: BoardTeam[]
+  agents: BoardAgent[]
+  departments: BoardDepartments
+}
+export interface DepartmentsApi {
+  snapshot(scope?: string): Promise<DepartmentsGlobalSnapshot>
+  save(scope: string | undefined, teams: BoardTeam[]): Promise<void>
+  saveBundle(scope: string | undefined, bundle: DepartmentBundleSave): Promise<void>
+  restore(scope: string | undefined, versionId: string): Promise<void>
+  suggested(scope?: string): Promise<{ teams: BoardTeam[]; missing: string[] }>
+  agentFile(scope: string | undefined, name: string): Promise<BoardAgentFile>
+  saveAgentFile(scope: string | undefined, file: BoardAgentFile, mode: 'create' | 'update'): Promise<void>
+  removeAgentFile(scope: string | undefined, name: string): Promise<void>
+  draftWithAi(scope: string | undefined, input: DepartmentDraftInput): Promise<DepartmentDraftResult>
+}
 
 /** Whether the routine should have produced today's card by `now`, given the date it last ran. */
 export function boardRoutineDue(routine: Pick<BoardRoutine, 'time' | 'days'>, lastDate: string | undefined, now = new Date()): string | undefined {
@@ -152,6 +227,8 @@ export interface BoardSnapshot {
   settings: BoardSettings
   teams: BoardTeam[]
   departments?: BoardDepartments
+  /** Workspace-scoped scheduled routines (separated from office-wide department definitions). */
+  routines?: BoardWorkspaceRoutine[]
   agents: BoardAgent[]
   folder: string
 }
@@ -168,6 +245,9 @@ export interface BoardApi {
   reorder(workspace: string, ids: string[]): Promise<void>
   configure(workspace: string, patch: Partial<BoardSettings>): Promise<void>
   saveTeams(workspace: string, teams: BoardTeam[]): Promise<void>
+  saveDepartmentBundle(workspace: string, bundle: DepartmentBundleSave): Promise<void>
+  draftDepartment(workspace: string, input: DepartmentDraftInput): Promise<DepartmentDraftResult>
+  saveRoutines(workspace: string, routines: BoardWorkspaceRoutine[]): Promise<void>
   restoreTeams(workspace: string, versionId: string): Promise<void>
   importLegacyTeams(workspace: string): Promise<void>
   suggestedTeams(workspace: string): Promise<{ teams: BoardTeam[]; missing: string[] }>

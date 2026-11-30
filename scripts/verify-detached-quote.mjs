@@ -71,6 +71,7 @@ function runApp({ root, temp }) {
     if (channel === 'agent:create') { sessions.set(args[0].id, args[0]); return { ok: true } }
     if (channel === 'agent:snapshot') return { ok: true, session: sessions.get(args[0]) }
     if (channel === 'agent:models') return { ok: true, models: [] }
+    if (channel === 'agent:departments') return { ok: true, teams: [] }
     if (['agent:send', 'agent:close', 'workspace:autoSave', 'workspace:autoObserve', 'sessions:remember', 'fs:createFile', 'fs:ensureDir'].includes(channel)) return { ok: true }
     throw Error(`Unexpected IPC: ${channel}`)
   })

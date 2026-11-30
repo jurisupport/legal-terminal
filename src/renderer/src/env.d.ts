@@ -476,9 +476,16 @@ export interface SessionDepartmentInput {
   source: 'direct' | 'confirmed' | 'none'
 }
 
+export interface AgentDepartmentItem extends WorkLogDepartment {
+  mode?: 'single' | 'team'
+  hasRules?: boolean
+  allowedTools?: string[]
+  defaultModel?: string
+}
+
 export interface AgentDepartmentsResult {
   ok: boolean
-  teams?: WorkLogDepartment[]
+  teams?: AgentDepartmentItem[]
   current?: { department?: string; departmentSource?: DepartmentSource; departmentReason?: string }
   error?: string
 }
@@ -550,7 +557,10 @@ export interface OfficeProfileSettings {
   logoPath?: string
 }
 
+export type AppTheme = 'dark' | 'light' | 'sepia' | 'system'
+
 export interface AppSettings {
+  theme?: AppTheme
   claudeRemoteConnections?: RemoteControlConnection[]
   officeProfile?: OfficeProfileSettings
   draftsRoot?: string
@@ -892,6 +902,7 @@ export interface TodoTerminalResult {
 
 export interface LtApi {
   workBoard: BoardApi
+  departments: import('../../shared/workBoard').DepartmentsApi
   claudeRemoteControl: ClaudeRemoteControlApi
   remotion: {
     open(options: RemotionPreviewOptions): Promise<RemotionPreviewResult>

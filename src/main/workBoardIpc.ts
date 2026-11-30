@@ -7,7 +7,12 @@ import { downloadBoardDocument, downloadBoardReport } from './workBoardDownload'
 import { readBoardDocumentText } from './workBoardDocumentText'
 import { boardTodoCaseIds } from './workBoardScope'
 import { isRemote, makeRemote, parseRemote, rfsRealpath } from './remoteFs'
-import type { BoardDecision, BoardDraft, BoardSettings, BoardTeam, BoardTodoScope } from '../shared/workBoard'
+import { Departments, departmentOverlaps, suggestedDepartments } from './departments'
+import { listBoardAgents } from './workBoardRunner'
+import { readBoardAgentFile, removeBoardAgentFile, writeBoardAgentFile } from './boardAgentFiles'
+import { draftDepartmentWithAi } from './departmentWizard'
+import { clearSessionDepartmentsCache } from './agent/agent-service'
+import type { BoardDecision, BoardDraft, BoardSettings, BoardTeam, BoardTodoScope, BoardWorkspaceRoutine, DepartmentBundleSave, DepartmentDraftInput, DepartmentsGlobalSnapshot } from '../shared/workBoard'
 import type { WorkLogBoardCard } from './workLogData'
 
 let workLogSource: ((since: number) => Promise<WorkLogBoardCard[]>) | undefined
@@ -157,13 +162,118 @@ export function registerWorkBoards(): () => void {
   handle('decide', async (w: string, id: string, action: BoardDecision, reason?: string, expectedRevision?: string, todoScope?: BoardTodoScope) => (await open(w)).decide(id, action, reason, expectedRevision, todoScope))
   handle('reorder', async (w: string, ids: string[]) => (await open(w)).reorder(ids))
   handle('configure', async (w: string, patch: Partial<BoardSettings>) => (await open(w)).configure(patch))
-  handle('saveTeams', async (w: string, teams: BoardTeam[]) => (await open(w)).saveTeams(teams))
-  handle('restoreTeams', async (w: string, id: string) => (await open(w)).restoreTeams(id))
-  handle('importLegacyTeams', async (w: string) => (await open(w)).importLegacyTeams())
+  function broadcastDepartmentChange(scopeKey: string) {
+    clearSessionDepartmentsCache()
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('workBoard:changed', scopeKey)
+    }
+  }
+  const normalizeScope = (scope?: string): string => (scope && scope.startsWith('ssh://') ? scope : '')
+  async function globalDepartmentSnapshot(scope?: string): Promise<DepartmentsGlobalSnapshot> {
+    const normalized = normalizeScope(scope)
+    const office = await Departments.forScope(normalized)
+    const agents = await listBoardAgents(normalized).catch(() => [])
+    const teams = await office.teams()
+    return {
+      scope: normalized || 'local',
+      teams,
+      agents,
+      departments: {
+        home: office.home,
+        history: await office.history(),
+        usage: await office.usage(),
+        legacy: [],
+        overlaps: departmentOverlaps(teams, agents)
+      }
+    }
+  }
+  handle('saveTeams', async (w: string, teams: BoardTeam[]) => {
+    await (await open(w)).saveTeams(teams)
+    clearSessionDepartmentsCache()
+  })
+  handle('saveDepartmentBundle', async (w: string, bundle: DepartmentBundleSave) => {
+    await (await open(w)).saveDepartmentBundle(bundle)
+    clearSessionDepartmentsCache()
+  })
+  handle('draftDepartment', async (w: string, input: DepartmentDraftInput) => {
+    const data = await (await open(w)).snapshot()
+    return draftDepartmentWithAi(input, data.teams, data.agents)
+  })
+  handle('saveRoutines', async (w: string, routines: BoardWorkspaceRoutine[]) => (await open(w)).saveRoutines(routines))
+  handle('restoreTeams', async (w: string, id: string) => {
+    await (await open(w)).restoreTeams(id)
+    clearSessionDepartmentsCache()
+  })
+  handle('importLegacyTeams', async (w: string) => {
+    await (await open(w)).importLegacyTeams()
+    clearSessionDepartmentsCache()
+  })
   handle('suggestedTeams', async (w: string) => (await open(w)).suggestedTeams())
   handle('agentFile', async (w: string, name: string) => (await open(w)).agentFile(name))
-  handle('saveAgentFile', async (w: string, file: unknown, mode: unknown) => (await open(w)).saveAgentFile(file, mode === 'create' ? 'create' : 'update'))
-  handle('removeAgentFile', async (w: string, name: string) => (await open(w)).removeAgentFile(name))
+  handle('saveAgentFile', async (w: string, file: unknown, mode: unknown) => {
+    await (await open(w)).saveAgentFile(file, mode === 'create' ? 'create' : 'update')
+    clearSessionDepartmentsCache()
+  })
+  handle('removeAgentFile', async (w: string, name: string) => {
+    await (await open(w)).removeAgentFile(name)
+    clearSessionDepartmentsCache()
+  })
+
+  // App-wide global department management (works without opening any specific folder WorkBoard).
+  function handleDepartments<A extends unknown[]>(name: string, fn: (...args: A) => unknown) {
+    ipcMain.handle('departments:' + name, (event, ...args) => { trusted(event); return fn(...args as A) })
+  }
+  handleDepartments('snapshot', (scope?: string) => globalDepartmentSnapshot(scope))
+  handleDepartments('save', async (scope: string | undefined, teams: BoardTeam[]) => {
+    const normalized = normalizeScope(scope)
+    await (await Departments.forScope(normalized)).save(teams)
+    broadcastDepartmentChange(normalized || 'local')
+  })
+  handleDepartments('saveBundle', async (scope: string | undefined, bundle: DepartmentBundleSave) => {
+    const normalized = normalizeScope(scope)
+    const office = await Departments.forScope(normalized)
+    const existing = await listBoardAgents(normalized).catch(() => [])
+    const existingNames = new Set(existing.map(a => a.name))
+    for (const file of bundle.newMembers ?? []) {
+      const mode = existingNames.has(file.name) ? 'update' : 'create'
+      const previous = await writeBoardAgentFile(normalized, file, mode, [...existingNames])
+      if (previous !== null) await office.keepAgent(file.name, previous)
+      existingNames.add(file.name)
+    }
+    await office.save(bundle.teams)
+    broadcastDepartmentChange(normalized || 'local')
+  })
+  handleDepartments('restore', async (scope: string | undefined, versionId: string) => {
+    const normalized = normalizeScope(scope)
+    await (await Departments.forScope(normalized)).restore(versionId)
+    broadcastDepartmentChange(normalized || 'local')
+  })
+  handleDepartments('suggested', async (scope?: string) => {
+    const normalized = normalizeScope(scope)
+    const agents = await listBoardAgents(normalized).catch(() => [])
+    return suggestedDepartments(agents)
+  })
+  handleDepartments('agentFile', (scope: string | undefined, name: string) =>
+    readBoardAgentFile(normalizeScope(scope), name))
+  handleDepartments('saveAgentFile', async (scope: string | undefined, file: unknown, mode: unknown) => {
+    const normalized = normalizeScope(scope)
+    const existing = await listBoardAgents(normalized).catch(() => [])
+    const previous = await writeBoardAgentFile(normalized, file, mode === 'create' ? 'create' : 'update', existing.map(a => a.name))
+    if (previous !== null) await (await Departments.forScope(normalized)).keepAgent((file as { name: string }).name, previous)
+    broadcastDepartmentChange(normalized || 'local')
+  })
+  handleDepartments('removeAgentFile', async (scope: string | undefined, name: string) => {
+    const normalized = normalizeScope(scope)
+    const office = await Departments.forScope(normalized)
+    const using = (await office.teams()).filter(team => team.agents.includes(name)).map(team => team.name)
+    if (using.length) throw new Error(`이 전문가가 들어 있는 부서가 있습니다. 먼저 부서에서 빼고 저장해 주세요: ${using.join(', ')}`)
+    await office.keepAgent(name, await removeBoardAgentFile(normalized, name))
+    broadcastDepartmentChange(normalized || 'local')
+  })
+  handleDepartments('draftWithAi', async (scope: string | undefined, input: DepartmentDraftInput) => {
+    const snap = await globalDepartmentSnapshot(scope)
+    return draftDepartmentWithAi(input, snap.teams, snap.agents)
+  })
   handle('detail', async (w: string, id: string) => (await open(w)).detail(id))
   handle('documentPath', async (w: string, id: string, path: string) => (await open(w)).documentPath(id, path))
   handle('documentText', async (w: string, id: string, path: string, offset: number = 0) =>

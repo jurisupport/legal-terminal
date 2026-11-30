@@ -22,6 +22,7 @@ import {
   IconClaude,
   IconFork,
   IconMention,
+  IconMore,
   IconSend,
   IconStop,
   IconTerminal,
@@ -4051,37 +4052,59 @@ export default function AgentPanel({
           {onFork && (
             <button
               className="agent-icon-btn"
-              title="현재 대화 맥락을 새 Agent 세션으로 fork"
-              aria-label="Fork"
+              title="현재 대화 맥락을 이어 새 대화 탭으로 분기"
+              aria-label="새 대화로 분기"
               onClick={onFork}
             >
               <IconFork />
             </button>
           )}
-          {onWorktreeFork && (
-            <button
-              className="agent-icon-btn"
-              disabled={Boolean(ssh)}
-              title={
-                ssh
-                  ? '원격 Agent 탭은 아직 worktree fork를 지원하지 않습니다'
-                  : 'Git worktree를 만들고 새 Agent 탭에서 열기'
-              }
-              aria-label="Worktree Fork"
-              onClick={onWorktreeFork}
-            >
-              <IconWorktree />
-            </button>
-          )}
-          {onOpenTerminal && (
-            <button
-              className="agent-icon-btn"
-              title="터미널로 열기"
-              aria-label="터미널로 열기"
-              onClick={onOpenTerminal}
-            >
-              <IconTerminal />
-            </button>
+          {(onWorktreeFork || onOpenTerminal) && (
+            <details className="agent-head-more">
+              <summary
+                className="agent-icon-btn"
+                title="고급 작업 (독립 사본 분기 · 터미널)"
+                aria-label="고급 작업 더보기"
+              >
+                <IconMore />
+              </summary>
+              <div className="agent-head-more-menu" role="menu">
+                {onWorktreeFork && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={Boolean(ssh)}
+                    title={
+                      ssh
+                        ? '원격 세션에서는 독립 작업 사본 분기를 아직 지원하지 않습니다'
+                        : '독립 작업 사본(Git worktree)을 만들어 새 탭에서 열기'
+                    }
+                    onClick={(event) => {
+                      const details = event.currentTarget.closest('details')
+                      if (details) details.open = false
+                      onWorktreeFork()
+                    }}
+                  >
+                    <IconWorktree size={14} />
+                    <span>독립 작업 사본으로 분기</span>
+                  </button>
+                )}
+                {onOpenTerminal && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={(event) => {
+                      const details = event.currentTarget.closest('details')
+                      if (details) details.open = false
+                      onOpenTerminal()
+                    }}
+                  >
+                    <IconTerminal size={14} />
+                    <span>터미널로 열기</span>
+                  </button>
+                )}
+              </div>
+            </details>
           )}
         </div>
       </header>
@@ -5138,6 +5161,19 @@ export default function AgentPanel({
             <AgentAttachmentMedia attachments={attachments} context={{ cwd, remote: !!ssh, profileId }} active={visible} onOpenFile={onOpenFile} onOpenSource={onOpenAttachmentSource} />
           </div>
         )}
+        {onBulkInstructions && attachments.length === 0 && !quotedMessage && input.trim() && (
+          <div className="agent-composer-board-bar" aria-label="업무 보드로 보내기">
+            <span className="agent-composer-board-label">업무 보드로 보내기</span>
+            <div className="agent-composer-board-actions">
+              <button type="button" title="작성한 내용을 업무별로 나누고 담당자를 지정합니다" onClick={() => onBulkInstructions(input)}>
+                일괄 지시
+              </button>
+              <button type="button" title="작성한 내용을 지시 하나로 업무 보드에 올립니다. 담당을 고르지 않으면 비서실장이 맞는 부서에 배분합니다" onClick={() => onBulkInstructions(input, true)}>
+                부서에 맡기기
+              </button>
+            </div>
+          </div>
+        )}
         <div className="agent-composer-bar">
           <div className="agent-composer-left">
             <button
@@ -5211,7 +5247,7 @@ export default function AgentPanel({
             >
               {modelButtonLabel}
             </button>
-            {provider === 'claude' && <AgentDepartmentSelect sessionId={id} ready={sessionReady} />}
+            <AgentDepartmentSelect sessionId={id} ready={sessionReady} />
             {usesAgentAuth && (
               <button
                 className="agent-auth-btn"
@@ -5224,16 +5260,6 @@ export default function AgentPanel({
             )}
           </div>
           <div className="agent-composer-right">
-            {onBulkInstructions && attachments.length === 0 && !quotedMessage && input.trim() && (
-              <button type="button" title="작성한 내용을 업무별로 나누고 담당자를 지정합니다" onClick={() => onBulkInstructions(input)}>
-                일괄 지시
-              </button>
-            )}
-            {onBulkInstructions && attachments.length === 0 && !quotedMessage && input.trim() && (
-              <button type="button" title="작성한 내용을 지시 하나로 업무 보드에 올립니다. 담당을 고르지 않으면 비서실장이 맞는 부서에 배분합니다" onClick={() => onBulkInstructions(input, true)}>
-                부서에 맡기기
-              </button>
-            )}
             <AgentDictationButton
               active={visible && !authActive}
               onBusyChange={setDictationBusy}
@@ -5317,64 +5343,94 @@ export default function AgentPanel({
           </div>
         </div>
         </div>
-        <div
-          className="agent-usage-bar"
+        <details
+          className="agent-usage-details"
           title={usageTitle(usage, provider)}
-          aria-live="polite"
         >
-          <span>
-            토큰 <strong>{tokenCount(tokensKnown ? usage.tokens.totalTokens : undefined)}</strong>
-            {tokensKnown && usage.tokens.lastTurnTokens !== undefined && (
-              <span className="agent-usage-muted"> 마지막 {tokenCount(usage.tokens.lastTurnTokens)}</span>
+          <summary className="agent-usage-bar" aria-live="polite">
+            <span>{contextLabel}</span>
+            <span>
+              사용량 <strong>{tokenCount(tokensKnown ? usage.tokens.totalTokens : undefined)}</strong>
+            </span>
+            {limitLabels.filter(({ tone }) => tone === 'warn' || tone === 'error').map(({ label, tone }) => (
+              <span key={label} className={tone}>{label}</span>
+            ))}
+            {provider === 'codex' && usage.tokens.totalCostUsd !== undefined && (
+              <span>{costFormatter.format(usage.tokens.totalCostUsd)}</span>
             )}
-          </span>
-          <span>입력 {tokenCount(tokensKnown ? usage.tokens.inputTokens : undefined)}</span>
-          <span>출력 {tokenCount(tokensKnown ? usage.tokens.outputTokens : undefined)}</span>
-          {tokensKnown && cacheTokens > 0 && <span>캐시 {tokenCount(cacheTokens)}</span>}
-          <span>{contextLabel}</span>
-          {limitLabels.map(({ label, tone }) => <span key={label} className={tone}>{label}</span>)}
-          {isAntigravity && limitLabels.length === 0 && <span>잔여 한도 확인 불가</span>}
-          {provider === 'codex' && usage.tokens.totalCostUsd !== undefined && (
-            <span>{costFormatter.format(usage.tokens.totalCostUsd)}</span>
-          )}
-        </div>
+            <span className="agent-usage-more">상세 ▾</span>
+          </summary>
+          <div className="agent-usage-breakdown">
+            <span>입력 {tokenCount(tokensKnown ? usage.tokens.inputTokens : undefined)}</span>
+            <span>출력 {tokenCount(tokensKnown ? usage.tokens.outputTokens : undefined)}</span>
+            {tokensKnown && cacheTokens > 0 && <span>캐시 {tokenCount(cacheTokens)}</span>}
+            {tokensKnown && usage.tokens.lastTurnTokens !== undefined && (
+              <span>마지막 턴 {tokenCount(usage.tokens.lastTurnTokens)}</span>
+            )}
+            {limitLabels.map(({ label, tone }) => <span key={label} className={tone}>{label}</span>)}
+            {isAntigravity && limitLabels.length === 0 && <span>잔여 한도 확인 불가</span>}
+          </div>
+        </details>
       </footer>
     </div>
   )
 }
 
-// 이 대화를 어느 부서 일로 볼지 고른다. 작업일지의 분류 표시만 바뀌고, 부서 규칙·도구 권한은 대화에 적용되지 않는다.
+// 이 대화를 어느 부서 기준으로 수행할지 고른다. 부서 규칙·허용 도구 정책과 작업일지 분류가 함께 적용된다.
 function AgentDepartmentSelect({ sessionId, ready }: { sessionId: string; ready: boolean }): JSX.Element | null {
-  const [teams, setTeams] = useState<{ name: string; color: string; description?: string }[]>([])
+  const [teams, setTeams] = useState<{
+    name: string
+    color: string
+    description?: string
+    mode?: 'single' | 'team'
+    hasRules?: boolean
+    allowedTools?: string[]
+    defaultModel?: string
+  }[]>([])
   const [value, setValue] = useState('')
   const [suggested, setSuggested] = useState<string | undefined>()
   const [error, setError] = useState('')
   useEffect(() => {
     if (!ready) return
     let alive = true
-    void window.lt.agent
-      .departments(sessionId)
-      .then((result) => {
-        if (!alive || !result.ok) return
-        setTeams(result.teams ?? [])
-        const current = result.current
-        if (current?.departmentSource === 'direct' || current?.departmentSource === 'confirmed') setValue(current.department ?? '')
-        else if (current?.departmentSource === 'none') setValue('__none')
-        else setValue('')
-        setSuggested(current?.departmentSource === 'suggested' ? current.department : undefined)
-      })
-      .catch(() => {})
+    const load = (): void => {
+      void window.lt.agent
+        .departments(sessionId)
+        .then((result) => {
+          if (!alive || !result.ok) return
+          setTeams(result.teams ?? [])
+          const current = result.current
+          if (current?.departmentSource === 'direct' || current?.departmentSource === 'confirmed') setValue(current.department ?? '')
+          else if (current?.departmentSource === 'none') setValue('__none')
+          else setValue('')
+          setSuggested(current?.departmentSource === 'suggested' ? current.department : undefined)
+        })
+        .catch(() => {})
+    }
+    load()
+    const unsubscribe = window.lt.workBoard?.onChange?.(() => load())
     return () => {
       alive = false
+      unsubscribe?.()
     }
   }, [sessionId, ready])
   if (!teams.length) return null
+  const activeTeam = value && value !== '__none' ? teams.find((team) => team.name === value) : undefined
+  const activeHint = activeTeam
+    ? [
+        `「${activeTeam.name}」 부서 적용 중`,
+        activeTeam.hasRules ? '부서 규칙 적용' : undefined,
+        activeTeam.allowedTools?.length ? `허용 도구: ${activeTeam.allowedTools.join(', ')}` : undefined,
+        '작업일지 자동 분류'
+      ].filter(Boolean).join(' · ')
+    : '부서를 선택하면 해당 부서의 업무 규칙·허용 도구 정책과 작업일지 분류가 이 대화에 함께 적용됩니다.'
   return (
     <select
-      className="agent-department-select"
+      className={`agent-department-select${activeTeam ? ' active' : ''}`}
       aria-label="이 대화의 부서"
-      title={error || '작업일지에서 이 대화를 어느 부서 일로 볼지 정합니다. 부서 규칙·도구 권한은 대화에 적용되지 않습니다.'}
+      title={error || activeHint}
       value={value}
+      style={activeTeam ? { borderColor: activeTeam.color } : undefined}
       onChange={(event) => {
         const next = event.target.value
         if (!next) return
@@ -5395,14 +5451,14 @@ function AgentDepartmentSelect({ sessionId, ready }: { sessionId: string; ready:
       }}
     >
       <option value="" disabled>
-        {suggested ? `부서: ${suggested} 추천` : '부서: 자동 추천'}
+        {suggested ? `부서: ${suggested} 추천` : '부서 선택'}
       </option>
       {teams.map((team) => (
         <option key={team.name} value={team.name} title={team.description}>
-          부서: {team.name}
+          부서: {team.name}{team.hasRules ? ' (규칙 적용)' : ''}
         </option>
       ))}
-      <option value="__none">부서 없음</option>
+      <option value="__none">부서 미적용</option>
     </select>
   )
 }

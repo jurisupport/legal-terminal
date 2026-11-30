@@ -176,12 +176,13 @@ async function researchPost(base: string, path: string, body: unknown, timeoutMs
   return JSON.parse(text)
 }
 
-/** The department a head or member works for: its shared rules and the tools it may open. */
+/** The department a head, single-mode executor, or member works for: its shared rules and the tools it may open. */
 export interface BoardDepartmentContext {
   team: string
-  role: 'head' | 'member'
+  role: 'head' | 'member' | 'single'
   rules?: string
   leadGuide?: string
+  defaultModel?: string
   tools?: BoardTeam['tools']
 }
 
@@ -518,6 +519,7 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
           '부서원은 대화 맥락을 모르므로 각 항목에 목표·참고 자료·범위·산출물 형식을 빠짐없이 적으세요. ' +
           '부서원의 보고서가 모두 도착하면 당신이 다시 호출되어 취합합니다. ' +
           '혼자 처리할 수 있는 작은 업무면 assign_members를 호출하지 말고 직접 수행해 보고서를 작성하세요.' : '') +
+        (department?.role === 'single' && department.rules ? '\n\n## 부서 규칙 · ' + department.team + '\n' + department.rules : '') +
         (department?.role === 'head' && department.rules ? '\n\n## 부서 규칙 (참고, 부서원에게도 적용됨)\n' + department.rules : '') +
         (department?.role === 'head' && department.leadGuide ? '\n\n## 부서장 추가 지침\n' + department.leadGuide : '') +
         (lawPlugin || research.length ? '\n\n법률 판단의 근거는 ' + [lawPlugin && 'korean-law(' + lawToolPrefix + '*)', opened('legal-books') && 'legal_books_search', opened('lbox') && 'lbox_search·lbox_fetch'].filter(Boolean).join(', ') +
@@ -532,7 +534,11 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
           ...(agent.model && { model: agent.model }), ...(agent.effort !== undefined && { effort: agent.effort }),
           maxTurns: Math.min(agent.maxTurns ?? 40, 40)
         } } } : {}),
-        ...(agent?.model && agent.model !== 'inherit' && { model: agent.model }),
+        ...(agent?.model && agent.model !== 'inherit'
+          ? { model: agent.model }
+          : !agent && department?.defaultModel && department.defaultModel !== 'inherit'
+            ? { model: department.defaultModel }
+            : {}),
         ...(typeof agent?.effort === 'string' && { effort: agent.effort as EffortLevel }),
         // Plugin MCP servers load only without strict MCP config; canUseTool still allows nothing outside the list.
         tools: [], skills: [], plugins: lawPlugin ? [{ type: 'local' as const, path: lawPlugin }] : [], settingSources: [], strictMcpConfig: !lawPlugin,

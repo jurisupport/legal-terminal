@@ -18,6 +18,10 @@ import {
 import Terminal from './terminal/Terminal'
 import NotificationHistory from './NotificationHistory'
 import { WorkBoard, type WorkBoardView } from './dashboard/WorkBoard'
+import DepartmentsView from './departments/DepartmentsView'
+import SettingsShell from './settings/SettingsShell'
+import AppFeedbackHost, { appToast } from './ui/AppFeedback'
+import { THEME_OPTIONS, applyAppTheme, nextQuickTheme, normalizeAppTheme, readCachedTheme, resolveAppTheme } from './theme'
 import { notificationTitle, notificationBody, NOTIFICATION_HISTORY_KEY, limitNotificationHistory, notificationEventId, readNotificationHistory, writeNotificationHistory, readNotificationOutbox, saveNotificationOperation, removeNotificationOperation, type NotificationEntry } from './notificationHistoryStore'
 import CaseSidebar, { type SidebarCase, type SidebarTask } from './CaseSidebar'
 import AgentPanel, {
@@ -57,7 +61,14 @@ import {
   IconParentFolder,
   IconSearch,
   IconSave,
-  IconSaveAs
+  IconSaveAs,
+  IconSun,
+  IconMoon,
+  IconBoard,
+  IconWorkLog,
+  IconDepartments,
+  IconChat,
+  IconRemote
 } from './icons/Icons'
 import MarkdownEditor, {
   MARKDOWN_CENTER_SELECTION_EVENT,
@@ -76,6 +87,7 @@ import CasesDashboard, { JS_TOKEN_UPDATED_EVENT } from './dashboard/CasesDashboa
 import WorkLogView from './dashboard/WorkLogView'
 import type { ClaudeAskOptions, ClaudeSelectionSource, SendClaudeOptions } from '../../shared/claudeAsk'
 import SetupChecklist from './welcome/SetupChecklist'
+import ShortcutCheatsheetModal from './command/ShortcutCheatsheetModal'
 import { clearCaseListCache } from './dashboard/caseListCache'
 import UpcomingHearings from './dashboard/UpcomingHearings'
 import { isActiveHearing } from './dashboard/hearings'
@@ -1650,6 +1662,7 @@ export default function App(): JSX.Element {
   const [platform, setPlatform] = useState<string>('')
   const [selectionCharCount, setSelectionCharCount] = useState(0)
   const [slashCommandsOpen, setSlashCommandsOpen] = useState(false)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
 
   const [docTabs, setDocTabs] = useState<DocTab[]>(() =>
     docOnly ? [] : [{ id: 'doc-welcome', title: '시작하기.md', kind: 'welcome', side: 'left' }]
@@ -1886,6 +1899,33 @@ export default function App(): JSX.Element {
   const closeActiveTabRef = useRef<() => void>(() => {})
   const closeActiveCaseTabRef = useRef<() => void>(() => {})
 
+  const [appTheme, setAppTheme] = useState<AppSettings['theme']>(readCachedTheme)
+  const resolvedTheme = resolveAppTheme(normalizeAppTheme(appTheme))
+
+  useEffect(() => {
+    const pref = normalizeAppTheme(appTheme)
+    applyAppTheme(pref, true)
+    if (pref !== 'system' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(prefers-color-scheme: light)')
+    const onMediaChange = (): void => {
+      applyAppTheme('system', false)
+    }
+    mq.addEventListener?.('change', onMediaChange)
+    return () => mq.removeEventListener?.('change', onMediaChange)
+  }, [appTheme])
+
+  const setThemeDirect = useCallback((next: NonNullable<AppSettings['theme']>): void => {
+    setAppTheme(next)
+    applyAppTheme(next, true)
+    void window.lt?.settings.set({ theme: next }).then((saved) => {
+      if (saved) emitSettingsUpdated(saved)
+    }).catch(() => {})
+  }, [])
+
+  const cycleTheme = useCallback((): void => {
+    setThemeDirect(nextQuickTheme(normalizeAppTheme(appTheme)))
+  }, [appTheme, setThemeDirect])
+
   useEffect(() => {
     const applySettings = (s: AppSettings): void => {
       const profiles = s.sshProfiles ?? []
@@ -1898,6 +1938,7 @@ export default function App(): JSX.Element {
       setNotificationSound(resolveNotificationSound(s.notificationSound))
       setNotificationVolume(clampNotificationVolume(s.notificationVolume))
       setNotifyDone(s.notifyDone !== false)
+      setAppTheme(normalizeAppTheme(s.theme))
     }
     window.lt?.app
       .info()
@@ -2485,9 +2526,6 @@ export default function App(): JSX.Element {
       const k = e.key.toLowerCase()
       const isKey = (key: string, code?: string): boolean => k === key || (!!code && e.code === code)
       const isT = isKey('t', 'KeyT')
-      const isMinus = e.key === '-' || e.code === 'Minus' || e.code === 'NumpadSubtract'
-      const isPlus = e.key === '+' || e.key === '=' || e.code === 'Equal' || e.code === 'NumpadAdd'
-      const isZero = e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0'
       const termId = focusedTermId(activeEl)
       const docId = focusedDocId(activeEl)
       const workSideForShortcut = focusedWorkSide(activeEl)
@@ -2505,6 +2543,20 @@ export default function App(): JSX.Element {
       const termSideForShortcut =
         workSideForShortcut ?? termSide(termTabs.find((t) => t.id === sourceTermId))
       const primary = platform === 'darwin' ? e.metaKey && !e.ctrlKey : e.ctrlKey
+      if (primary && !e.altKey && !e.shiftKey && !e.isComposing && isKey('k', 'KeyK')) {
+        e.preventDefault()
+        e.stopPropagation()
+        setShortcutsOpen(false)
+        setSlashCommandsOpen((open) => !open)
+        return
+      }
+      if (primary && !e.altKey && !e.shiftKey && !e.isComposing && (e.key === '/' || e.code === 'Slash')) {
+        e.preventDefault()
+        e.stopPropagation()
+        setSlashCommandsOpen(false)
+        setShortcutsOpen((open) => !open)
+        return
+      }
       const explorerShortcut =
         primary && e.shiftKey && !e.altKey && isKey('e', 'KeyE')
       const closeCaseTabShortcut =
@@ -2557,19 +2609,8 @@ export default function App(): JSX.Element {
         else addAgentSame(termSideForShortcut, sourceTermId)
         return
       }
-      if (isMinus) {
-        e.preventDefault()
-        e.stopPropagation()
-        cycleCaseTab(-1)
-      } else if (isPlus) {
-        e.preventDefault()
-        e.stopPropagation()
-        cycleCaseTab(1)
-      } else if (isZero) {
-        e.preventDefault()
-        e.stopPropagation()
-        openCaseSidebar()
-      } else if (isKey('w', 'KeyW') && !e.shiftKey) {
+      // Cmd/Ctrl + - / + / 0 은 표준 화면 확대·축소 단축키로 유지하고, 사건 이동은 Cmd/Ctrl+Alt+←/→를 사용한다.
+      if (isKey('w', 'KeyW') && !e.shiftKey) {
         e.preventDefault()
         e.stopPropagation()
         closeActiveTabRef.current()
@@ -3417,7 +3458,7 @@ export default function App(): JSX.Element {
   }
   const openSync = (): void => {
     if (sshProfiles.length === 0) {
-      void window.lt.dialog.alert('먼저 설정에서 SSH 접속 프로필을 추가하세요.')
+      void appToast('먼저 설정에서 SSH 접속 프로필을 추가하세요.', 'info')
       return
     }
     const remote = parseRemoteUri(activeDraftsFolder ?? '')
@@ -3438,7 +3479,7 @@ export default function App(): JSX.Element {
 
   const openFileSync = (path: string, name: string): void => {
     if (sshProfiles.length === 0) {
-      void window.lt.dialog.alert('먼저 설정에서 SSH 접속 프로필을 추가하세요.')
+      void appToast('먼저 설정에서 SSH 접속 프로필을 추가하세요.', 'info')
       return
     }
 
@@ -3460,11 +3501,11 @@ export default function App(): JSX.Element {
     }
 
     if (!macFilePath) {
-      void window.lt.dialog.alert('이 파일의 동기화 대상 경로를 계산하지 못했습니다.')
+      appToast('이 파일의 동기화 대상 경로를 계산하지 못했습니다.', 'error')
       return
     }
     if (!looksLikeOneDrivePath(macFilePath)) {
-      void window.lt.dialog.alert('OneDrive 경로에 있는 파일만 rclone으로 동기화할 수 있습니다.')
+      appToast('OneDrive 경로에 있는 파일만 동기화할 수 있습니다.', 'info')
       return
     }
 
@@ -3480,11 +3521,11 @@ export default function App(): JSX.Element {
   // 소송기록 폴더는 기록뷰어에서 클라우드 → 맥/로컬 최신화만 제공한다.
   const openRecordsSync = (): void => {
     if (sshProfiles.length === 0) {
-      void window.lt.dialog.alert('먼저 설정에서 SSH 접속 프로필을 추가하세요.')
+      void appToast('먼저 설정에서 SSH 접속 프로필을 추가하세요.', 'info')
       return
     }
     if (!activeRecordsFolder) {
-      void window.lt.dialog.alert('먼저 소송기록 폴더를 지정하세요.')
+      void appToast('먼저 소송기록 폴더를 지정하세요.', 'info')
       return
     }
     const remote = parseRemoteUri(activeRecordsFolder)
@@ -3944,7 +3985,7 @@ export default function App(): JSX.Element {
     const source = termTabsRef.current.find((t) => t.id === sourceTermId)
     if (!source || !isAgentTab(source)) return
     if (source.ssh) {
-      await window.lt.dialog.alert('원격 Agent 탭은 아직 worktree fork를 지원하지 않습니다.')
+      appToast('원격 Agent 탭은 아직 독립 작업 사본 분기를 지원하지 않습니다.', 'info')
       return
     }
     const side = preferredSide ?? termSide(source)
@@ -3953,7 +3994,7 @@ export default function App(): JSX.Element {
       window.lt.agent.worktreeFork({ cwd: source.cwd })
     ])
     if (!result.ok || !result.path) {
-      await window.lt.dialog.alert(result.error || 'Git worktree 생성에 실패했습니다.')
+      appToast(result.error || '독립 작업 사본 생성에 실패했습니다.', 'error')
       return
     }
     openForkedAgentTab(source, {
@@ -4689,9 +4730,14 @@ export default function App(): JSX.Element {
   const boardDialog = useRef<HTMLDialogElement>(null)
   const [workLogOpen, setWorkLogOpen] = useState(false)
   const workLogDialog = useRef<HTMLDialogElement>(null)
+  const [departmentsOpen, setDepartmentsOpen] = useState(false)
+  const departmentsDialog = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     if (workLogOpen) workLogDialog.current?.showModal()
   }, [workLogOpen])
+  useEffect(() => {
+    if (departmentsOpen) departmentsDialog.current?.showModal()
+  }, [departmentsOpen])
   useEffect(() => {
     const api = window.lt.workBoard
     if (!api || docOnly) return
@@ -7307,7 +7353,7 @@ export default function App(): JSX.Element {
   const totalCaseDoneTaskCount = caseTabRows.reduce((sum, row) => sum + row.doneTaskCount, 0)
   const totalCaseQuestionTaskCount = caseTabRows.reduce((sum, row) => sum + row.questionTaskCount, 0)
   const totalCaseNoticeCount = totalCaseQuestionTaskCount + totalCaseDoneTaskCount
-  const caseTabsShortcut = platform === 'darwin' ? '⌘0' : 'Ctrl+0'
+  const caseTabsShortcut = platform === 'darwin' ? '⌘⇧O' : 'Ctrl+Shift+O'
   const closeCaseTabShortcut = platform === 'darwin' ? '⌘⇧W' : 'Ctrl+Shift+W / Ctrl+Alt+W'
   const caseTabActivityTitle =
     totalCaseNoticeCount > 0
@@ -8495,7 +8541,23 @@ export default function App(): JSX.Element {
   const renderDocContent = (tab?: DocTab): ReactNode => (
     <>
       {!tab && <Empty label="열린 문서가 없습니다" actionLabel="새 문서" onAction={() => addDoc('left')} />}
-      {tab?.kind === 'welcome' && <Welcome recent={recent} onOpen={openRecent} summary={todoSummary} />}
+      {tab?.kind === 'welcome' && (
+        <Welcome
+          recent={recent}
+          onOpen={openRecent}
+          summary={todoSummary}
+          primaryShortcut={primaryShortcut}
+          onStartGeneralChat={openGeneralChat}
+          onOpenNewCase={openNewCaseLauncher}
+          onOpenDepartments={() => {
+            setBoard(null)
+            setWorkLogOpen(false)
+            setDepartmentsOpen(true)
+          }}
+          onOpenCommandPalette={() => setSlashCommandsOpen(true)}
+          onOpenShortcuts={() => setShortcutsOpen(true)}
+        />
+      )}
       {tab?.kind === 'remote-control' && <ClaudeRemoteControlPanel
         key={tab.id}
         connection={tab.remoteControlConnection}
@@ -8983,6 +9045,11 @@ export default function App(): JSX.Element {
             onResumePath={(sessionId, cwd, title, profileId, newTab, originDevice) =>
               void resumePathSession(sessionId, cwd, title, profileId, newTab, originDevice)
             }
+            onOpenWorkLog={() => {
+              setBoard(null)
+              setDepartmentsOpen(false)
+              setWorkLogOpen(true)
+            }}
             onChanged={() => setJsNonce((n) => n + 1)}
           />
         </div>
@@ -9497,6 +9564,38 @@ export default function App(): JSX.Element {
     ...(paneWidths.left ? { '--left-pane-width': `${paneWidths.left}px` } : {}),
     '--evidence-pane-width': `${paneWidths.evidence}px`
   } as React.CSSProperties
+  type LayoutPresetId = 'drafting' | 'records' | 'ai'
+  const applyLayoutPreset = (preset: LayoutPresetId): void => {
+    setBoard(null)
+    setWorkLogOpen(false)
+    setDepartmentsOpen(false)
+    if (preset === 'drafting') {
+      setMode('explorer')
+      setExplorerVisible(false)
+      const shellW = shellRef.current?.clientWidth || window.innerWidth
+      const available = Math.max(480, shellW - 58)
+      const targetLeft = Math.round(Math.max(paneMinimum('left'), Math.min(available * 0.66, available - 240)))
+      shellRef.current?.style.setProperty('--left-pane-width', `${targetLeft}px`)
+      setPaneWidths((current) => ({ ...current, left: targetLeft }))
+      return
+    }
+    if (preset === 'records') {
+      setMode('viewer')
+      setExplorerVisible(true)
+      shellRef.current?.style.removeProperty('--left-pane-width')
+      setPaneWidths((current) => ({ ...current, left: undefined }))
+      return
+    }
+    setMode('explorer')
+    setExplorerVisible(true)
+    shellRef.current?.style.removeProperty('--left-pane-width')
+    setPaneWidths((current) => ({ ...current, left: undefined }))
+  }
+  const activeLayoutPreset: LayoutPresetId = isViewer
+    ? 'records'
+    : !explorerVisible
+      ? 'drafting'
+      : 'ai'
   const primaryShortcut = platform === 'darwin' ? '⌘' : 'Ctrl+'
   const slashCommands: SlashCommand[] = [
     ...(!docOnly && !termOnly
@@ -9510,12 +9609,123 @@ export default function App(): JSX.Element {
             run: openNewCaseLauncher
           },
           {
+            id: 'general-chat',
+            label: '일반 질문 시작',
+            detail: '사건이나 폴더 없이 바로 AI에게 질문하기',
+            keywords: '일반 대화 질문 chat ai',
+            run: openGeneralChat
+          },
+          {
             id: 'case-tabs',
             label: '사건별 작업',
             detail: '사건 전환과 최근 대화를 사이드바에서 보기',
             keywords: '사건 탭 전환',
-            shortcut: `${primaryShortcut}0`,
+            shortcut: `${primaryShortcut}⇧O`,
             run: openCaseSidebar
+          },
+          ...caseTabs.map((tab) => ({
+            id: `switch-case-${tab.id}`,
+            label: `사건 전환: ${tab.name}`,
+            detail: tab.drafts,
+            keywords: `사건 이동 전환 case ${tab.name}`,
+            run: () => openCaseTab(tab)
+          })),
+          {
+            id: 'work-board',
+            label: '업무 보드 열기',
+            detail: '부서 업무 지시, 진행 현황, 결재·보고서 확인',
+            keywords: '업무 보드 board office 결재 보고서',
+            run: () => {
+              setDepartmentsOpen(false)
+              setWorkLogOpen(false)
+              void openBoard('board')
+            }
+          },
+          {
+            id: 'work-board-approvals',
+            label: '결재함 열기',
+            detail: '승인이 필요한 업무 결재 처리',
+            keywords: '결재 승인 approval',
+            run: () => {
+              setDepartmentsOpen(false)
+              setWorkLogOpen(false)
+              void openBoard('approvals')
+            }
+          },
+          {
+            id: 'work-board-reports',
+            label: '보고서함 열기',
+            detail: '부서가 제출한 완료 보고서 열람',
+            keywords: '보고서 report',
+            run: () => {
+              setDepartmentsOpen(false)
+              setWorkLogOpen(false)
+              void openBoard('reports')
+            }
+          },
+          {
+            id: 'work-log',
+            label: '작업일지 열기',
+            detail: '날짜·사건·부서별 AI 작업 기록 확인',
+            keywords: '작업일지 일지 log 기록',
+            run: () => {
+              setBoard(null)
+              setDepartmentsOpen(false)
+              setWorkLogOpen(true)
+            }
+          },
+          {
+            id: 'departments',
+            label: '부서 관리 열기',
+            detail: 'AI 부서 생성 마법사, 규칙·도구·전문가 분업 설정',
+            keywords: '부서 조직 department team 마법사',
+            run: () => {
+              setBoard(null)
+              setWorkLogOpen(false)
+              setDepartmentsOpen(true)
+            }
+          },
+          {
+            id: 'preset-drafting',
+            label: '레이아웃: 서면 집중',
+            detail: '사이드바를 숨기고 문서 작성 영역을 넓게 배치',
+            keywords: '레이아웃 프리셋 서면 집중 layout drafting focus',
+            run: () => applyLayoutPreset('drafting')
+          },
+          {
+            id: 'preset-records',
+            label: '레이아웃: 기록 대조',
+            detail: '소송기록·서증·본문을 한눈에 대조하는 뷰어 배치',
+            keywords: '레이아웃 프리셋 기록 대조 viewer layout',
+            run: () => applyLayoutPreset('records')
+          },
+          {
+            id: 'preset-ai',
+            label: '레이아웃: AI 검토',
+            detail: '탐색기·문서·AI 대화를 균형 있게 배치',
+            keywords: '레이아웃 프리셋 ai 검토 기본 layout',
+            run: () => applyLayoutPreset('ai')
+          },
+          {
+            id: 'theme-dark',
+            label: '테마: 다크',
+            detail: '어두운 작업환경으로 전환',
+            keywords: '테마 다크 어둡게 theme dark',
+            run: () => setThemeDirect('dark')
+          },
+          {
+            id: 'theme-light',
+            label: '테마: 라이트',
+            detail: '밝은 문서 중심 환경으로 전환',
+            keywords: '테마 라이트 밝게 theme light',
+            run: () => setThemeDirect('light')
+          },
+          {
+            id: 'theme-sepia',
+            label: '테마: 세피아 (서면 읽기)',
+            detail: '장시간 서면 검토에 편안한 따뜻한 종이 톤으로 전환',
+            keywords: '테마 세피아 종이 읽기 theme sepia',
+            run: () => setThemeDirect('sepia')
           },
           {
             id: 'cases',
@@ -9633,27 +9843,95 @@ export default function App(): JSX.Element {
             detail: '앱 설정 열기',
             keywords: 'preferences 환경',
             run: openSettings
+          },
+          {
+            id: 'shortcuts',
+            label: '단축키 안내',
+            detail: '주요 단축키 치트시트 보기',
+            keywords: '단축키 키보드 도움말 shortcut help',
+            shortcut: `${primaryShortcut}/`,
+            run: () => setShortcutsOpen(true)
           }
         ]
       : [])
   ]
-  const slashCommandPalette = slashCommandsOpen ? (
-    <SlashCommandPalette commands={slashCommands} onClose={() => setSlashCommandsOpen(false)} />
-  ) : null
+  const slashCommandPalette = (
+    <>
+      {slashCommandsOpen && (
+        <SlashCommandPalette
+          commands={slashCommands}
+          primaryShortcut={primaryShortcut}
+          onOpenShortcuts={() => {
+            setSlashCommandsOpen(false)
+            setShortcutsOpen(true)
+          }}
+          onClose={() => setSlashCommandsOpen(false)}
+        />
+      )}
+      {shortcutsOpen && (
+        <ShortcutCheatsheetModal
+          platform={platform}
+          onOpenPalette={() => setSlashCommandsOpen(true)}
+          onClose={() => setShortcutsOpen(false)}
+        />
+      )}
+    </>
+  )
 
   const inboxBadge = (counts: Record<string, number>) => board ? counts[board.workspace] ?? 0 : Object.values(counts).reduce((sum, count) => sum + count, 0)
   const approvalCount = inboxBadge(boardCounts)
   const unreadReports = inboxBadge(unreadReportCounts)
+  const officeBadgeCount = approvalCount + unreadReports
   const boardNavigation = (
     <nav className="work-board-links" aria-label="업무지시">
-      <button type="button" aria-pressed={workLogOpen} onClick={() => { setBoard(null); setWorkLogOpen(true) }}>작업일지</button>
-      <button type="button" aria-pressed={board?.view === 'board' || board?.view === 'bulk'} disabled={!workspaceSettingsReady} onClick={() => void openBoard('board')}>업무 보드</button>
-      <button type="button" aria-pressed={board?.view === 'reports'} disabled={!workspaceSettingsReady} onClick={() => void openBoard('reports')}>보고서함{unreadReports > 0 && <> <span className="work-board-unread" aria-label={`미확인 보고서 ${unreadReports}건`}>{unreadReports}</span></>}</button>
-      <button type="button" aria-pressed={board?.view === 'approvals'} disabled={!workspaceSettingsReady} onClick={() => void openBoard('approvals')}>결재함 <span>{approvalCount}</span></button>
-      <button type="button" aria-pressed={board?.view === 'daily'} disabled={!workspaceSettingsReady} onClick={() => void openBoard('daily')}>일일 보고</button>
+      <button type="button" aria-pressed={workLogOpen} onClick={() => { setBoard(null); setDepartmentsOpen(false); setWorkLogOpen(true) }}>작업일지</button>
+      <button type="button" aria-pressed={departmentsOpen} onClick={() => { setBoard(null); setWorkLogOpen(false); setDepartmentsOpen(true) }}>부서 관리</button>
+      <button type="button" aria-pressed={board?.view === 'board' || board?.view === 'bulk'} disabled={!workspaceSettingsReady} onClick={() => { setDepartmentsOpen(false); void openBoard('board') }}>업무 보드</button>
+      <button type="button" aria-pressed={board?.view === 'reports'} disabled={!workspaceSettingsReady} onClick={() => { setDepartmentsOpen(false); void openBoard('reports') }}>보고서함{unreadReports > 0 && <> <span className="work-board-unread" aria-label={`미확인 보고서 ${unreadReports}건`}>{unreadReports}</span></>}</button>
+      <button type="button" aria-pressed={board?.view === 'approvals'} disabled={!workspaceSettingsReady} onClick={() => { setDepartmentsOpen(false); void openBoard('approvals') }}>결재함 <span>{approvalCount}</span></button>
+      <button type="button" aria-pressed={board?.view === 'daily'} disabled={!workspaceSettingsReady} onClick={() => { setDepartmentsOpen(false); void openBoard('daily') }}>일일 보고</button>
     </nav>
   )
+  // 메인 작업공간 상단 헤더는 3개 핵심 진입점만 슬림하게 표시하고, 보고서함·결재함·일일보고는 업무 보드 2계층 탭으로 통합한다.
+  const workspaceBoardLinks = (
+    <nav className="work-board-links" aria-label="사무실 업무">
+      <button
+        type="button"
+        aria-pressed={Boolean(board)}
+        disabled={!workspaceSettingsReady}
+        title={officeBadgeCount > 0 ? `업무 보드 · 결재 ${approvalCount}건 · 미확인 보고서 ${unreadReports}건` : '업무 보드 · 보고서함 · 결재함'}
+        onClick={() => { setDepartmentsOpen(false); void openBoard('board') }}
+      >
+        업무 보드{officeBadgeCount > 0 && <> <span>{officeBadgeCount}</span></>}
+      </button>
+      <button type="button" aria-pressed={workLogOpen} onClick={() => { setBoard(null); setDepartmentsOpen(false); setWorkLogOpen(true) }}>작업일지</button>
+      <button type="button" aria-pressed={departmentsOpen} onClick={() => { setBoard(null); setWorkLogOpen(false); setDepartmentsOpen(true) }}>부서 관리</button>
+    </nav>
+  )
+  const departmentInitialScope = caseOpenProfileId(caseOpenTarget) ? `ssh://${caseOpenProfileId(caseOpenTarget)}/` : 'local'
   const boardPanel = <>
+    {departmentsOpen && (
+    <dialog ref={departmentsDialog} className="work-log-window" aria-label="조직 · 부서 관리" onCancel={event => { if (event.target === event.currentTarget) setDepartmentsOpen(false) }}>
+      <header>
+        <b>legal-terminal</b>
+        <button type="button" onClick={() => setDepartmentsOpen(false)} aria-label="작업 공간으로 돌아가기">작업 공간</button>
+        {boardNavigation}
+      </header>
+      <DepartmentsView
+        initialScope={departmentInitialScope}
+        sshProfiles={sshProfiles}
+        onStartChatWithDepartment={(teamName) => {
+          setDepartmentsOpen(false)
+          openGeneralChat()
+          const targetId = activeTerm || termTabs.find((term) => isAgentTab(term))?.id
+          if (targetId) {
+            window.setTimeout(() => {
+              void window.lt.agent.setDepartment(targetId, teamName).catch(() => {})
+            }, 300)
+          }
+        }}
+      />
+    </dialog>)}
     {workLogOpen && (
     <dialog ref={workLogDialog} className="work-log-window" aria-label="작업일지" onCancel={event => { if (event.target === event.currentTarget) setWorkLogOpen(false) }}>
       <header>
@@ -9792,7 +10070,7 @@ export default function App(): JSX.Element {
     >
       {boardPanel}
       <div className="workspace-todo-header">
-        {boardNavigation}
+        {workspaceBoardLinks}
         <TodoHeaderBadge snapshot={todoSnapshot} onOpen={() => openTodoSummary('overdue')} />
         {selectedWorkspaceTask && <div className="todo-actions" aria-label="현재 사건의 다음 행동">
           <span>내 다음 행동: {selectedWorkspaceTask.title}</span>
@@ -9805,26 +10083,80 @@ export default function App(): JSX.Element {
         {nextActionRequest && <NextActionProposal key={nextActionRequest.id} request={nextActionRequest}
           activeCaseId={currentCase?.meta?.jsId} onClose={() => setNextActionRequest(null)}
           onSaved={() => setTodoNonce((value) => value + 1)} />}
+        <div className="layout-preset-group" role="group" aria-label="화면 레이아웃 프리셋">
+          <button
+            type="button"
+            className={`layout-preset-btn${activeLayoutPreset === 'drafting' ? ' active' : ''}`}
+            aria-pressed={activeLayoutPreset === 'drafting'}
+            title="사이드바를 숨기고 서면 작성 영역을 넓게 배치"
+            onClick={() => applyLayoutPreset('drafting')}
+          >
+            서면 집중
+          </button>
+          <button
+            type="button"
+            className={`layout-preset-btn${activeLayoutPreset === 'records' ? ' active' : ''}`}
+            aria-pressed={activeLayoutPreset === 'records'}
+            title="소송기록·서증·본문을 나란히 대조"
+            onClick={() => applyLayoutPreset('records')}
+          >
+            기록 대조
+          </button>
+          <button
+            type="button"
+            className={`layout-preset-btn${activeLayoutPreset === 'ai' ? ' active' : ''}`}
+            aria-pressed={activeLayoutPreset === 'ai'}
+            title="탐색기·문서·AI 대화를 균형 있게 배치"
+            onClick={() => applyLayoutPreset('ai')}
+          >
+            AI 검토
+          </button>
+        </div>
+        <button
+          type="button"
+          className="header-cmd-btn"
+          title={`명령 팔레트 열기 (${primaryShortcut}K) · 단축키 안내 (${primaryShortcut}/)`}
+          aria-label="명령 팔레트 열기"
+          onClick={() => setSlashCommandsOpen(true)}
+        >
+          <IconSearch size={13} />
+          <span>명령</span>
+          <kbd>{primaryShortcut}K</kbd>
+        </button>
+        <button
+          type="button"
+          className="theme-toggle-btn"
+          aria-label={`화면 테마 전환 (현재: ${THEME_OPTIONS.find((o) => o.value === resolvedTheme)?.shortLabel ?? '다크'})`}
+          title="클릭해 화면 테마 전환 (다크 → 라이트 → 세피아)"
+          onClick={cycleTheme}
+        >
+          <span aria-hidden="true">{resolvedTheme === 'dark' ? <IconMoon size={13} /> : <IconSun size={13} />}</span>
+          <span>{THEME_OPTIONS.find((o) => o.value === resolvedTheme)?.shortLabel ?? '다크'}</span>
+        </button>
         <NotificationHistory entries={notificationHistory} error={notificationHistoryError} onSelect={selectNotification} onClear={clearNotificationHistory} />
       </div>
-      {/* ── 액티비티바 (모드 전환) ── */}
+      {/* ── 액티비티바 (1차 글로벌 내비게이션) ── */}
       <div className="activitybar" key="activity">
         <div className="activitybar-top">
-          {ACTIVITY.map((item) => (
-            <button
-              key={item.id}
-              className={`activity-item ${mode === item.id && (item.id !== 'explorer' || explorerVisible) ? 'active' : ''}`}
-              title={
-                item.id === 'explorer'
-                  ? `탐색기 표시/숨기기 (${explorerShortcutLabel})`
-                  : item.label
-              }
-              aria-pressed={mode === item.id && (item.id !== 'explorer' || explorerVisible)}
-              onClick={() => selectActivityMode(item.id)}
-            >
-              <item.Icon />
-            </button>
-          ))}
+          {ACTIVITY.map((item) => {
+            const shortCaption = item.id === 'viewer' ? '기록' : item.id === 'explorer' ? '탐색' : item.label
+            return (
+              <button
+                key={item.id}
+                className={`activity-item ${mode === item.id && (item.id !== 'explorer' || explorerVisible) ? 'active' : ''}`}
+                title={
+                  item.id === 'explorer'
+                    ? `탐색기 표시/숨기기 (${explorerShortcutLabel})`
+                    : item.label
+                }
+                aria-pressed={mode === item.id && (item.id !== 'explorer' || explorerVisible)}
+                onClick={() => selectActivityMode(item.id)}
+              >
+                <item.Icon size={20} />
+                <span className="activity-label" aria-hidden="true">{shortCaption}</span>
+              </button>
+            )
+          })}
           <button
             className={`activity-item case-sidebar-trigger ${explorerVisible && sidebarView === 'cases' ? 'active' : ''} ${
               totalCaseQuestionTaskCount ? 'has-question' : totalCaseDoneTaskCount ? 'has-updates' : ''
@@ -9835,12 +10167,50 @@ export default function App(): JSX.Element {
             aria-controls="case-sidebar"
             onClick={openCaseSidebar}
           >
-            <IconCaseTabs />
+            <IconCaseTabs size={20} />
+            <span className="activity-label" aria-hidden="true">작업</span>
             {totalCaseNoticeCount > 0 && (
               <span className={`activity-badge ${caseTabActivityBadgeClass}`}>
                 {totalCaseNoticeCount}
               </span>
             )}
+          </button>
+
+          <div className="activity-divider" role="separator" />
+
+          <button
+            className={`activity-item ${board ? 'active' : ''}`}
+            title={officeBadgeCount > 0 ? `업무 보드 (결재 ${approvalCount} · 보고서 ${unreadReports})` : '업무 보드 · 결재함 · 보고서함'}
+            aria-label="업무 보드"
+            aria-pressed={Boolean(board)}
+            disabled={!workspaceSettingsReady}
+            onClick={() => { setDepartmentsOpen(false); setWorkLogOpen(false); void openBoard('board') }}
+          >
+            <IconBoard size={20} />
+            <span className="activity-label" aria-hidden="true">보드</span>
+            {officeBadgeCount > 0 && (
+              <span className="activity-badge">{officeBadgeCount}</span>
+            )}
+          </button>
+          <button
+            className={`activity-item ${workLogOpen ? 'active' : ''}`}
+            title="작업일지"
+            aria-label="작업일지"
+            aria-pressed={workLogOpen}
+            onClick={() => { setBoard(null); setDepartmentsOpen(false); setWorkLogOpen(true) }}
+          >
+            <IconWorkLog size={20} />
+            <span className="activity-label" aria-hidden="true">일지</span>
+          </button>
+          <button
+            className={`activity-item ${departmentsOpen ? 'active' : ''}`}
+            title="조직 · 부서 관리"
+            aria-label="조직 · 부서 관리"
+            aria-pressed={departmentsOpen}
+            onClick={() => { setBoard(null); setWorkLogOpen(false); setDepartmentsOpen(true) }}
+          >
+            <IconDepartments size={20} />
+            <span className="activity-label" aria-hidden="true">부서</span>
           </button>
         </div>
 
@@ -9850,31 +10220,63 @@ export default function App(): JSX.Element {
             title={`새 사건 추가 (${platform === 'darwin' ? '⌘⇧N' : 'Ctrl+Shift+N'})`}
             onClick={openNewCaseLauncher}
           >
-            <IconWorkspace />
+            <IconWorkspace size={19} />
+            <span className="activity-label" aria-hidden="true">추가</span>
           </button>
-          <button
-            className="activity-item"
-            title="현재 작업환경 저장"
-            onClick={(e) => void saveWorkspace(e.shiftKey)}
-          >
-            <IconSave />
-          </button>
-          <button
-            className="activity-item"
-            title="작업환경 JSON 파일로 내보내기 (저장 위치 선택)"
-            onClick={() => void saveWorkspace(true)}
-          >
-            <IconSaveAs />
-          </button>
-          <button
-            className="activity-item"
-            title="저장된 작업환경 불러오기"
-            onClick={(e) => void restoreWorkspace(e.shiftKey)}
-          >
-            <IconSync />
-          </button>
+          <details className="activity-popover">
+            <summary
+              className="activity-item"
+              title="작업환경 저장 · 내보내기 · 불러오기"
+              aria-label="작업환경 관리"
+            >
+              <IconSave size={19} />
+              <span className="activity-label" aria-hidden="true">환경</span>
+            </summary>
+            <div className="activity-popover-menu" role="menu" aria-label="작업환경 관리">
+              <button
+                type="button"
+                role="menuitem"
+                title="현재 작업환경 저장"
+                onClick={(e) => {
+                  const details = e.currentTarget.closest('details')
+                  if (details) details.open = false
+                  void saveWorkspace(e.shiftKey)
+                }}
+              >
+                <IconSave size={14} />
+                <span>현재 작업환경 저장</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                title="작업환경 JSON 파일로 내보내기 (저장 위치 선택)"
+                onClick={(e) => {
+                  const details = e.currentTarget.closest('details')
+                  if (details) details.open = false
+                  void saveWorkspace(true)
+                }}
+              >
+                <IconSaveAs size={14} />
+                <span>JSON 파일로 내보내기</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                title="저장된 작업환경 불러오기"
+                onClick={(e) => {
+                  const details = e.currentTarget.closest('details')
+                  if (details) details.open = false
+                  void restoreWorkspace(e.shiftKey)
+                }}
+              >
+                <IconSync size={14} />
+                <span>저장된 작업환경 불러오기</span>
+              </button>
+            </div>
+          </details>
           <button className="activity-item" title="설정" onClick={openSettings}>
-            <IconSettings size={20} />
+            <IconSettings size={19} />
+            <span className="activity-label" aria-hidden="true">설정</span>
           </button>
         </div>
       </div>
@@ -9937,12 +10339,16 @@ export default function App(): JSX.Element {
               <IconExplorer size={15} /> 파일
             </button>
           </div>
-          <button className="general-chat-button" type="button" disabled={!generalChatDirectory && !generalChatError} title={generalChatError || undefined} onClick={openGeneralChat}>
-            일반 질문
-          </button>
-          <button className="general-chat-button" type="button" onClick={() => openClaudeRemoteControl()}>
-            원격 제어
-          </button>
+          <div className="side-quick-actions" role="group" aria-label="빠른 시작">
+            <button className="general-chat-button" type="button" disabled={!generalChatDirectory && !generalChatError} title={generalChatError || '사건을 선택하지 않고 바로 질문합니다'} onClick={openGeneralChat}>
+              <IconChat size={14} />
+              <span>일반 질문</span>
+            </button>
+            <button className="general-chat-button" type="button" title="원격 제어 연결" onClick={() => openClaudeRemoteControl()}>
+              <IconRemote size={14} />
+              <span>원격 제어</span>
+            </button>
+          </div>
           {sidebarView === 'cases' ? (
             <CaseSidebar
               cases={sidebarCases}
@@ -10055,6 +10461,7 @@ export default function App(): JSX.Element {
       )}
       {slashCommandPalette}
       {closeWindowDialog}
+      <AppFeedbackHost />
 
       {newCaseOpen && (
         <NewCaseLauncher
@@ -10290,9 +10697,13 @@ export default function App(): JSX.Element {
 
 function SlashCommandPalette({
   commands,
+  primaryShortcut = '⌘',
+  onOpenShortcuts,
   onClose
 }: {
   commands: SlashCommand[]
+  primaryShortcut?: string
+  onOpenShortcuts?: () => void
   onClose: () => void
 }): JSX.Element {
   const [query, setQuery] = useState('')
@@ -10382,6 +10793,14 @@ function SlashCommandPalette({
             </button>
           ))}
           {visible.length === 0 && <div className="slash-palette-empty">일치하는 명령이 없습니다.</div>}
+        </div>
+        <div className="slash-palette-footer">
+          <span>↑↓ 이동 · Enter 실행 · Esc 닫기</span>
+          {onOpenShortcuts && (
+            <button type="button" className="slash-palette-footer-btn" onClick={onOpenShortcuts}>
+              단축키 안내 ({primaryShortcut}/)
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -12111,11 +12530,23 @@ const RECENT_CASES_PAGE_SIZE = 10
 function Welcome({
   recent,
   onOpen,
-  summary
+  summary,
+  primaryShortcut = '⌘',
+  onStartGeneralChat,
+  onOpenNewCase,
+  onOpenDepartments,
+  onOpenCommandPalette,
+  onOpenShortcuts
 }: {
   summary?: ReactNode
   recent: { drafts: string; records?: string; name: string; ts: number }[]
   onOpen: (e: { drafts: string; records?: string; name: string }) => void | Promise<void>
+  primaryShortcut?: string
+  onStartGeneralChat?: () => void
+  onOpenNewCase?: () => void
+  onOpenDepartments?: () => void
+  onOpenCommandPalette?: () => void
+  onOpenShortcuts?: () => void
 }): JSX.Element {
   const [recentVisibleCount, setRecentVisibleCount] = useState(RECENT_CASES_PAGE_SIZE)
   const visibleRecent = recent.slice(0, recentVisibleCount)
@@ -12129,9 +12560,40 @@ function Welcome({
     <div className="welcome">
       <h1>legal-terminal</h1>
       <p className="subtitle">사건기록부터 준비서면까지, 한 화면에서.</p>
-      {summary}
+
+      <div className="welcome-quickstart-grid" aria-label="빠른 시작">
+        <button type="button" className="welcome-quickstart-card" onClick={onStartGeneralChat}>
+          <span className="welcome-quickstart-icon" aria-hidden="true">
+            <IconChat size={18} />
+          </span>
+          <span className="welcome-quickstart-title">1. 일반 질문 시작</span>
+          <span className="welcome-quickstart-desc">
+            사건 폴더를 열지 않고도 판례·법리·초안 아이디어를 바로 물어보세요.
+          </span>
+        </button>
+        <button type="button" className="welcome-quickstart-card" onClick={onOpenNewCase}>
+          <span className="welcome-quickstart-icon" aria-hidden="true">
+            <IconCases size={18} />
+          </span>
+          <span className="welcome-quickstart-title">2. 사건 열기 · 추가</span>
+          <span className="welcome-quickstart-desc">
+            작성서류와 소송기록 폴더를 연결해 서면·서증을 한 화면에서 작업합니다.
+          </span>
+        </button>
+        <button type="button" className="welcome-quickstart-card" onClick={onOpenDepartments}>
+          <span className="welcome-quickstart-icon" aria-hidden="true">
+            <IconDepartments size={18} />
+          </span>
+          <span className="welcome-quickstart-title">3. AI 부서 만들기</span>
+          <span className="welcome-quickstart-desc">
+            민사·형사·자문 등 자주 쓰는 AI 검토 규칙을 부서로 저장해 두세요.
+          </span>
+        </button>
+      </div>
 
       <SetupChecklist />
+
+      {summary}
 
       {recent.length > 0 && (
         <div className="recent">
@@ -12139,7 +12601,10 @@ function Welcome({
           <ul className="recent-list">
             {visibleRecent.map((r) => (
               <li key={r.drafts} className="recent-item" onClick={() => void onOpen(r)} title={r.drafts}>
-                <span className="recent-name">⚖️ {r.name}</span>
+                <span className="recent-name" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <IconCases size={15} />
+                  <span>{r.name}</span>
+                </span>
                 {isRemotePath(r.drafts) && <span className="recent-tag">원격</span>}
                 {r.records && <span className="recent-tag">기록 연결됨</span>}
               </li>
@@ -12157,12 +12622,16 @@ function Welcome({
         </div>
       )}
 
-      <ul className="welcome-list">
-        <li>💬 <b>일반 질문</b> — 대화창에 바로 질문하세요. 사건이나 폴더를 선택하지 않아도 됩니다.</li>
-        <li>📁 <b>탐색기 모드</b> — 작성서류 폴더의 파일트리에서 문서를 본문에 엽니다</li>
-        <li>📄 <b>기록뷰어 모드</b> — 문서 | 본문 | 서증·첨부서류 | 터미널</li>
-        <li>✳️ <b>AI 대화</b> — Claude, Codex 또는 Antigravity를 선택해 질문하고 작업을 이어갑니다.</li>
-      </ul>
+      <div className="welcome-tips">
+        <button type="button" className="welcome-tip-btn" onClick={onOpenCommandPalette}>
+          <kbd>{primaryShortcut}K</kbd>
+          <span>통합 명령 팔레트</span>
+        </button>
+        <button type="button" className="welcome-tip-btn" onClick={onOpenShortcuts}>
+          <kbd>{primaryShortcut}/</kbd>
+          <span>단축키 안내 보기</span>
+        </button>
+      </div>
     </div>
   )
 }
@@ -12171,7 +12640,7 @@ function DocPlaceholder({ title }: { title: string }): JSX.Element {
   return (
     <div className="welcome">
       <h2>{title}</h2>
-      <p className="muted">M2에서 Monaco Markdown 에디터 + 라이브 프리뷰가 여기에 들어갑니다.</p>
+      <p className="muted">이 문서 형식은 아직 앱 안에서 바로 열 수 없습니다. 왼쪽 파일 탐색기에서 다른 문서를 선택해 주세요.</p>
     </div>
   )
 }
@@ -13289,10 +13758,19 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
     setNotificationVolumeInput(clampNotificationVolume(s.notificationVolume))
   }, [s.notificationVolume])
 
+  const [savedNotice, setSavedNotice] = useState('')
+  const savedTimerRef = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current)
+  }, [])
+
   const savePatch = async (patch: Partial<AppSettings>): Promise<void> => {
     const next = await window.lt.settings.set(patch)
     setS(next)
     emitSettingsUpdated(next)
+    setSavedNotice('저장됨 ✓')
+    if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current)
+    savedTimerRef.current = window.setTimeout(() => setSavedNotice(''), 2500)
   }
 
   const commitTermFontSize = async (): Promise<void> => {
@@ -13382,43 +13860,68 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
       ? [...MD_FONT_OPTIONS, { label: `현재 설정 (${mdFontValue})`, value: mdFontValue }]
       : MD_FONT_OPTIONS
 
-  return (
-    <div className="settings">
-      <h1>설정</h1>
-      <p className="muted">사건을 열 때 두 폴더를 자동으로 짝지으려면 아래 두 루트를 지정하세요.</p>
+  const versionRow = (
+    <section className="setting-row">
+      <div className="setting-label">현재 버전</div>
+      <div className="setting-value">
+        <code>{appVersion}</code>
+        {update.status === 'available' ? (
+          <button
+            className="empty-action"
+            onClick={() =>
+              void window.lt.app.openExternal('https://github.com/jurisupport/legal-terminal')
+            }
+          >
+            GitHub에서 받기
+          </button>
+        ) : (
+          <button
+            className="empty-action"
+            disabled={update.status === 'checking'}
+            onClick={() => void checkUpdateNow()}
+          >
+            {update.status === 'checking' ? '확인 중…' : '업데이트 확인'}
+          </button>
+        )}
+        {update.status === 'latest' && <span className="muted small">최신 버전입니다.</span>}
+        {update.status === 'available' && (
+          <span className="muted small">새 버전 {update.latestVersion}이 나왔습니다.</span>
+        )}
+        {update.status === 'error' && (
+          <span className="muted small">업데이트 확인 실패: {update.message}</span>
+        )}
+      </div>
+    </section>
+  )
 
-      <section className="setting-row">
-        <div className="setting-label">현재 버전</div>
-        <div className="setting-value">
-          <code>{appVersion}</code>
-          {update.status === 'available' ? (
-            <button
-              className="empty-action"
-              onClick={() =>
-                void window.lt.app.openExternal('https://github.com/jurisupport/legal-terminal')
-              }
-            >
-              GitHub에서 받기
-            </button>
-          ) : (
-            <button
-              className="empty-action"
-              disabled={update.status === 'checking'}
-              onClick={() => void checkUpdateNow()}
-            >
-              {update.status === 'checking' ? '확인 중…' : '업데이트 확인'}
-            </button>
-          )}
-          {update.status === 'latest' && <span className="muted small">최신 버전입니다.</span>}
-          {update.status === 'available' && (
-            <span className="muted small">새 버전 {update.latestVersion}이 나왔습니다.</span>
-          )}
-          {update.status === 'error' && (
-            <span className="muted small">업데이트 확인 실패: {update.message}</span>
-          )}
-        </div>
-      </section>
+  const themeRow = (
+    <section className="setting-row">
+      <div className="setting-label">
+        화면 테마 <span className="muted small">— 작업공간·업무 보드·부서 관리 전체에 동일하게 적용</span>
+      </div>
+      <div className="setting-value">
+        <select
+          className="setting-select"
+          aria-label="화면 테마"
+          value={normalizeAppTheme(s.theme)}
+          onChange={(e) => {
+            const next = normalizeAppTheme(e.target.value)
+            applyAppTheme(next, true)
+            void savePatch({ theme: next })
+          }}
+        >
+          {THEME_OPTIONS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label} — {option.description}
+            </option>
+          ))}
+        </select>
+      </div>
+    </section>
+  )
 
+  const folderRows = (
+    <>
       <section className="setting-row">
         <div className="setting-label">
           작성서류 루트 <span className="muted small">— 모든 사건의 작성서류 상위 폴더</span>
@@ -13462,7 +13965,11 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
           </select>
         </div>
       </section>
+    </>
+  )
 
+  const integrationRows = (
+    <>
       <section className="setting-row">
         <div className="setting-label">
           OpenAI API 키 <span className="muted small">— 에이전트·기일기록 음성 받아쓰기·AI 보정</span>
@@ -13544,7 +14051,11 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
         )}
         {jsTokenMsg && <p className="muted small">{jsTokenMsg}</p>}
       </section>
+    </>
+  )
 
+  const draftingRows = (
+    <>
       <section className="setting-row">
         <div className="setting-label">
           서면 사무실 정보{' '}
@@ -13608,64 +14119,6 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
 
       <section className="setting-row">
         <div className="setting-label">
-          원격 캐시 <span className="muted small">— 한 번 연 SSH 폴더·파일을 다음 실행에서도 재사용</span>
-        </div>
-        <div className="setting-value setting-cache-options">
-          <label className="setting-checkbox">
-            <input
-              type="checkbox"
-              checked={s.remoteDirectoryCache === true}
-              onChange={(e) => {
-                void savePatch({ remoteDirectoryCache: e.currentTarget.checked })
-              }}
-            />
-            <span>폴더 구조와 파일 목록을 이 Mac에 저장</span>
-          </label>
-          <label className="setting-checkbox">
-            <input
-              type="checkbox"
-              checked={s.remoteFileCache === true}
-              onChange={(e) => {
-                void savePatch({ remoteFileCache: e.currentTarget.checked })
-              }}
-            />
-            <span>원격 파일 내용도 저장</span>
-          </label>
-          <button
-            className="header-btn setting-reset-btn"
-            type="button"
-            onClick={() => {
-              void window.lt.ssh.clearDirCache()
-            }}
-          >
-            캐시 비우기
-          </button>
-        </div>
-      </section>
-
-      <section className="setting-row">
-        <div className="setting-label">
-          OneDrive 자동 올리기{' '}
-          <span className="muted small">
-            — 원격 OneDrive 경로에 파일을 저장하면 그 파일을 rclone으로 바로 클라우드에 올림
-          </span>
-        </div>
-        <div className="setting-value">
-          <label className="setting-checkbox">
-            <input
-              type="checkbox"
-              checked={s.syncAutoPushOnSave === true}
-              onChange={(e) => {
-                void savePatch({ syncAutoPushOnSave: e.currentTarget.checked })
-              }}
-            />
-            <span>저장 후 자동 올리기 (맥미니에 rclone 필요)</span>
-          </label>
-        </div>
-      </section>
-
-      <section className="setting-row">
-        <div className="setting-label">
           PDF 기본 배율 <span className="muted small">— 전자소송기록을 열 때 적용</span>
         </div>
         <div className="setting-value">
@@ -13689,38 +14142,52 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
 
       <section className="setting-row">
         <div className="setting-label">
-          터미널 폰트 <span className="muted small">— 새 터미널부터 적용</span>
+          마크다운 폰트 <span className="muted small">— 편집기·텍스트·HWP 미리보기에 적용</span>
         </div>
         <div className="setting-value">
-          <input
-            className="setting-input"
-            placeholder="예: Cascadia Mono, D2Coding, Consolas"
-            defaultValue={s.termFont ?? ''}
-            onBlur={async (e) => {
-              await savePatch({ termFont: e.target.value.trim() })
+          <select
+            className="setting-select font-select"
+            value={mdFontValue}
+            onChange={(e) => {
+              void savePatch({ mdFont: e.target.value || undefined })
             }}
-          />
+          >
+            {mdFontOptions.map((option) => (
+              <option key={option.value || 'default'} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          <button
+            className="header-btn setting-reset-btn"
+            type="button"
+            onClick={() => {
+              void savePatch({ mdFont: undefined })
+            }}
+          >
+            기본값 복원
+          </button>
         </div>
       </section>
 
       <section className="setting-row">
-        <div className="setting-label">터미널 글자 크기</div>
+        <div className="setting-label">마크다운 글자 크기</div>
         <div className="setting-value">
           <input
             className="setting-input narrow"
             type="number"
             min={8}
             max={32}
-            value={termFontSizeInput}
+            value={mdFontSizeInput}
             onFocus={(e) => e.currentTarget.select()}
-            onChange={(e) => setTermFontSizeInput(e.target.value)}
+            onChange={(e) => setMdFontSizeInput(e.target.value)}
             onBlur={() => {
-              void commitTermFontSize()
+              void commitMdFontSize()
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') e.currentTarget.blur()
               if (e.key === 'Escape') {
-                setTermFontSizeInput(String(s.termFontSize ?? DEFAULT_TERM_FONT_SIZE))
+                setMdFontSizeInput(String(s.mdFontSize ?? DEFAULT_MD_FONT_SIZE))
                 e.currentTarget.blur()
               }
             }}
@@ -13728,7 +14195,12 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
           <span className="muted small">px</span>
         </div>
       </section>
+    </>
+  )
 
+  const appearanceRows = (
+    <>
+      {themeRow}
       <section className="setting-row">
         <div className="setting-label">
           작업 완료 알림음 <span className="muted small">— 완료·질문 대기 전환 시 재생</span>
@@ -13809,57 +14281,66 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
 
       <section className="setting-row">
         <div className="setting-label">
-          마크다운 폰트 <span className="muted small">— 편집기·텍스트·HWP 미리보기에 적용</span>
+          터미널 폰트 <span className="muted small">— 새 터미널부터 적용</span>
         </div>
         <div className="setting-value">
-          <select
-            className="setting-select font-select"
-            value={mdFontValue}
-            onChange={(e) => {
-              void savePatch({ mdFont: e.target.value || undefined })
+          <input
+            className="setting-input"
+            placeholder="예: Cascadia Mono, D2Coding, Consolas"
+            defaultValue={s.termFont ?? ''}
+            onBlur={async (e) => {
+              await savePatch({ termFont: e.target.value.trim() })
             }}
-          >
-            {mdFontOptions.map((option) => (
-              <option key={option.value || 'default'} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-          <button
-            className="header-btn setting-reset-btn"
-            type="button"
-            onClick={() => {
-              void savePatch({ mdFont: undefined })
-            }}
-          >
-            기본값 복원
-          </button>
+          />
         </div>
       </section>
 
       <section className="setting-row">
-        <div className="setting-label">마크다운 글자 크기</div>
+        <div className="setting-label">터미널 글자 크기</div>
         <div className="setting-value">
           <input
             className="setting-input narrow"
             type="number"
             min={8}
             max={32}
-            value={mdFontSizeInput}
+            value={termFontSizeInput}
             onFocus={(e) => e.currentTarget.select()}
-            onChange={(e) => setMdFontSizeInput(e.target.value)}
+            onChange={(e) => setTermFontSizeInput(e.target.value)}
             onBlur={() => {
-              void commitMdFontSize()
+              void commitTermFontSize()
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') e.currentTarget.blur()
               if (e.key === 'Escape') {
-                setMdFontSizeInput(String(s.mdFontSize ?? DEFAULT_MD_FONT_SIZE))
+                setTermFontSizeInput(String(s.termFontSize ?? DEFAULT_TERM_FONT_SIZE))
                 e.currentTarget.blur()
               }
             }}
           />
           <span className="muted small">px</span>
+        </div>
+      </section>
+    </>
+  )
+
+  const aiRows = (
+    <>
+      <section className="setting-row">
+        <div className="setting-label">
+          새 Agent 기본 AI <span className="muted small">— 새 Agent 탭부터 적용</span>
+        </div>
+        <div className="setting-value">
+          <select
+            className="setting-select"
+            value={agentProviderValue}
+            onChange={(e) => {
+              void savePatch({ agentDefaultProvider: e.currentTarget.value as AgentProvider })
+            }}
+          >
+            <option value="claude">Claude</option>
+            <option value="codex">Codex</option>
+            <option value="antigravity">Antigravity (일반 질문·폴더·사건)</option>
+          </select>
         </div>
       </section>
 
@@ -13890,23 +14371,66 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
           <span className="muted small">px</span>
         </div>
       </section>
+    </>
+  )
+
+  const remoteRows = (
+    <>
+      <section className="setting-row">
+        <div className="setting-label">
+          원격 캐시 <span className="muted small">— 한 번 연 SSH 폴더·파일을 다음 실행에서도 재사용</span>
+        </div>
+        <div className="setting-value setting-cache-options">
+          <label className="setting-checkbox">
+            <input
+              type="checkbox"
+              checked={s.remoteDirectoryCache === true}
+              onChange={(e) => {
+                void savePatch({ remoteDirectoryCache: e.currentTarget.checked })
+              }}
+            />
+            <span>폴더 구조와 파일 목록을 이 컴퓨터에 저장</span>
+          </label>
+          <label className="setting-checkbox">
+            <input
+              type="checkbox"
+              checked={s.remoteFileCache === true}
+              onChange={(e) => {
+                void savePatch({ remoteFileCache: e.currentTarget.checked })
+              }}
+            />
+            <span>원격 파일 내용도 저장</span>
+          </label>
+          <button
+            className="header-btn setting-reset-btn"
+            type="button"
+            onClick={() => {
+              void window.lt.ssh.clearDirCache().then(() => appToast('원격 캐시를 비웠습니다.', 'success'))
+            }}
+          >
+            캐시 비우기
+          </button>
+        </div>
+      </section>
 
       <section className="setting-row">
         <div className="setting-label">
-          새 Agent 기본 AI <span className="muted small">— 새 Agent 탭부터 적용</span>
+          OneDrive 자동 올리기{' '}
+          <span className="muted small">
+            — 원격 OneDrive 경로에 파일을 저장하면 그 파일을 rclone으로 바로 클라우드에 올림
+          </span>
         </div>
         <div className="setting-value">
-          <select
-            className="setting-select"
-            value={agentProviderValue}
-            onChange={(e) => {
-              void savePatch({ agentDefaultProvider: e.currentTarget.value as AgentProvider })
-            }}
-          >
-            <option value="claude">Claude</option>
-            <option value="codex">Codex</option>
-            <option value="antigravity">Antigravity (일반 질문·폴더·사건)</option>
-          </select>
+          <label className="setting-checkbox">
+            <input
+              type="checkbox"
+              checked={s.syncAutoPushOnSave === true}
+              onChange={(e) => {
+                void savePatch({ syncAutoPushOnSave: e.currentTarget.checked })
+              }}
+            />
+            <span>저장 후 자동 올리기 (원격 서버에 rclone 필요)</span>
+          </label>
         </div>
       </section>
 
@@ -13917,11 +14441,22 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
         </div>
         <SshProfilesEditor onSync={onSync} />
       </section>
+    </>
+  )
 
-      <p className="muted small">
-        {loaded ? '변경 즉시 저장됩니다 (터미널·마크다운 편집기는 새로 열 때 적용).' : '불러오는 중…'}
-      </p>
-    </div>
+  return (
+    <SettingsShell
+      savedNotice={savedNotice}
+      footerNote={loaded ? '변경 즉시 저장됩니다 (터미널·마크다운 편집기는 새로 열 때 적용).' : '불러오는 중…'}
+      groups={[
+        { id: 'general', label: '일반 · 폴더', keywords: '버전 업데이트 작성서류 소송기록 루트 사건 기본 열기 로컬 원격', content: <>{versionRow}{folderRows}</> },
+        { id: 'appearance', label: '화면 · 알림', keywords: '테마 다크 라이트 세피아 알림음 볼륨 완료 알림 터미널 폰트 글자 크기', content: appearanceRows },
+        { id: 'ai', label: 'AI · 에이전트', keywords: 'Claude Codex Antigravity Agent 답변 글자 크기 기본 AI', content: aiRows },
+        { id: 'integrations', label: '연동 · 음성', keywords: 'OpenAI API 키 음성 받아쓰기 전사 JuriSupport 토큰 MCP', content: integrationRows },
+        { id: 'drafting', label: '서면 · 출력', keywords: '사무실 정보 상호 로고 푸터 HWPX PDF 배율 마크다운 폰트 글자 크기', content: draftingRows },
+        { id: 'remote', label: '원격 · 동기화', keywords: 'SSH 접속 프로필 원격 캐시 OneDrive rclone 자동 올리기', content: remoteRows }
+      ]}
+    />
   )
 }
 

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { IconSettings, IconSync, IconWorkLog } from '../icons/Icons'
 import type {
   CaseActivity,
   CaseSessionSummary,
@@ -84,10 +85,12 @@ function CasesDashboardContent({
   onHearingRecord,
   onResumeSession,
   onResumePath,
+  onOpenWorkLog,
   onChanged, snapshot, caseUi, onStartTask, onAskNextAction, onOpenTodos, hearings
 }: {
   snapshot?: TodoSnapshot
   caseUi?: CaseManagementUiController
+  onOpenWorkLog?: () => void
   onStartTask?: (todo: JsTodo) => void | Promise<void>
   onAskNextAction?: (todo: JsTodo) => void
   onOpenTodos?: (caseId: string) => void
@@ -339,23 +342,28 @@ function CasesDashboardContent({
         <button
           className={`dash-btn${view === 'log' ? ' on' : ''}`}
           title="날짜별 작업일지"
-          onClick={() => setView(view === 'log' ? 'cases' : 'log')}
+          aria-label="날짜별 작업일지"
+          onClick={() => {
+            if (onOpenWorkLog) onOpenWorkLog()
+            else setView(view === 'log' ? 'cases' : 'log')
+          }}
         >
-          📅
+          <IconWorkLog size={15} />
         </button>
-        <button className="dash-btn" title="새로고침" onClick={refreshCases}>
-          ↻
+        <button className="dash-btn" title="새로고침" aria-label="새로고침" onClick={refreshCases}>
+          <IconSync size={15} />
         </button>
         <button
           className="dash-btn"
           title="토큰 재설정"
+          aria-label="토큰 재설정"
           onClick={() => {
             clearCaseListCache()
             setTokenReady(false)
             setCases(null)
           }}
         >
-          ⚙
+          <IconSettings size={15} />
         </button>
       </div>
 
@@ -444,17 +452,6 @@ function CasesDashboardContent({
                   <span className="case-type">{CASE_TYPE_KO[c.caseType] ?? c.caseType}</span>
                 )}
               </div>
-              {(client || opponent) && (
-                <div className="case-parties">
-                  {client && <span className="pty pty-client">의뢰인 {client}</span>}
-                  {opponent && <span className="pty pty-opp">상대 {opponent}</span>}
-                </div>
-              )}
-              {memo && (
-                <div className="case-memo" title={memo}>
-                  {memo}
-                </div>
-              )}
               {h && (
                 <div className="case-hearing">
                   <span className="case-hdate">{h.when}</span> {h.note}
@@ -466,29 +463,51 @@ function CasesDashboardContent({
                 {!!row?.reasons.length && <p className="todo-warning">{row.reasons.join(' · ')}</p>}
                 <div className="todo-actions">{next && onStartTask && <button className="todo-primary" onClick={() => { void Promise.resolve().then(() => onStartTask(next)).catch((e) => setErr(String(e))) }}>이어서 작업</button>}{!next && <button className="todo-small" onClick={() => openDefault(c)}>사건 작업환경 열기</button>}<button className="todo-small" onClick={() => setTaskCase(c)}>다음 할일 선택·새 할일</button>{onOpenTodos && <button className="todo-small" onClick={() => onOpenTodos(c.id)}>전체 업무 보기</button>}</div>
               </div>}
-              {act && act.sessions.length > 0 && (
-                <div className="case-activity">
-                  {act.sessions.slice(0, 2).map((s) => (
-                    <div key={s.sessionId} className="ca-line" title={s.workSummary || s.title}>
-                      <span className="ca-time">{agoLabel(s.mtime)}</span> ·{' '}
-                      {s.title || '(제목 없음)'}
+              {(client || opponent || memo || (act && act.sessions.length > 0)) && (
+                <details className="case-card-more" onClick={(e) => e.stopPropagation()}>
+                  <summary>
+                    {[
+                      (client || opponent) ? `당사자 ${[client, opponent].filter(Boolean).join(' / ')}` : undefined,
+                      memo ? '메모' : undefined,
+                      act && act.sessions.length > 0 ? `AI 이력 ${act.total}건` : undefined
+                    ].filter(Boolean).join(' · ')}
+                  </summary>
+                  {(client || opponent) && (
+                    <div className="case-parties">
+                      {client && <span className="pty pty-client">의뢰인 {client}</span>}
+                      {opponent && <span className="pty pty-opp">상대 {opponent}</span>}
                     </div>
-                  ))}
-                  {act.sessions[0]?.workSummary && (
-                    <div className="ca-summary">{act.sessions[0].workSummary}</div>
                   )}
-                  <button
-                    className="ca-more"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      toggleHistory(c.id)
-                    }}
-                  >
-                    AI 작업 이력 {act.total}건 {historyOpen[c.id] ? '▴' : '▾'}
-                  </button>
-                </div>
+                  {memo && (
+                    <div className="case-memo" title={memo}>
+                      {memo}
+                    </div>
+                  )}
+                  {act && act.sessions.length > 0 && (
+                    <div className="case-activity">
+                      {act.sessions.slice(0, 2).map((s) => (
+                        <div key={s.sessionId} className="ca-line" title={s.workSummary || s.title}>
+                          <span className="ca-time">{agoLabel(s.mtime)}</span> ·{' '}
+                          {s.title || '(제목 없음)'}
+                        </div>
+                      ))}
+                      {act.sessions[0]?.workSummary && (
+                        <div className="ca-summary">{act.sessions[0].workSummary}</div>
+                      )}
+                      <button
+                        className="ca-more"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          toggleHistory(c.id)
+                        }}
+                      >
+                        AI 작업 이력 {act.total}건 {historyOpen[c.id] ? '▴' : '▾'}
+                      </button>
+                    </div>
+                  )}
+                  {historyOpen[c.id] && <CaseActivityTimeline c={c} onResume={onResumeSession} />}
+                </details>
               )}
-              {historyOpen[c.id] && <CaseActivityTimeline c={c} onResume={onResumeSession} />}
               {det && (
                 <div className="case-detail" onClick={(e) => e.stopPropagation()}>
                   {activeDetailHearings.length > 0 && (

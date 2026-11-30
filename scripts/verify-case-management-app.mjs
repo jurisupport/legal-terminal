@@ -93,6 +93,7 @@ function runApp({ root, temp, chosenDir, screenshot }) {
     }
     if (channel === 'agent:snapshot') return { ok: true, session: sessions.get(args[0]) }
     if (channel === 'agent:models') return { ok: true, models: [{ id: 'synthetic', model: 'synthetic', displayName: '검증용 모델', isDefault: true }] }
+    if (channel === 'agent:departments') return { ok: true, teams: [] }
     if (channel === 'agent:send') {
       if (args[0].input.text.includes('도과 할일 완료')) {
         rows[0].status = 'completed'

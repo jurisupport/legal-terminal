@@ -61,6 +61,8 @@ export interface Settings {
   recordsRoot?: string
   /** 사건 대시보드에서 좌클릭 기본 열기 대상: local 또는 remote:<sshProfileId> */
   caseOpenTarget?: string
+  /** 앱 테마: 'dark' (기본) | 'light' | 'sepia' | 'system' */
+  theme?: 'dark' | 'light' | 'sepia' | 'system'
   /** PDF 기본 배율: 'fit_page' | 'fit_width' | '50' | '100' | '125' | '150' | '200' */
   pdfZoom?: string
   /** 터미널 폰트 패밀리 */

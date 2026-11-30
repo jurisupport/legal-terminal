@@ -47,7 +47,7 @@
   gap: 6px;
   padding: 14px 12px 10px;
   color: var(--fg-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .case-sidebar-heading select {
@@ -82,7 +82,7 @@
   gap: 6px;
   padding: 0 12px 12px;
   color: var(--fg-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .case-sidebar-filter label {
@@ -155,7 +155,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--fg-muted);
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .case-sidebar-toggle {
