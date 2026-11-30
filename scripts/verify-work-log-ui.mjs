@@ -55,7 +55,7 @@ async function checkWorkLog({ root, temp, output, channels }) {
     { id: 'a1', role: 'assistant', text: '정리했습니다.', timestamp: noon - 39 * 60_000 },
     { id: 'u2', role: 'user', text: '2번 쟁점은 판례로 보강해 줘', timestamp: noon - 30 * 60_000 }
   ] }
-  const settings = { sshProfiles: [{ id: 'office', label: '사무실 서버', host: 'office.invalid', user: 'fixture' }], notifyDone: false, agentDefaultProvider: 'claude' }
+  const settings = { draftsRoot: '/cases/김손해배상', sshProfiles: [{ id: 'office', label: '사무실 서버', host: 'office.invalid', user: 'fixture' }], notifyDone: false, agentDefaultProvider: 'claude' }
   for (const channel of channels) ipcMain.handle(channel, (_event, ...args) => {
     if (channel === 'tabs:ready') { markRendererReady(); return }
     if (channel === 'sessions:workLog') {
@@ -113,8 +113,11 @@ async function checkWorkLog({ root, temp, output, channels }) {
   try {
     await w.loadFile(path.join(root, 'out/renderer/index.html'))
     await rendererReady
-    await wait("[...document.querySelectorAll('.work-board-links button')].some(b => b.textContent === '작업일지')", 'work log button')
-    await click('.work-board-links button', '작업일지')
+    await wait("[...document.querySelectorAll('.work-board-links button')].some(b => b.textContent.trim().startsWith('업무 보드'))", 'work board button')
+    // Unified entry: open WorkBoard, then switch to the "활동 기록" tab inside the unified shell.
+    await click('.work-board-links button', '업무 보드')
+    await wait("[...document.querySelectorAll('.work-board-window .work-board-links button')].some(b => b.textContent === '활동 기록')", 'activity log tab')
+    await click('.work-board-window .work-board-links button', '활동 기록')
     await wait("document.querySelectorAll('.work-log-window[open] .wlog-row').length > 0", 'work log rows')
 
     // A first open draws from what the app already kept for remote servers, then waits for the fresh scan.
@@ -124,19 +127,25 @@ async function checkWorkLog({ root, temp, output, channels }) {
     await wait("!document.querySelector('.wlog-refreshing')", 'first refresh done')
     const caseFilterTop = await run(`return document.querySelector('.wlog-case-filter').getBoundingClientRect().top`)
 
-    // Today by default: three rows, the board instruction counted with its two sub-cards.
+    // Today by default: three rows, the board instruction counted with its two sub-cards, zero department UI clutter.
     assert.equal(await rows(), 3)
     assert.deepEqual(await summary(), { 세션: '5개', 완료: '0건', '하다 만 일': '1건', '결재 대기': '1건', 비용: '$2.76' })
+    assert.equal(await run(`return !!document.querySelector('[aria-label="부서"]')`), false, 'no department filter group')
     const chatRow = await run(`return [...document.querySelectorAll('.wlog-row')].find(r => r.textContent.includes('반박 포인트')).innerText`)
-    for (const text of ['11:20–11:52', '32분', '2026가합10234', '로컬', '일반 대화', '외 지시 2건', '반박초안.md', '작성', '쟁점정리.md', '수정', '하다 만 일', '사용자가 중지함', '$0.84']) assert.ok(chatRow.includes(text), 'chat row shows ' + text)
+    for (const text of ['11:20–11:52', '32분', '2026가합10234', '로컬', 'AI 대화', '외 지시 2건', '반박초안.md', '작성', '쟁점정리.md', '수정', '하다 만 일', '사용자가 중지함', '$0.84']) assert.ok(chatRow.includes(text), 'chat row shows ' + text)
     const boardRow = await run(`return [...document.querySelectorAll('.wlog-row')].find(r => r.textContent.includes('임차권등기명령')).innerText`)
-    for (const text of ['SSH · 사무실 서버', '업무 보드 · 자동 배분(비서실장)', '조사부', '작성부', '조사부 부서장', '작성부 부서원 · law', '결재 대기', '$1.92']) assert.ok(boardRow.includes(text), 'board row shows ' + text)
+    for (const text of ['SSH · 사무실 서버', '업무 보드', '판례 조사', '신청서 작성', '결재 대기', '$1.92']) assert.ok(boardRow.includes(text), 'board row shows ' + text)
     assert.ok(!boardRow.includes('외 지시'), 'a board row does not count instructions like a chat')
     await capture('today')
 
     await click('.wlog-chip', '하다 만 일')
     await wait("document.querySelectorAll('.wlog-row').length === 1", 'status filter')
-    await click('.wlog-chip', '전체')
+    await click('[aria-label="상태"] .wlog-chip', '전체')
+    await click('[aria-label="유형"] .wlog-chip', '업무 보드')
+    await wait("document.querySelectorAll('.wlog-row').length === 1 && document.querySelector('.wlog-row').innerText.includes('임차권등기명령')", 'source filter board')
+    await click('[aria-label="유형"] .wlog-chip', 'AI 대화')
+    await wait("document.querySelectorAll('.wlog-row').length === 2", 'source filter chat')
+    await click('[aria-label="유형"] .wlog-chip', '전체')
     await click('.wlog-chip', '최근 30일')
     await wait("document.querySelectorAll('.wlog-row').length === 4", 'month period')
     assert.ok(await run(`return document.querySelector('.wlog-full-list').innerText.includes('어제')`))
@@ -150,7 +159,7 @@ async function checkWorkLog({ root, temp, output, channels }) {
     await wait("document.querySelectorAll('.wlog-detail ol li').length === 2", 'detail instructions')
     const detail = await run(`return document.querySelector('.wlog-detail').innerText`)
     assert.ok(!detail.includes('어제 한 지시'), 'other days are left out')
-    for (const text of ['2번 쟁점은 판례로 보강해 줘', '반박초안.md', '/cases/김손해배상/쟁점정리.md', 'claude-fixture', '$0.84', '세션 이어서 열기']) assert.ok(detail.includes(text), 'detail shows ' + text)
+    for (const text of ['2번 쟁점은 판례로 보강해 줘', '반박초안.md', '/cases/김손해배상/쟁점정리.md', 'claude-fixture', '$0.84', '세션 이어서 열기', '업무 보드에 후속 업무 등록']) assert.ok(detail.includes(text), 'detail shows ' + text)
     assert.ok(await run(`const d = document.querySelector('.wlog-detail'); return d.querySelector('header').nextElementSibling?.classList.contains('wlog-detail-actions') && d.querySelector('.wlog-detail-actions').getBoundingClientRect().bottom < d.getBoundingClientRect().top + 200`), 'session actions sit right under the header')
     await capture('detail-chat')
     await click('.wlog-detail-files button', '열기')
@@ -160,60 +169,30 @@ async function checkWorkLog({ root, temp, output, channels }) {
     await click('.wlog-row', '임차권등기명령')
     await wait("document.querySelector('.wlog-detail')?.innerText.includes('하위 업무')", 'board detail')
     const boardDetail = await run(`return document.querySelector('.wlog-detail').innerText`)
-    for (const text of ['카드 담당', '판례 조사', '신청서 작성', '업무 보드에서 보기']) assert.ok(boardDetail.includes(text), 'board detail shows ' + text)
+    for (const text of ['판례 조사', '신청서 작성', '업무 보드에서 보기']) assert.ok(boardDetail.includes(text), 'board detail shows ' + text)
     await click('.wlog-detail-files button', '열기')
     await new Promise(resolve => setTimeout(resolve, 200))
     assert.equal(opened.at(-1)?.tabs?.[0]?.path, 'ssh://office/cases/박임대차/임차권등기명령신청서.hwpx', 'remote files open through the SSH profile')
     await capture('detail-board')
 
-    // Departments: a suggestion is confirmed in place, filters count suggestions only when asked, people change it in the detail.
+    // Handing unfinished work to WorkBoard opens the new instruction form with the drafted instruction.
     await click('.wlog-chip', '오늘')
     await wait("document.querySelectorAll('.wlog-row').length === 3", 'back to today')
-    const rowText = text => run(`return [...document.querySelectorAll('.wlog-row')].find(r => r.textContent.includes(${JSON.stringify(text)})).innerText`)
-    assert.ok((await rowText('반박 포인트')).includes('송무팀 추천'))
-    assert.ok((await rowText('임차권등기명령')).includes('카드 담당'))
-    await run(`[...document.querySelectorAll('.wlog-row')].find(r => r.textContent.includes('반박 포인트')).querySelector('.wlog-mini.primary').click()`)
-    await wait(`[...document.querySelectorAll('.wlog-row')].find(r => r.textContent.includes('반박 포인트')).innerText.includes('추천 확정')`, 'confirmed in place')
-    assert.deepEqual(JSON.parse(JSON.stringify(departmentCalls.at(-1))), { sessionId: 'chat-1', cwd: '/cases/김손해배상', department: '송무팀', source: 'confirmed' })
-    await click('[aria-label="부서"] .wlog-chip', '조사부')
-    await wait("document.querySelectorAll('.wlog-row').length === 2", 'department filter with suggestions')
-    await run(`document.querySelector('.wlog-toggle input').click()`)
-    await wait("document.querySelectorAll('.wlog-row').length === 1", 'suggestions left out')
-    await click('[aria-label="부서"] .wlog-chip', '부서 없음·미확정')
-    await wait("document.querySelectorAll('.wlog-row').length === 1 && document.querySelector('.wlog-row').innerText.includes('감정서')", 'unconfirmed counted as none')
-    await run(`document.querySelector('.wlog-toggle input').click()`)
-    await click('[aria-label="부서"] .wlog-chip', '전체')
-    await wait("document.querySelectorAll('.wlog-row').length === 3", 'all departments')
-
-    await click('.wlog-row', '감정서 쟁점')
-    await wait("document.querySelector('.wlog-detail')?.innerText.includes('추천 이유: 감정서 조사')", 'suggestion detail')
-    assert.ok(await run(`return [...document.querySelectorAll('.wlog-detail-dept-actions button')].some(b => b.textContent === '조사부으로 확정')`))
-    await run(`const select = document.querySelector('.wlog-detail-dept-actions select'); select.value = '작성부'; select.dispatchEvent(new Event('change', { bubbles: true }))`)
-    await wait(`${'[...document.querySelectorAll(".wlog-row")]'}.find(r => r.textContent.includes('감정서')).innerText.includes('직접 지정')`, 'changed to direct')
-    assert.deepEqual(JSON.parse(JSON.stringify(departmentCalls.at(-1))), { sessionId: 'chat-2', cwd: '/cases/공사대금', department: '작성부', source: 'direct' })
-    await click('.wlog-detail-dept-actions button', '해당 부서 없음')
-    await wait(`[...document.querySelectorAll('.wlog-row')].find(r => r.textContent.includes('감정서')).innerText.includes('부서 없음')`, 'set to none')
-    assert.equal(departmentCalls.at(-1).source, 'none')
-    await capture('departments')
-
-    // Handing unfinished work to its department opens the board form with the drafted instruction and that department.
     await run(`[...document.querySelectorAll('.wlog-row')].find(r => r.textContent.includes('반박 포인트')).querySelector('.wlog-state .wlog-mini.primary').click()`)
     await wait("!document.querySelector('.work-log-window') && !!document.querySelector('.work-board-window[open] .wb-draft textarea')", 'board form opened')
     const draft = await run(`return document.querySelector('.wb-draft textarea').value`)
     for (const text of ['이어서 처리: 상대방 준비서면 반박 포인트 정리해 줘', '사용자가 중지함', '/cases/김손해배상/반박초안.md', 'chat-1']) assert.ok(draft.includes(text), 'handoff draft has ' + text)
-    assert.equal(await run(`return [...document.querySelectorAll('.wb-draft label')].find(el => el.textContent.trim().startsWith('담당')).querySelector('select').value`), 'team:송무팀')
     await capture('handoff-form')
     await run(`[...document.querySelectorAll('.wb-dialog button')].find(b => b.textContent.includes('건 등록')).click()`)
-    await wait(`${JSON.stringify(true)}`)
     await new Promise(resolve => setTimeout(resolve, 300))
     assert.equal(boardAdds.at(-1)?.[0], '/cases/김손해배상')
-    assert.equal(boardAdds.at(-1)?.[1]?.[0]?.team, '송무팀')
-    await run(`document.querySelector('.work-board-window button[aria-label="작업 공간으로 돌아가기"]').click()`)
-    // Reopening shows the last result at once while the fresh scan is still out, then drops the notice.
+    assert.deepEqual(boardAdds.at(-1)?.[1]?.[0]?.skills, [])
+
+    // Reopening Activity Log via unified tab shows the last result at once while the fresh scan is still out, then drops the notice.
     const callsBefore = workLogCalls.length
     let release
     holdWorkLog = new Promise(resolve => { release = resolve })
-    await click('.work-board-links button', '작업일지')
+    await click('.work-board-window .work-board-links button', '활동 기록')
     await wait("document.querySelectorAll('.work-log-window[open] .wlog-row').length > 0 && !!document.querySelector('.wlog-refreshing')", 'work log reopened from memory')
     assert.ok(!(await run(`return document.body.innerText.includes('작업 기록을 모으는 중')`)), 'no empty loading state on reopen')
     assert.equal(await run(`return document.querySelector('.wlog-case-filter').getBoundingClientRect().top`), caseFilterTop, 'the notice does not push the filters around')
@@ -234,7 +213,7 @@ async function checkWorkLog({ root, temp, output, channels }) {
     await click('.work-log-window > header > button', '작업 공간')
     await wait("!document.querySelector('.work-log-window')", 'closed')
     if (errors.length) throw Error('Renderer errors: ' + errors.join('\n'))
-    console.log('PASS 작업일지 · 오늘·상태·기간·사건 필터 · 요약 숫자 · 일반 대화/업무 보드 묶음 · 상세(그날 지시·파일 열기·원격 경로) · 부서 추천 확정·필터·변경·해당 없음 · 이어서 맡기기 · 다시 열면 즉시 표시 · 좁은 창')
+    console.log('PASS 활동 기록(통합 업무 보드) · 오늘·상태·유형·기간·사건 필터 · 요약 숫자 · AI 대화/업무 보드 구분 · 상세(그날 지시·파일 열기·원격 경로) · 업무 보드로 이어서 맡기기 · 다시 열면 즉시 표시 · 좁은 창')
     app.exit(0)
   } catch (error) {
     await capture('failure').catch(() => {})

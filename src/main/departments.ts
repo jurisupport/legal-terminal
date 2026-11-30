@@ -120,10 +120,12 @@ export function validWorkspaceRoutines(rows: unknown, allowedTeams?: readonly st
   return rows.map(row => {
     const v = record(row, '정기 업무')
     const team = typeof v.team === 'string' ? v.team.trim() : ''
+    const skills = Array.isArray(v.skills) ? v.skills.filter((s): s is string => typeof s === 'string' && !!s.trim()).map(s => s.trim()) : undefined
+    const model = typeof v.model === 'string' && modelPattern.test(v.model.trim()) ? v.model.trim() : undefined
     const title = typeof v.title === 'string' ? v.title.trim() : ''
     const body = typeof v.body === 'string' ? v.body.trim() : ''
-    if (!team || team.length > 40) throw new Error('정기 업무를 맡을 부서를 선택해 주세요.')
-    if (teamSet && !teamSet.has(team)) throw new Error('등록되지 않은 부서입니다: ' + team)
+    if (team.length > 40) throw new Error('정기 업무의 부서 이름을 확인해 주세요.')
+    if (team && teamSet && !teamSet.has(team)) throw new Error('등록되지 않은 부서입니다: ' + team)
     if (typeof v.id !== 'string' || !/^[a-z\d-]{4,40}$/.test(v.id) || ids.has(v.id)) throw new Error('정기 업무 번호를 확인해 주세요: ' + title)
     ids.add(v.id)
     if (!title || title.length > 120 || !body || body.length > 20_000) throw new Error('정기 업무의 제목과 지시 내용을 입력해 주세요.')
@@ -137,7 +139,18 @@ export function validWorkspaceRoutines(rows: unknown, allowedTeams?: readonly st
       else if (scope.kind === 'case' && typeof scope.caseId === 'string' && /^[\w-]{1,100}$/.test(scope.caseId)) todoScope = { kind: 'case', caseId: scope.caseId }
       else throw new Error('정기 업무의 할일 조회 범위를 확인해 주세요: ' + title)
     }
-    return { id: v.id, team, title, body, time: v.time, days: v.days, ...(v.approval && { approval: v.approval as 'none' | 'required' }), ...(todoScope && { todoScope }) }
+    return {
+      id: v.id,
+      ...(team ? { team } : {}),
+      ...(skills?.length ? { skills } : {}),
+      ...(model ? { model } : {}),
+      title,
+      body,
+      time: v.time,
+      days: v.days,
+      ...(v.approval && { approval: v.approval as 'none' | 'required' }),
+      ...(todoScope && { todoScope })
+    }
   })
 }
 

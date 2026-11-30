@@ -1523,6 +1523,96 @@ export async function rfsForgetBoardAgents(workspace: string): Promise<void> {
   boardAgentCache.delete((await getConnection(profileId)).client)
 }
 
+export interface RemoteBoardSkillEntry {
+  name: string
+  text: string
+  source: 'user' | 'plugin'
+  pluginName?: string
+}
+
+const boardSkillCache = new WeakMap<Client, { until: number; skills: Promise<RemoteBoardSkillEntry[]> }>()
+
+/** Lists user skills (~/.claude/skills/<name>/SKILL.md) and enabled plugin skills on the SSH server with a fast 10s deadline. */
+export async function rfsBoardSkills(workspace: string): Promise<RemoteBoardSkillEntry[]> {
+  const { profileId } = parseRemote(workspace)
+  const connection = await getConnection(profileId)
+  const cached = boardSkillCache.get(connection.client)
+  if (cached && cached.until > Date.now()) return cached.skills
+  const promise = (async (): Promise<RemoteBoardSkillEntry[]> => {
+    const deadline = Date.now() + 10_000
+    const request = <T>(op: (done: (err?: Error | null, value?: T) => void) => void): Promise<T> => {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) return Promise.reject(new Error('원격 스킬 목록 조회 시간이 초과되었습니다.'))
+      return sftpRequest(connection.sftp, op, remaining)
+    }
+    const sftp = connection.sftp
+    const config = await remoteClaudeConfig(profileId, sftp, request)
+    const canonicalConfig = await request<string>(done => sftp.realpath(config, done)).catch(() => null)
+    if (!canonicalConfig) return []
+    const readTextFile = async (filePath: string): Promise<string | null> => {
+      const st = await request<Stats>(done => sftp.lstat(filePath, done)).catch(() => null)
+      if (!st?.isFile() || st.size > 256 * 1024) return null
+      return (await request<Buffer>(done => sftp.readFile(filePath, done))).toString('utf8')
+    }
+    const scanSkillsDir = async (dir: string, source: 'user' | 'plugin', pluginName?: string): Promise<RemoteBoardSkillEntry[]> => {
+      const st = await request<Stats>(done => sftp.lstat(dir, done)).catch(() => null)
+      if (!st?.isDirectory()) return []
+      const entries = await request<FileEntryWithStats[]>(done => sftp.readdir(dir, done)).catch(() => [])
+      const out: RemoteBoardSkillEntry[] = []
+      for (const entry of entries.slice(0, 64)) {
+        if (!entry.filename || entry.filename.startsWith('.') || entry.filename === 'synced') continue
+        const text = await readTextFile(posix.join(dir, entry.filename, 'SKILL.md')).catch(() => null)
+        if (text) out.push({ name: entry.filename, text, source, ...(pluginName ? { pluginName } : {}) })
+      }
+      return out
+    }
+    const results = await scanSkillsDir(posix.join(canonicalConfig, 'skills'), 'user')
+    // Also surface enabled plugins (e.g. korean-law) and any skills inside them.
+    const readJson = async (p: string): Promise<Record<string, unknown>> => {
+      const raw = await readTextFile(p).catch(() => null)
+      if (!raw) return {}
+      try { return JSON.parse(raw) } catch { return {} }
+    }
+    const installed = (await readJson(posix.join(canonicalConfig, 'plugins', 'installed_plugins.json'))).plugins
+    const enabled = (await readJson(posix.join(canonicalConfig, 'settings.json'))).enabledPlugins as Record<string, unknown> | undefined
+    for (const [key, value] of Object.entries(installed && typeof installed === 'object' ? installed : {})) {
+      const pluginName = key.split('@')[0]
+      const entry = (Array.isArray(value) ? value : [value]).find(row => typeof row?.installPath === 'string')
+      if (enabled?.[key] !== true || !entry || !posix.isAbsolute(entry.installPath)) continue
+      const pluginSkills = await scanSkillsDir(posix.join(entry.installPath, 'skills'), 'plugin', pluginName)
+      results.push(...pluginSkills)
+      const manifest = await readJson(posix.join(entry.installPath, '.claude-plugin', 'plugin.json'))
+      if (typeof manifest.description === 'string' && manifest.description.trim() && !results.some(r => r.name === pluginName)) {
+        results.push({
+          name: pluginName,
+          text: `---\nname: ${pluginName}\ndescription: ${JSON.stringify(manifest.description.trim())}\n---\n`,
+          source: 'plugin',
+          pluginName
+        })
+      }
+    }
+    return results
+  })()
+  boardSkillCache.set(connection.client, { until: Date.now() + 60_000, skills: promise })
+  try {
+    return await promise
+  } catch (err) {
+    if (boardSkillCache.get(connection.client)?.skills === promise) boardSkillCache.delete(connection.client)
+    throw err
+  }
+}
+
+export async function rfsBoardSkillDirectory(workspace: string): Promise<string> {
+  const { profileId } = parseRemote(workspace)
+  const sftp = await getSftp(profileId)
+  return makeRemote(profileId, posix.join(await remoteClaudeConfig(profileId, sftp, op => sftpRequest(sftp, op, 10_000)), 'skills'))
+}
+
+export async function rfsForgetBoardSkills(workspace: string): Promise<void> {
+  const { profileId } = parseRemote(workspace)
+  boardSkillCache.delete((await getConnection(profileId)).client)
+}
+
 async function loadRemoteBoardAgents(profileId: string, sftp: SFTPWrapper): Promise<RemoteBoardAgents> {
   const deadline = Date.now() + 15_000
   const request = <T>(op: (done: (err?: Error | null, value?: T) => void) => void): Promise<T> => {

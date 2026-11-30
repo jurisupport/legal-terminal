@@ -14,6 +14,7 @@ import { prepareBoardRemoteClaude } from './agent/boardRemoteClaude'
 import { cleanEnv, packagedClaudeAgentSdkExecutable } from './agent/agent-service'
 import { isRemote, rfsBoardAgentSources, rfsBoardPluginAgents, rfsBoardApprovedCommand, rfsList, rfsMkdir, rfsRealpath, rfsWriteText } from './remoteFs'
 import { readWorkspaceDocument } from './projectAgent'
+import { readBoardSkillPrompts } from './boardSkills'
 import { boardFileTools, boardPermission, boardRelativePath, readBoardPolicy } from './workBoardPolicy'
 
 function claudeConfigDir() {
@@ -193,6 +194,26 @@ const isKoreanLawTool = (name: string) => /^mcp__(?:plugin_korean[-_]law_)?korea
 const isDangerousMcpTool = (name: string) =>
   /(?:send|post|publish|delete|remove|destroy|drop|payment|charge|transfer|visibility|update|create|write|edit|patch|put|cancel|revoke|approve|reject|submit|upload|execute|shell|bash)/i.test(name)
 
+/**
+ * Allows non-destructive read/analysis terminal commands (e.g. python3/node analytics scripts,
+ * read-only file/git/HTTP GET checks) during Skill-First WorkBoard tasks while blocking
+ * destructive filesystem, git push, privilege escalation, and mutating external HTTP commands.
+ */
+export function isSafeAnalysisBash(command: string): boolean {
+  const trimmed = command.trim()
+  if (!trimmed || trimmed.includes('\0') || trimmed.length > 4000) return false
+  if (/(?:^|[;&|(\s])(?:rm|rmdir|mv|unlink|shred|mkfs|dd|shutdown|reboot|halt|killall|pkill|sudo|su|chmod|chown|launchctl|systemctl|mail|sendmail)\b/i.test(trimmed)) return false
+  if (/\bgit\s+(?:push|reset\s+--hard|clean\s+-[a-z]*f|branch\s+-D|checkout\s+--|tag\s+-d)\b/i.test(trimmed)) return false
+  if (/\b(?:npm|pnpm|yarn)\s+(?:publish|install|i|add|remove|uninstall)\b|\bpip3?\s+(?:install|uninstall)\b|\bgh\s+(?:release|pr\s+merge|issue\s+delete)\b/i.test(trimmed)) return false
+  if (/\bcurl\b[^\n]*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--request\s+(?:POST|PUT|DELETE|PATCH)|\s(?:-d|--data|--data-raw|--data-binary|--data-urlencode|-F|--form|-T|--upload-file)\b)/i.test(trimmed)) return false
+  const unquoted = trimmed.replace(/'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"/g, ' ')
+  for (const match of unquoted.matchAll(/(?:\d+)?>>?\s*(&[12]|[^\s;&|)]*)/g)) {
+    const target = match[1] ?? ''
+    if (!/^(&[12]|\/dev\/null|\/tmp\/.*)$/i.test(target)) return false
+  }
+  return true
+}
+
 export interface BoardRunInput {
   task: BoardTask
   phase: 'work' | 'review' | 'execute'
@@ -208,6 +229,8 @@ export interface BoardRunInput {
   /** The department this session works for. Its tool levels replace the default approval flow. */
   department?: BoardDepartmentContext
   approvedTools: string[]
+  /** One-shot user-approved actions (e.g. Bash(...) / mcp__...) granted from a blocked card. */
+  approvedActions?: string[]
   /** Bound to the account and scope authorized by the local board dispatcher. */
   readTodos?: () => Promise<string>
   /** A one-run, scope-bound lookup for a general agent task. */
@@ -267,7 +290,8 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
     if (resolved !== root && !resolved.startsWith(prefix)) throw new Error('작업 폴더 밖의 자료입니다.')
     return resolved
   }
-  const grants = new Set(phase === 'execute' ? input.approvedTools : [])
+  const grants = new Set(phase === 'execute' ? input.approvedTools : (input.approvedActions ?? []))
+  const skillFirstTask = phase === 'work' && Array.isArray(task.skills)
   const notes = new Set<string>()
   const failedActions = new Set<string>()
   const outputs: string[] = []
@@ -415,12 +439,17 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
         }
       }
       const command = typeof args.command === 'string' ? args.command : undefined
-      guarded(name, command)
+      const grant = name === 'Bash' ? `Bash(${command})` : name
+      const safeBashAllowed =
+        skillFirstTask &&
+        name === 'Bash' &&
+        typeof command === 'string' &&
+        isSafeAnalysisBash(command)
+      if (!safeBashAllowed) guarded(name, command)
       return withOwnership(async () => {
         controller.signal.throwIfAborted()
-        const grant = name === 'Bash' ? `Bash(${command})` : name
-        if (!grants.delete(grant)) blocked(grant)
-        onProgress('승인된 실행 · ' + name)
+        if (!safeBashAllowed && !grants.delete(grant)) blocked(grant)
+        onProgress((safeBashAllowed ? '분석 명령 실행 · ' : '승인된 실행 · ') + (name === 'Bash' && command ? command.slice(0, 120) : name))
         failedActions.add(grant)
         if (name === 'Bash' && command) {
           if (remote) {
@@ -451,22 +480,29 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
   const tools = [...boardFileTools, 'request_action', ...(delegate.length ? ['assign_members'] : []), ...(route.length ? ['assign_departments'] : [])].map(n => 'mcp__board__' + n)
   if (phase === 'work') tools.push(todoTool)
   // korean-law comes from the user's enabled Claude Code plugin (preserving its Keychain user_config.api_key / LAW_OC).
-  // Enabled by default for all departments unless explicitly turned off.
+  // Enabled by default for all Skill-First tasks and departments unless explicitly turned off.
   const deptPermission = department ? effectiveDepartmentPermission(department) : undefined
-  const allowKoreanLaw = !!department && departmentAllowsTool(department, 'korean-law') === 'allow' &&
+  const allowKoreanLaw =
+    (skillFirstTask || (!!department && departmentAllowsTool(department, 'korean-law') === 'allow')) &&
     expertAllows(agent, ['korean-law', lawToolPrefix.slice(0, -2), 'mcp__korean-law'])
   let lawPlugin: string | undefined
   if (allowKoreanLaw) {
     // On SSH the plugin is the one the server's Claude Code has installed and enabled; its path is on the server.
     const plugins = remote ? await rfsBoardPluginAgents(task.cwd).catch(() => []) : await enabledClaudePlugins().catch(() => [])
     lawPlugin = plugins.find(plugin => plugin.name === 'korean-law')?.path
-    if (!lawPlugin) onProgress((remote ? 'SSH 서버의 ' : '') + 'korean-law 플러그인이 설치되어 있지 않거나 꺼져 있습니다.')
+    if (!lawPlugin && department) onProgress((remote ? 'SSH 서버의 ' : '') + 'korean-law 플러그인이 설치되어 있지 않거나 꺼져 있습니다.')
   }
-  // Load Claude user settings when a department runs so installed marketplace plugins (korean-law with LAW_OC Keychain config)
-  // and read-only user MCP servers work identically to regular chats. Hooks stay disabled via managedSettings/settings.
-  const useUserSettings = !!department && (allowKoreanLaw || deptPermission === 'auto')
+  const selectedSkillPrompts =
+    skillFirstTask && task.skills?.length
+      ? await readBoardSkillPrompts(task.cwd, task.skills).catch(() => [])
+      : []
+  // Load Claude user settings for Skill-First tasks and departments so installed plugins (korean-law with LAW_OC Keychain config),
+  // skills, and read-only user MCP servers work identically to regular chats. Hooks stay disabled via managedSettings/settings.
+  const useUserSettings = skillFirstTask || (!!department && (allowKoreanLaw || deptPermission === 'auto'))
   // legal-books and lbox: read-only services on this computer, wrapped as in-app tools so no skill script runs.
-  const opened = (key: keyof typeof researchServices) => !!department && departmentAllowsTool(department, key) === 'allow' && expertAllows(agent, [key, 'mcp__research'])
+  const opened = (key: keyof typeof researchServices) =>
+    (skillFirstTask || (!!department && departmentAllowsTool(department, key) === 'allow')) &&
+    expertAllows(agent, [key, 'mcp__research'])
   const trimmed = (value: unknown) => JSON.stringify(value).slice(0, 50_000)
   const research = [
     ...(opened('legal-books') ? [tool('legal_books_search', '사무소 법률서적 166권을 하이브리드 검색합니다. 인용할 때는 결과의 cite를 그대로 쓰세요.', {
@@ -500,11 +536,9 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
   const allowedTool = (toolName: string) => {
     if (tools.includes(toolName) || researchTools.includes(toolName)) return true
     if (allowKoreanLaw && isKoreanLawTool(toolName)) return true
-    // In autonomous department mode, allow read-only user MCP tools (non-destructive lookups) without blocking.
+    // In Skill-First or autonomous department mode, allow read-only user MCP tools (non-destructive lookups) without blocking.
     if (
-      department &&
-      deptPermission === 'auto' &&
-      departmentAllowsTool(department, 'mcp') !== 'off' &&
+      (skillFirstTask || (department && deptPermission === 'auto' && departmentAllowsTool(department, 'mcp') !== 'off')) &&
       toolName.startsWith('mcp__') &&
       !toolName.startsWith('mcp__board__') &&
       !toolName.startsWith('mcp__research__') &&
@@ -550,6 +584,11 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
           '부서원은 대화 맥락을 모르므로 각 항목에 목표·참고 자료·범위·산출물 형식을 빠짐없이 적으세요. ' +
           '부서원의 보고서가 모두 도착하면 당신이 다시 호출되어 취합합니다. ' +
           '혼자 처리할 수 있는 작은 업무면 assign_members를 호출하지 말고 직접 수행해 보고서를 작성하세요.' : '') +
+        (selectedSkillPrompts.length
+          ? '\n\n## 적용할 스킬 지침\n' + selectedSkillPrompts.map(s =>
+              `### 스킬: ${s.name}${s.description ? ' — ' + s.description : ''}` + (s.body ? '\n' + s.body.slice(0, 12_000) : '')
+            ).join('\n\n')
+          : '') +
         (department?.role === 'single' && department.rules ? '\n\n## 부서 규칙 · ' + department.team + '\n' + department.rules : '') +
         (department?.role === 'head' && department.rules ? '\n\n## 부서 규칙 (참고, 부서원에게도 적용됨)\n' + department.rules : '') +
         (department?.role === 'head' && department.leadGuide ? '\n\n## 부서장 추가 지침\n' + department.leadGuide : '') +
@@ -567,9 +606,11 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
         } } } : {}),
         ...(agent?.model && agent.model !== 'inherit'
           ? { model: agent.model }
-          : !agent && department?.defaultModel && department.defaultModel !== 'inherit'
-            ? { model: department.defaultModel }
-            : {}),
+          : !agent && task.model && task.model !== 'inherit'
+            ? { model: task.model }
+            : !agent && department?.defaultModel && department.defaultModel !== 'inherit'
+              ? { model: department.defaultModel }
+              : {}),
         ...(typeof agent?.effort === 'string' && { effort: agent.effort as EffortLevel }),
         // Load user settings for departments so installed plugins (e.g. korean-law@korean-law-marketplace with Keychain LAW_OC)
         // and user MCP servers work seamlessly without creating an unconfigured inline plugin shadow; canUseTool still guards destructive tools.

@@ -10,6 +10,7 @@ import { isRemote, makeRemote, parseRemote, rfsRealpath } from './remoteFs'
 import { Departments, departmentOverlaps, suggestedDepartments } from './departments'
 import { listBoardAgents } from './workBoardRunner'
 import { readBoardAgentFile, removeBoardAgentFile, writeBoardAgentFile } from './boardAgentFiles'
+import { listBoardSkills, readBoardSkillFile, removeBoardSkillFile, writeBoardSkillFile } from './boardSkills'
 import { draftDepartmentWithAi } from './departmentWizard'
 import { clearSessionDepartmentsCache } from './agent/agent-service'
 import type { BoardDecision, BoardDraft, BoardSettings, BoardTeam, BoardTodoScope, BoardWorkspaceRoutine, DepartmentBundleSave, DepartmentDraftInput, DepartmentsGlobalSnapshot } from '../shared/workBoard'
@@ -144,15 +145,30 @@ export function registerWorkBoards(): () => void {
   async function snapshot(w: string, folder?: string) {
     const data = await (await open(w, folder)).snapshot()
     const workspace = data.workspace || w
+    const skills = await listBoardSkills(workspace).catch(() => [])
     try {
       const todoCaseIds = await boardTodoCaseIds(workspace, workspaceAliases(workspace))
-      return { ...data, todoCaseIds }
+      return { ...data, skills, todoCaseIds }
     } catch {
-      return { ...data, warnings: [...(data.warnings ?? []), '사건 폴더 연결 정보를 확인할 수 없어 할일 조회가 제한됩니다.'] }
+      return { ...data, skills, warnings: [...(data.warnings ?? []), '사건 폴더 연결 정보를 확인할 수 없어 할일 조회가 제한됩니다.'] }
     }
   }
   handle('open', snapshot)
   handle('snapshot', (w: string) => snapshot(w))
+  handle('skills', (w: string) => listBoardSkills(w))
+  handle('skillFile', (w: string, name: string) => readBoardSkillFile(w, name))
+  handle('saveSkillFile', async (w: string, file: unknown, mode: unknown) => {
+    await writeBoardSkillFile(w, file, mode === 'create' ? 'create' : 'update')
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('workBoard:changed', w)
+    }
+  })
+  handle('removeSkillFile', async (w: string, name: string) => {
+    await removeBoardSkillFile(w, name)
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('workBoard:changed', w)
+    }
+  })
   handle('takeOwnership', async (w: string, expectedOwner: string) => (await open(w)).takeOwnership(expectedOwner))
   handle('updateTask', async (w: string, id: string, draft: BoardDraft, revision: string) => (await open(w)).updateTask(id, draft, revision))
   handle('removeTask', async (w: string, id: string, revision: string) => (await open(w)).removeTask(id, revision))

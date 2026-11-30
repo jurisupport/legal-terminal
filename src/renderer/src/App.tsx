@@ -18,7 +18,7 @@ import {
 import Terminal from './terminal/Terminal'
 import NotificationHistory from './NotificationHistory'
 import { WorkBoard, type WorkBoardView } from './dashboard/WorkBoard'
-import DepartmentsView from './departments/DepartmentsView'
+import type { BoardTask } from '../../shared/workBoard'
 import SettingsShell from './settings/SettingsShell'
 import AppFeedbackHost, { appToast } from './ui/AppFeedback'
 import { THEME_OPTIONS, applyAppTheme, nextQuickTheme, normalizeAppTheme, readCachedTheme, resolveAppTheme } from './theme'
@@ -65,8 +65,6 @@ import {
   IconSun,
   IconMoon,
   IconBoard,
-  IconWorkLog,
-  IconDepartments,
   IconChat,
   IconRemote
 } from './icons/Icons'
@@ -4768,14 +4766,9 @@ export default function App(): JSX.Element {
   const boardDialog = useRef<HTMLDialogElement>(null)
   const [workLogOpen, setWorkLogOpen] = useState(false)
   const workLogDialog = useRef<HTMLDialogElement>(null)
-  const [departmentsOpen, setDepartmentsOpen] = useState(false)
-  const departmentsDialog = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     if (workLogOpen) workLogDialog.current?.showModal()
   }, [workLogOpen])
-  useEffect(() => {
-    if (departmentsOpen) departmentsDialog.current?.showModal()
-  }, [departmentsOpen])
   useEffect(() => {
     const api = window.lt.workBoard
     if (!api || docOnly) return
@@ -4851,6 +4844,50 @@ export default function App(): JSX.Element {
     target ||= known[0]
     if (target) selectBoard(target, view, source, bulkSeed, bulkDepartment)
     else await pickBoardFolder(view, profileId)
+  }
+  const continueBoardTaskInChat = (task: BoardTask, reportText: string): void => {
+    const targetWorkspace = board?.workspace
+    setBoard(null)
+    setWorkLogOpen(false)
+    const lines = [
+      `업무 보드에서 진행하던 아래 작업을 이어서 처리해 주세요.`,
+      ``,
+      `- 제목: ${task.title}`,
+      task.skills?.length ? `- 적용 스킬: ${task.skills.join(', ')}` : '',
+      `- 지시 내용:`,
+      task.body,
+      reportText.trim() ? `\n- 이전 진행/중단 내용:\n${reportText.trim().slice(0, 1800)}` : ''
+    ].filter((line, idx) => line || idx === 1)
+    const draftText = lines.join('\n')
+    let targetTab = targetWorkspace
+      ? termTabsRef.current.find((t) => isAgentTab(t) && boardTermFolder(t) === targetWorkspace)
+      : undefined
+    if (!targetTab && targetWorkspace) {
+      const remote = parseRemoteUri(targetWorkspace)
+      if (remote) {
+        const profile = sshProfiles.find((p) => p.id === remote.profileId)
+        if (profile) {
+          targetTab = createRemoteCase(profile, remote.path, fileNameFromPath(remote.path) || profile.label, { contextKind: 'folder' }, undefined, 'right', 'agent')
+        }
+      } else {
+        targetTab = createCase(targetWorkspace, fileNameFromPath(targetWorkspace) || '업무')
+      }
+    }
+    if (!targetTab) {
+      openGeneralChat()
+      targetTab = termTabsRef.current.find((t) => t.id === activeTerm && isAgentTab(t)) ?? termTabsRef.current.find((t) => isAgentTab(t))
+    } else {
+      selectTerm(targetTab.id)
+      setMode('explorer')
+    }
+    if (targetTab) {
+      const tabId = targetTab.id
+      setAgentDrafts((current) => ({
+        ...current,
+        [tabId]: { input: draftText, attachments: [], sendImmediately: false }
+      }))
+      setTermFocusNonce((current) => bumpFocusNonce(current, tabId))
+    }
   }
   const activeRecordsFolder = activeTermTab?.recordsFolder ?? currentCase?.records
   const activeSuggestedRecords = activeTermTab?.suggestedRecords ?? currentCase?.suggestedRecords
@@ -8662,10 +8699,9 @@ export default function App(): JSX.Element {
           primaryShortcut={primaryShortcut}
           onStartGeneralChat={openGeneralChat}
           onOpenNewCase={openNewCaseLauncher}
-          onOpenDepartments={() => {
-            setBoard(null)
+          onOpenBoard={() => {
             setWorkLogOpen(false)
-            setDepartmentsOpen(true)
+            void openBoard('board')
           }}
           onOpenCommandPalette={() => setSlashCommandsOpen(true)}
           onOpenShortcuts={() => setShortcutsOpen(true)}
@@ -9160,7 +9196,6 @@ export default function App(): JSX.Element {
             }
             onOpenWorkLog={() => {
               setBoard(null)
-              setDepartmentsOpen(false)
               setWorkLogOpen(true)
             }}
             onChanged={() => setJsNonce((n) => n + 1)}
@@ -9681,7 +9716,6 @@ export default function App(): JSX.Element {
   const applyLayoutPreset = (preset: LayoutPresetId): void => {
     setBoard(null)
     setWorkLogOpen(false)
-    setDepartmentsOpen(false)
     if (preset === 'drafting') {
       setMode('explorer')
       setExplorerVisible(false)
@@ -9746,56 +9780,41 @@ export default function App(): JSX.Element {
           {
             id: 'work-board',
             label: '업무 보드 열기',
-            detail: '부서 업무 지시, 진행 현황, 결재·보고서 확인',
-            keywords: '업무 보드 board office 결재 보고서',
+            detail: '스킬 기반 업무 지시, 진행 현황, 결과·결재 확인',
+            keywords: '업무 보드 board office 스킬 결재 보고서',
             run: () => {
-              setDepartmentsOpen(false)
               setWorkLogOpen(false)
               void openBoard('board')
             }
           },
           {
-            id: 'work-board-approvals',
-            label: '결재함 열기',
-            detail: '승인이 필요한 업무 결재 처리',
-            keywords: '결재 승인 approval',
-            run: () => {
-              setDepartmentsOpen(false)
-              setWorkLogOpen(false)
-              void openBoard('approvals')
-            }
-          },
-          {
-            id: 'work-board-reports',
-            label: '보고서함 열기',
-            detail: '부서가 제출한 완료 보고서 열람',
-            keywords: '보고서 report',
-            run: () => {
-              setDepartmentsOpen(false)
-              setWorkLogOpen(false)
-              void openBoard('reports')
-            }
-          },
-          {
             id: 'work-log',
-            label: '작업일지 열기',
-            detail: '날짜·사건·부서별 AI 작업 기록 확인',
-            keywords: '작업일지 일지 log 기록',
+            label: '활동 기록 (작업일지) 열기',
+            detail: '날짜·사건별 업무 보드 및 AI 대화 기록 확인',
+            keywords: '활동 기록 작업일지 일지 log',
             run: () => {
               setBoard(null)
-              setDepartmentsOpen(false)
               setWorkLogOpen(true)
             }
           },
           {
-            id: 'departments',
-            label: '부서 관리 열기',
-            detail: 'AI 부서 생성 마법사, 규칙·도구·전문가 분업 설정',
-            keywords: '부서 조직 department team 마법사',
+            id: 'work-board-results',
+            label: '결과 · 결재함 열기',
+            detail: '완료 보고서, 결재 대기, 일일 보고 확인',
+            keywords: '결과 결재 승인 보고서 일일보고 approval report daily',
             run: () => {
-              setBoard(null)
               setWorkLogOpen(false)
-              setDepartmentsOpen(true)
+              void openBoard(approvalCount > 0 ? 'approvals' : 'reports')
+            }
+          },
+          {
+            id: 'work-board-routines',
+            label: '정기 업무 열기',
+            detail: '정해진 시각에 자동 실행되는 정기 업무 설정',
+            keywords: '정기 업무 루틴 스케줄 routine schedule',
+            run: () => {
+              setWorkLogOpen(false)
+              void openBoard('routines')
             }
           },
           {
@@ -9996,57 +10015,37 @@ export default function App(): JSX.Element {
   const unreadReports = inboxBadge(unreadReportCounts)
   const officeBadgeCount = approvalCount + unreadReports
   const boardNavigation = (
-    <nav className="work-board-links" aria-label="업무지시">
-      <button type="button" aria-pressed={workLogOpen} onClick={() => { setBoard(null); setDepartmentsOpen(false); setWorkLogOpen(true) }}>작업일지</button>
-      <button type="button" aria-pressed={departmentsOpen} onClick={() => { setBoard(null); setWorkLogOpen(false); setDepartmentsOpen(true) }}>부서 관리</button>
-      <button type="button" aria-pressed={board?.view === 'board' || board?.view === 'bulk'} disabled={!workspaceSettingsReady} onClick={() => { setDepartmentsOpen(false); void openBoard('board') }}>업무 보드</button>
-      <button type="button" aria-pressed={board?.view === 'reports'} disabled={!workspaceSettingsReady} onClick={() => { setDepartmentsOpen(false); void openBoard('reports') }}>보고서함{unreadReports > 0 && <> <span className="work-board-unread" aria-label={`미확인 보고서 ${unreadReports}건`}>{unreadReports}</span></>}</button>
-      <button type="button" aria-pressed={board?.view === 'approvals'} disabled={!workspaceSettingsReady} onClick={() => { setDepartmentsOpen(false); void openBoard('approvals') }}>결재함 <span>{approvalCount}</span></button>
-      <button type="button" aria-pressed={board?.view === 'daily'} disabled={!workspaceSettingsReady} onClick={() => { setDepartmentsOpen(false); void openBoard('daily') }}>일일 보고</button>
-    </nav>
-  )
-  // 메인 작업공간 상단 헤더는 3개 핵심 진입점만 슬림하게 표시하고, 보고서함·결재함·일일보고는 업무 보드 2계층 탭으로 통합한다.
-  const workspaceBoardLinks = (
-    <nav className="work-board-links" aria-label="사무실 업무">
+    <nav className="work-board-links" aria-label="업무 보드 메뉴">
+      <button type="button" aria-pressed={board?.view === 'board' || board?.view === 'bulk'} disabled={!workspaceSettingsReady} onClick={() => { void openBoard('board') }}>보드</button>
+      <button type="button" aria-pressed={workLogOpen} onClick={() => { setBoard(null); setWorkLogOpen(true) }}>활동 기록</button>
       <button
         type="button"
-        aria-pressed={Boolean(board)}
+        aria-pressed={board?.view === 'reports' || board?.view === 'approvals' || board?.view === 'daily'}
         disabled={!workspaceSettingsReady}
-        title={officeBadgeCount > 0 ? `업무 보드 · 결재 ${approvalCount}건 · 미확인 보고서 ${unreadReports}건` : '업무 보드 · 보고서함 · 결재함'}
-        onClick={() => { setDepartmentsOpen(false); void openBoard('board') }}
+        onClick={() => { void openBoard(approvalCount > 0 ? 'approvals' : 'reports') }}
+      >
+        결과 · 결재{officeBadgeCount > 0 && <> <span aria-label={`확인할 결과 및 결재 ${officeBadgeCount}건`}>{officeBadgeCount}</span></>}
+      </button>
+      <button type="button" aria-pressed={board?.view === 'routines'} disabled={!workspaceSettingsReady} onClick={() => { void openBoard('routines') }}>정기 업무</button>
+    </nav>
+  )
+  // 메인 작업공간 상단 헤더는 통합 진입점 '업무 보드' 하나만 슬림하게 표시한다.
+  const workspaceBoardLinks = (
+    <nav className="work-board-links" aria-label="업무 보드">
+      <button
+        type="button"
+        aria-pressed={Boolean(board || workLogOpen)}
+        disabled={!workspaceSettingsReady}
+        title={officeBadgeCount > 0 ? `업무 보드 · 결재 ${approvalCount}건 · 미확인 보고서 ${unreadReports}건` : '업무 보드 · 활동 기록 · 결과/결재 · 정기 업무'}
+        onClick={() => { setWorkLogOpen(false); void openBoard('board') }}
       >
         업무 보드{officeBadgeCount > 0 && <> <span>{officeBadgeCount}</span></>}
       </button>
-      <button type="button" aria-pressed={workLogOpen} onClick={() => { setBoard(null); setDepartmentsOpen(false); setWorkLogOpen(true) }}>작업일지</button>
-      <button type="button" aria-pressed={departmentsOpen} onClick={() => { setBoard(null); setWorkLogOpen(false); setDepartmentsOpen(true) }}>부서 관리</button>
     </nav>
   )
-  const departmentInitialScope = caseOpenProfileId(caseOpenTarget) ? `ssh://${caseOpenProfileId(caseOpenTarget)}/` : 'local'
   const boardPanel = <>
-    {departmentsOpen && (
-    <dialog ref={departmentsDialog} className="work-log-window" aria-label="조직 · 부서 관리" onCancel={event => { if (event.target === event.currentTarget) setDepartmentsOpen(false) }}>
-      <header>
-        <b>legal-terminal</b>
-        <button type="button" onClick={() => setDepartmentsOpen(false)} aria-label="작업 공간으로 돌아가기">작업 공간</button>
-        {boardNavigation}
-      </header>
-      <DepartmentsView
-        initialScope={departmentInitialScope}
-        sshProfiles={sshProfiles}
-        onStartChatWithDepartment={(teamName) => {
-          setDepartmentsOpen(false)
-          openGeneralChat()
-          const targetId = activeTerm || termTabs.find((term) => isAgentTab(term))?.id
-          if (targetId) {
-            window.setTimeout(() => {
-              void window.lt.agent.setDepartment(targetId, teamName).catch(() => {})
-            }, 300)
-          }
-        }}
-      />
-    </dialog>)}
     {workLogOpen && (
-    <dialog ref={workLogDialog} className="work-log-window" aria-label="작업일지" onCancel={event => { if (event.target === event.currentTarget) setWorkLogOpen(false) }}>
+    <dialog ref={workLogDialog} className="work-log-window" aria-label="활동 기록" onCancel={event => { if (event.target === event.currentTarget) setWorkLogOpen(false) }}>
       <header>
         <b>legal-terminal</b>
         <button type="button" onClick={() => setWorkLogOpen(false)} aria-label="작업 공간으로 돌아가기">작업 공간</button>
@@ -10063,15 +10062,14 @@ export default function App(): JSX.Element {
           void window.lt.app.newWindow({ docOnly: true, tabs: [{ kind: 'doc', path: target, title: fileNameFromPath(path) }] })
         }}
         onOpenBoard={workspace => selectBoard(workspace, 'board')}
-        onHandoff={(e, text, team) => {
+        onHandoff={(e, text) => {
           if (!e.cwd) return
-          // 이전 세션의 작업 폴더 보드에 지시 하나로 올린다. 부서가 있으면 그 부서로, 없으면 자동 배분으로 시작한다.
-          selectBoard(e.profileId ? remoteUri(e.profileId, e.cwd) : e.cwd, 'bulk', boardSource, text, true, team)
+          selectBoard(e.profileId ? remoteUri(e.profileId, e.cwd) : e.cwd, 'bulk', boardSource, text, true)
         }}
       />
     </dialog>)}
     {board && (
-    <dialog ref={boardDialog} className="work-board-window" aria-label="업무지시" onCancel={event => { if (event.target === event.currentTarget) setBoard(null) }}>
+    <dialog ref={boardDialog} className="work-board-window" aria-label="업무 보드" onCancel={event => { if (event.target === event.currentTarget) setBoard(null) }}>
       <header>
         <b>legal-terminal</b>
         <button type="button" onClick={() => setBoard(null)} aria-label="작업 공간으로 돌아가기">작업 공간</button>
@@ -10097,6 +10095,7 @@ export default function App(): JSX.Element {
       <WorkBoard key={board.workspace} {...board}
         onView={view => setBoard({ ...board, view, bulkSeed: undefined, bulkDepartment: undefined, bulkTeam: undefined })}
         onOpenFile={path => window.lt.app.newWindow({ docOnly: true, tabs: [{ kind: 'doc', path, title: fileNameFromPath(path) }] })}
+        onContinueInChat={continueBoardTaskInChat}
       />
     </dialog>)}
     {boardPicker && <dialog aria-label="원격 업무 보드 폴더 선택"
@@ -10292,38 +10291,18 @@ export default function App(): JSX.Element {
           <div className="activity-divider" role="separator" />
 
           <button
-            className={`activity-item ${board ? 'active' : ''}`}
-            title={officeBadgeCount > 0 ? `업무 보드 (결재 ${approvalCount} · 보고서 ${unreadReports})` : '업무 보드 · 결재함 · 보고서함'}
+            className={`activity-item ${board || workLogOpen ? 'active' : ''}`}
+            title={officeBadgeCount > 0 ? `업무 보드 (결재 ${approvalCount} · 보고서 ${unreadReports})` : '업무 보드 · 활동 기록 · 결과/결재 · 정기 업무'}
             aria-label="업무 보드"
-            aria-pressed={Boolean(board)}
+            aria-pressed={Boolean(board || workLogOpen)}
             disabled={!workspaceSettingsReady}
-            onClick={() => { setDepartmentsOpen(false); setWorkLogOpen(false); void openBoard('board') }}
+            onClick={() => { setWorkLogOpen(false); void openBoard('board') }}
           >
             <IconBoard size={20} />
             <span className="activity-label" aria-hidden="true">보드</span>
             {officeBadgeCount > 0 && (
               <span className="activity-badge">{officeBadgeCount}</span>
             )}
-          </button>
-          <button
-            className={`activity-item ${workLogOpen ? 'active' : ''}`}
-            title="작업일지"
-            aria-label="작업일지"
-            aria-pressed={workLogOpen}
-            onClick={() => { setBoard(null); setDepartmentsOpen(false); setWorkLogOpen(true) }}
-          >
-            <IconWorkLog size={20} />
-            <span className="activity-label" aria-hidden="true">일지</span>
-          </button>
-          <button
-            className={`activity-item ${departmentsOpen ? 'active' : ''}`}
-            title="조직 · 부서 관리"
-            aria-label="조직 · 부서 관리"
-            aria-pressed={departmentsOpen}
-            onClick={() => { setBoard(null); setWorkLogOpen(false); setDepartmentsOpen(true) }}
-          >
-            <IconDepartments size={20} />
-            <span className="activity-label" aria-hidden="true">부서</span>
           </button>
         </div>
 
@@ -12648,7 +12627,7 @@ function Welcome({
   primaryShortcut = '⌘',
   onStartGeneralChat,
   onOpenNewCase,
-  onOpenDepartments,
+  onOpenBoard,
   onOpenCommandPalette,
   onOpenShortcuts
 }: {
@@ -12658,7 +12637,7 @@ function Welcome({
   primaryShortcut?: string
   onStartGeneralChat?: () => void
   onOpenNewCase?: () => void
-  onOpenDepartments?: () => void
+  onOpenBoard?: () => void
   onOpenCommandPalette?: () => void
   onOpenShortcuts?: () => void
 }): JSX.Element {
@@ -12694,13 +12673,13 @@ function Welcome({
             작성서류와 소송기록 폴더를 연결해 서면·서증을 한 화면에서 작업합니다.
           </span>
         </button>
-        <button type="button" className="welcome-quickstart-card" onClick={onOpenDepartments}>
+        <button type="button" className="welcome-quickstart-card" onClick={onOpenBoard}>
           <span className="welcome-quickstart-icon" aria-hidden="true">
-            <IconDepartments size={18} />
+            <IconBoard size={18} />
           </span>
-          <span className="welcome-quickstart-title">3. AI 부서 만들기</span>
+          <span className="welcome-quickstart-title">3. 업무 보드 · 스킬 활용</span>
           <span className="welcome-quickstart-desc">
-            민사·형사·자문 등 자주 쓰는 AI 검토 규칙을 부서로 저장해 두세요.
+            설치된 법률 스킬을 골라 보고서·정기 업무를 맡기고 활동 기록을 한곳에서 확인하세요.
           </span>
         </button>
       </div>
@@ -14011,7 +13990,7 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
   const themeRow = (
     <section className="setting-row">
       <div className="setting-label">
-        화면 테마 <span className="muted small">— 작업공간·업무 보드·부서 관리 전체에 동일하게 적용</span>
+        화면 테마 <span className="muted small">— 작업공간·업무 보드 전체에 동일하게 적용</span>
       </div>
       <div className="setting-value">
         <select

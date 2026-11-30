@@ -1,12 +1,11 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
-import type { DepartmentSource, SessionTranscript, SshProfile, WorkLogDay, WorkLogDepartment, WorkLogFile, WorkLogItem, WorkLogStatus } from '../env'
+import type { SessionTranscript, SshProfile, WorkLogDay, WorkLogFile, WorkLogItem, WorkLogStatus } from '../env'
 
 const WORK_LOG_DAYS = 30
 
-// 작업일지를 닫았다 다시 열 때 빈 화면으로 기다리지 않도록 마지막 결과를 기억한다 (기간별).
+// 활동 기록을 닫았다 다시 열 때 빈 화면으로 기다리지 않도록 마지막 결과를 기억한다 (기간별).
 // 다시 열면 이 결과를 먼저 보이고, 뒤에서 새로 모은 결과로 바꾼다.
 const workLogMemo = new Map<number, WorkLogDay[]>()
-let departmentsMemo: WorkLogDepartment[] | null = null
 const WEEKDAY_KO = ['일', '월', '화', '수', '목', '금', '토']
 
 function dayKey(ms: number): string {
@@ -58,6 +57,7 @@ const STATUS_LABEL: Record<WorkLogStatus, string> = {
 
 type Period = 'today' | 'week' | 'month'
 type StatusFilter = 'all' | 'done' | 'unfinished' | 'pending' | 'running'
+type SourceFilter = 'all' | 'board' | 'chat'
 
 function periodStart(period: Period): number {
   const now = new Date()
@@ -102,66 +102,8 @@ function FileChips({ files, onOpen }: { files?: WorkLogFile[]; onOpen?: (path: s
   )
 }
 
-type DepartmentChoice = { department?: string; departmentSource: DepartmentSource; departmentReason?: string }
-
-const DEPARTMENT_NOTE: Partial<Record<DepartmentSource, string>> = { card: '카드 담당', direct: '직접 지정', confirmed: '추천 확정' }
-
 function itemKey(e: WorkLogItem): string {
   return `${e.profileId ?? 'local'}:${e.sessionId}`
-}
-
-// 부서 표시: 카드 담당·직접 지정·추천 확정은 진한 칩, 추천은 점선 칩과 [확정], 부서 없음은 회색 글씨.
-function DepartmentBadge({
-  e,
-  colors,
-  onConfirm
-}: {
-  e: WorkLogItem
-  colors: Map<string, string>
-  onConfirm?: () => void
-}): JSX.Element | null {
-  const source = e.departmentSource
-  if (!source) return null
-  const dot = (name: string): JSX.Element => <span className="wlog-dot" style={{ background: colors.get(name) ?? '#9d9d9d' }} aria-hidden="true" />
-  if (source === 'none') return <span className="wlog-muted">부서 없음</span>
-  if (source === 'suggested') {
-    const name = e.departments?.[0]
-    if (!name) return <span className="wlog-muted" title={e.departmentReason}>맞는 부서 없음 · 추천</span>
-    return (
-      <span className="wlog-dept-row">
-        <span className="wlog-dept suggested" title={e.departmentReason}>{dot(name)}{name} 추천</span>
-        {onConfirm && (
-          <button
-            type="button"
-            className="wlog-mini primary"
-            onClick={(event) => {
-              event.stopPropagation()
-              onConfirm()
-            }}
-          >
-            확정
-          </button>
-        )}
-      </span>
-    )
-  }
-  return (
-    <span className="wlog-dept-row">
-      {(e.departments ?? []).map((name) => (
-        <span key={name} className="wlog-dept">{dot(name)}{name}</span>
-      ))}
-      {DEPARTMENT_NOTE[source] && <span className="wlog-muted">{DEPARTMENT_NOTE[source]}</span>}
-    </span>
-  )
-}
-
-// 부서 필터: 추천을 집계에서 빼면 추천 세션은 "부서 없음·미확정"으로 센다.
-function departmentMatches(e: WorkLogItem, filter: string, includeSuggested: boolean): boolean {
-  if (filter === 'all') return true
-  const counted = e.departmentSource !== 'suggested' || includeSuggested
-  const names = counted ? e.departments ?? [] : []
-  if (filter === 'none') return names.length === 0
-  return names.includes(filter)
 }
 
 // 이어서·후속 업무로 넘길 지시 초안. 변호사가 업무 보드 양식에서 고쳐 등록한다.
@@ -208,13 +150,9 @@ export default function WorkLogView({
   const [menu, setMenu] = useState<{ x: number; y: number; item: WorkLogItem } | null>(null)
   const [period, setPeriod] = useState<Period>(full ? 'today' : 'month')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all')
   const [caseFilter, setCaseFilter] = useState('')
   const [selected, setSelected] = useState<{ key: string; date: string } | null>(null)
-  const [departments, setDepartments] = useState<WorkLogDepartment[]>(() => departmentsMemo ?? [])
-  const [departmentFilter, setDepartmentFilter] = useState('all')
-  const [includeSuggested, setIncludeSuggested] = useState(true)
-  const [overrides, setOverrides] = useState<Record<string, DepartmentChoice>>({})
-  const [departmentError, setDepartmentError] = useState('')
 
   useEffect(() => {
     let alive = true
@@ -259,20 +197,6 @@ export default function WorkLogView({
     }
   }, [windowDays])
   useEffect(() => {
-    if (!full) return
-    let alive = true
-    window.lt.sessions
-      .workLogDepartments()
-      .then((list) => {
-        departmentsMemo = list
-        if (alive) setDepartments(list)
-      })
-      .catch(() => {})
-    return () => {
-      alive = false
-    }
-  }, [full])
-  useEffect(() => {
     if (!menu) return
     const close = (): void => setMenu(null)
     document.addEventListener('mousedown', close)
@@ -293,40 +217,15 @@ export default function WorkLogView({
       .filter((d) => d.epoch >= start)
       .map((d) => ({
         ...d,
-        items: d.items
-          .map((e) => {
-            const choice = e.board ? undefined : overrides[itemKey(e)]
-            return choice
-              ? { ...e, departments: choice.department ? [choice.department] : undefined, departmentSource: choice.departmentSource, departmentReason: choice.departmentReason }
-              : e
-          })
-          .filter(
-            (e) =>
-              (statusFilter === 'all' || e.status === statusFilter) &&
-              (!caseFilter || caseLabel(e) === caseFilter) &&
-              departmentMatches(e, departmentFilter, includeSuggested)
-          )
+        items: d.items.filter(
+          (e) =>
+            (statusFilter === 'all' || e.status === statusFilter) &&
+            (sourceFilter === 'all' || (sourceFilter === 'board' ? !!e.board : !e.board)) &&
+            (!caseFilter || caseLabel(e) === caseFilter)
+        )
       }))
       .filter((d) => !full || d.items.length > 0)
-  }, [daysData, period, statusFilter, caseFilter, departmentFilter, includeSuggested, overrides, full])
-  const colors = useMemo(() => new Map(departments.map((d) => [d.name, d.color])), [departments])
-  const departmentNames = useMemo(() => {
-    const names = new Set(departments.map((d) => d.name))
-    for (const day of daysData ?? []) for (const e of day.items) for (const name of e.departments ?? []) names.add(name)
-    return [...names]
-  }, [departments, daysData])
-  const chooseDepartment = async (e: WorkLogItem, choice: DepartmentChoice & { departmentSource: 'direct' | 'confirmed' | 'none' }): Promise<void> => {
-    if (!e.cwd) return
-    setDepartmentError('')
-    const saved = await window.lt.sessions
-      .setDepartment({ sessionId: e.sessionId, cwd: e.cwd, profileId: e.profileId, department: choice.department, source: choice.departmentSource })
-      .catch((error: unknown) => ({ ok: false, error: String(error) }))
-    if (!saved.ok) {
-      setDepartmentError(saved.error ?? '부서를 저장하지 못했습니다.')
-      return
-    }
-    setOverrides((prev) => ({ ...prev, [itemKey(e)]: choice }))
-  }
+  }, [daysData, period, statusFilter, sourceFilter, caseFilter, full])
   const summary = useMemo(() => {
     const items = shown.flatMap((d) => d.items)
     const count = (status: WorkLogStatus): number => items.filter((e) => e.status === status).length
@@ -386,12 +285,7 @@ export default function WorkLogView({
                   <span className="wlog-loc">{e.sshLabel ? `SSH · ${e.sshLabel}` : '로컬'}</span>
                 </div>
                 <div className="wlog-who">
-                  <span>{e.who ?? '일반 대화'}</span>
-                  <DepartmentBadge
-                    e={e}
-                    colors={colors}
-                    onConfirm={full && e.departments?.[0] ? () => void chooseDepartment(e, { department: e.departments![0], departmentSource: 'confirmed', departmentReason: e.departmentReason }) : undefined}
-                  />
+                  <span className="wlog-dept">{e.board ? '업무 보드' : 'AI 대화'}</span>
                 </div>
                 <div className="wlog-what">
                   <div className="wlog-asked">
@@ -422,11 +316,10 @@ export default function WorkLogView({
                       className="wlog-mini primary"
                       onClick={(event) => {
                         event.stopPropagation()
-                        const team = e.departmentSource !== 'none' ? e.departments?.[0] : undefined
-                        onHandoff(e, handoffText(e, 'continue'), team)
+                        onHandoff(e, handoffText(e, 'continue'))
                       }}
                     >
-                      {e.departmentSource !== 'none' && e.departments?.[0] ? `${e.departments[0]}에 이어서 맡기기` : '부서에 이어서 맡기기'}
+                      업무 보드에 이어서 맡기기
                     </button>
                   )}
                 </div>
@@ -501,22 +394,19 @@ export default function WorkLogView({
               </button>
             ))}
           </div>
-          {departmentNames.length > 0 && (
-            <div className="wlog-group" role="group" aria-label="부서">
-              {[['all', '전체'], ...departmentNames.map((name) => [name, name]), ['none', '부서 없음·미확정']].map(([value, label]) => (
-                <button key={value} type="button" className={chip(departmentFilter === value)} aria-pressed={departmentFilter === value} onClick={() => setDepartmentFilter(value)}>
-                  {value !== 'all' && value !== 'none' && <span className="wlog-dot" style={{ background: colors.get(value) ?? '#9d9d9d' }} aria-hidden="true" />}
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
-          {departmentNames.length > 0 && (
-            <label className="wlog-toggle">
-              <input type="checkbox" checked={includeSuggested} onChange={(event) => setIncludeSuggested(event.target.checked)} />
-              추천 부서도 포함해 집계
-            </label>
-          )}
+          <div className="wlog-group" role="group" aria-label="유형">
+            {(
+              [
+                ['all', '전체'],
+                ['board', '업무 보드'],
+                ['chat', 'AI 대화']
+              ] as const
+            ).map(([value, label]) => (
+              <button key={value} type="button" className={chip(sourceFilter === value)} aria-pressed={sourceFilter === value} onClick={() => setSourceFilter(value)}>
+                {label}
+              </button>
+            ))}
+          </div>
           <label className="wlog-case-filter">
             사건
             <select value={caseFilter} onChange={(event) => setCaseFilter(event.target.value)}>
@@ -546,7 +436,6 @@ export default function WorkLogView({
           <div><span>결재 대기</span><b className="wlog-status-pending">{summary.pending}건</b></div>
           <div title="Claude가 결과에 보고한 API 기준 금액. 앱 밖에서 실행한 세션은 빠집니다."><span>비용</span><b>{usd(summary.cost)}</b></div>
         </div>
-        {departmentError && <p role="alert" className="wlog-error">{departmentError}</p>}
         {list}
       </div>
       {selectedItem && selected && (
@@ -555,13 +444,10 @@ export default function WorkLogView({
           item={selectedItem}
           date={selected.date}
           ssh={sshProfiles.find((p) => p.id === selectedItem.profileId)}
-          colors={colors}
-          departmentNames={departmentNames}
           onClose={() => setSelected(null)}
           onResume={onResume}
           onOpenFile={openFile?.(selectedItem)}
           onOpenBoard={onOpenBoard}
-          onDepartment={(choice) => void chooseDepartment(selectedItem, choice)}
           onHandoff={onHandoff}
         />
       )}
@@ -573,25 +459,19 @@ function WorkLogDetail({
   item,
   date,
   ssh,
-  colors,
-  departmentNames,
   onClose,
   onResume,
   onOpenFile,
   onOpenBoard,
-  onDepartment,
   onHandoff
 }: {
   item: WorkLogItem
   date: string
   ssh?: SshProfile
-  colors: Map<string, string>
-  departmentNames: string[]
   onClose: () => void
   onResume?: (e: WorkLogItem, options?: { newTab?: boolean }) => void
   onOpenFile?: (path: string) => void
   onOpenBoard?: (workspace: string) => void
-  onDepartment: (choice: DepartmentChoice & { departmentSource: 'direct' | 'confirmed' | 'none' }) => void
   onHandoff?: (e: WorkLogItem, text: string, team?: string) => void
 }): JSX.Element {
   const [transcript, setTranscript] = useState<SessionTranscript | null | undefined>(item.board ? null : undefined)
@@ -622,7 +502,7 @@ function WorkLogDetail({
             {span.duration ? ` · ${span.duration}` : ''} · {item.sshLabel ? `SSH · ${item.sshLabel}` : '로컬'}
           </span>
           <h2>{caseLabel(item)}</h2>
-          <span>{item.who ?? '일반 대화'}</span>
+          <span>{item.board ? '업무 보드' : 'AI 대화'}</span>
         </div>
         <button type="button" aria-label="상세 닫기" onClick={onClose}>
           ×
@@ -642,52 +522,10 @@ function WorkLogDetail({
           )}
           {onHandoff && item.cwd && (
             <button type="button" onClick={() => onHandoff(item, handoffText(item, 'followUp'))}>
-              이 결과로 부서에 후속 업무 맡기기
+              업무 보드에 후속 업무 등록
             </button>
           )}
         </div>
-      )}
-      {(item.board ? !!item.departments?.length : departmentNames.length > 0 || !!item.departmentSource) && (
-        <section className={item.departmentSource === 'suggested' ? 'wlog-detail-dept suggested' : 'wlog-detail-dept'}>
-          <h3>부서</h3>
-          <div className="wlog-who">
-            {item.departmentSource ? <DepartmentBadge e={item} colors={colors} /> : <span className="wlog-muted">아직 정하지 않음</span>}
-          </div>
-          {item.departmentReason && item.departmentSource === 'suggested' && <p>추천 이유: {item.departmentReason}</p>}
-          {!item.board && (
-            <div className="wlog-detail-dept-actions">
-              {item.departmentSource === 'suggested' && item.departments?.[0] && (
-                <button type="button" className="primary" onClick={() => onDepartment({ department: item.departments![0], departmentSource: 'confirmed', departmentReason: item.departmentReason })}>
-                  {item.departments[0]}으로 확정
-                </button>
-              )}
-              <label>
-                {item.departmentSource === 'suggested' || !item.departmentSource ? '부서 고르기' : '다른 부서'}
-                <select
-                  value=""
-                  onChange={(event) => {
-                    if (event.target.value) onDepartment({ department: event.target.value, departmentSource: 'direct' })
-                  }}
-                >
-                  <option value="">선택</option>
-                  {departmentNames
-                    .filter((name) => !(item.departmentSource !== 'suggested' && item.departments?.includes(name)))
-                    .map((name) => (
-                      <option key={name} value={name}>
-                        {name}
-                      </option>
-                    ))}
-                </select>
-              </label>
-              {item.departmentSource !== 'none' && (
-                <button type="button" onClick={() => onDepartment({ departmentSource: 'none', departmentReason: '직접 지정' })}>
-                  해당 부서 없음
-                </button>
-              )}
-            </div>
-          )}
-          {!item.board && <p className="wlog-muted">직접 정하거나 확정한 부서는 추천이 바꾸지 않습니다.</p>}
-        </section>
       )}
       <section>
         <h3>시킨 일</h3>

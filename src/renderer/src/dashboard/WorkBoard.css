@@ -76,9 +76,10 @@
 .wb-dialog { color: var(--wb-fg); background: var(--wb-surface); border: 1px solid var(--wb-border-strong); border-radius: 10px; box-shadow: var(--shadow-modal, 0 14px 48px rgba(0, 0, 0, 0.45)); width: min(680px, 94vw); max-height: 86vh; overflow: auto; padding: 20px; user-select: text; }
 .wb-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
 .wb-dialog form, .wb-form { display: grid; gap: 12px; }
-.wb-dialog label { display: grid; gap: 4px; font-size: 12px; color: var(--wb-muted); }
-.wb-dialog textarea, .wb-dialog input, .wb-dialog select { border: 1px solid var(--wb-border-strong); border-radius: 5px; padding: 7px 9px; color: var(--wb-ink); background: var(--bg-input, #171719); min-width: 0; max-width: 100%; }
-.wb-dialog textarea { resize: vertical; }
+.wb-dialog label, .wb-page .wb-routine label { display: grid; gap: 4px; font-size: 12px; color: var(--wb-muted); }
+.wb-dialog textarea, .wb-dialog input, .wb-dialog select,
+.wb-page .wb-routine textarea, .wb-page .wb-routine input, .wb-page .wb-routine select { border: 1px solid var(--wb-border-strong); border-radius: 5px; padding: 7px 9px; color: var(--wb-ink); background: var(--bg-input, #171719); min-width: 0; max-width: 100%; width: 100%; }
+.wb-dialog textarea, .wb-page .wb-routine textarea { resize: vertical; }
 .wb-dialog .wb-actions { justify-content: flex-end; flex-wrap: wrap; }
 .wb-draft { border: 1px solid var(--wb-border); border-radius: 7px; padding: 12px; min-width: 0; }
 .wb-draft legend { font-weight: 650; color: var(--wb-ink); }
@@ -199,7 +200,7 @@ details.wb-draft-options > .wb-fields { margin-top: 8px; }
 .wb-routines { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 .wb-routines > span { font-weight: 600; color: var(--wb-ink); }
 .wb-routines > span small { color: var(--wb-muted); font-weight: 400; }
-.wb-routine { border: 1px dashed var(--wb-border-strong); border-radius: 7px; padding: 10px; background: var(--wb-surface); }
+.wb-routine { border: 1px solid var(--wb-border); border-radius: 8px; padding: 14px; background: var(--wb-surface); display: grid; gap: 12px; }
 .wb-org-routine { font-size: 12px; color: var(--wb-muted); }
 .wb-team-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .wb-team-item { width: 100%; display: flex; align-items: center; gap: 10px; text-align: left; background: var(--wb-bg); border: 1px solid var(--wb-border); border-radius: 7px; padding: 9px 12px; cursor: pointer; font: inherit; color: var(--wb-fg); }
@@ -221,3 +222,31 @@ details.wb-draft-options > .wb-fields { margin-top: 8px; }
 .wb-member-editor h3 { margin: 0; color: var(--wb-ink); }
 .wb-member-editor fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 .wb-member-editor textarea { font-family: inherit; }
+
+/* Skill-first panel, chips, sub-tabs, and blocked-command recovery */
+.wb-skills { overflow: auto; min-height: 0; background: var(--wb-lane); border-left: 1px solid var(--wb-border); padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+.wb-skills h3 { font-size: 13px; color: var(--wb-ink); margin: 0; }
+.wb-skills-hint { margin: 0; font-size: 11.5px; color: var(--wb-muted); line-height: 1.45; }
+.wb-skill-list { display: flex; flex-direction: column; gap: 7px; }
+.wb-skill-card { border: 1px solid var(--wb-border); border-radius: 7px; padding: 8px 10px; background: var(--wb-surface); display: flex; flex-direction: column; gap: 5px; transition: border-color .12s ease; }
+.wb-skill-card:hover { border-color: var(--accent, #0e639c); }
+.wb-skill-card-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.wb-skill-card-trigger { flex: 1; min-width: 0; border: 0; background: transparent; padding: 0; text-align: left; display: flex; flex-direction: column; gap: 3px; color: inherit; }
+.wb-skill-card-title { display: flex; align-items: center; gap: 6px; font-weight: 650; font-size: 12.5px; color: var(--wb-ink); overflow-wrap: anywhere; }
+.wb-skill-card-desc { font-size: 11.5px; color: var(--wb-muted); line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.wb-skill-origin { flex: none; font-size: 10.5px; padding: 1px 6px; border-radius: 99px; border: 1px solid var(--wb-border-strong); color: var(--wb-muted); background: var(--wb-bg); }
+.wb-skill-origin.user { border-color: color-mix(in srgb, var(--accent, #0e639c) 55%, transparent); color: var(--link, #9ee7ff); background: var(--accent-soft, rgba(14, 99, 156, 0.16)); }
+.wb-skill-edit-btn { flex: none; font-size: 11px; padding: 2px 7px; }
+.wb-skill-picker { display: flex; flex-direction: column; gap: 6px; }
+.wb-skill-picker > span { font-size: 12px; color: var(--wb-muted); }
+.wb-skill-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.wb-skill-chip { border: 1px solid var(--wb-border-strong); background: var(--wb-bg); color: var(--wb-fg); border-radius: 99px; padding: 4px 10px; font-size: 12px; display: inline-flex; align-items: center; gap: 5px; transition: background-color .12s ease, border-color .12s ease; }
+.wb-skill-chip:hover:not(:disabled) { border-color: var(--accent, #0e639c); color: var(--wb-ink); }
+.wb-skill-chip[aria-pressed="true"] { background: var(--accent, #0e639c); border-color: var(--accent, #0e639c); color: var(--accent-fg, #ffffff); font-weight: 600; }
+.wb-skill-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 99px; font-size: 11.5px; font-weight: 600; background: var(--accent-soft, rgba(14, 99, 156, 0.18)); color: var(--link, #9ee7ff); border: 1px solid color-mix(in srgb, var(--accent, #0e639c) 45%, transparent); }
+.wb-subtabs { display: flex; align-items: center; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--wb-border); padding-bottom: 10px; flex-wrap: wrap; }
+.wb-subtabs button { border: 1px solid var(--wb-border); background: var(--wb-surface); color: var(--wb-muted); border-radius: 6px; padding: 5px 12px; font-size: 12.5px; display: inline-flex; align-items: center; gap: 6px; }
+.wb-subtabs button:hover { color: var(--wb-ink); border-color: var(--wb-border-strong); }
+.wb-subtabs button[aria-pressed="true"] { background: var(--accent, #0e639c); border-color: var(--accent, #0e639c); color: var(--accent-fg, #ffffff); font-weight: 650; }
+.wb-blocked-cmd { display: block; margin: 6px 0 12px; padding: 8px 10px; border-radius: 6px; background: var(--wb-bg); border: 1px solid var(--wb-border-strong); color: var(--wb-ink); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 7em; overflow: auto; user-select: text; }
+@container (max-width: 810px) { .wb-skills { border-top: 1px solid var(--wb-border); border-left: 0; max-height: 260px; } }

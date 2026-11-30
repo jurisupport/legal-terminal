@@ -56,7 +56,8 @@ function draft(input: BoardDraft): BoardDraft {
     return [...new Set(value.map(v => v.trim()))]
   }
   const title = optional(input.title), body = optional(input.body), due = optional(input.due)
-  const agent = optional(input.agent), team = optional(input.team)
+  const agent = optional(input.agent), team = optional(input.team), model = optional(input.model)
+  const skills = input.skills !== undefined ? strings(input.skills) : undefined
   if (input.chief !== undefined && input.chief !== true) throw new Error('지시 입력 형식을 확인해 주세요.')
   const chief = input.chief
   if ([agent, team, chief].filter(Boolean).length > 1) throw new Error('담당은 부서, 비서실장, 담당 에이전트 중 하나만 지정해 주세요.')
@@ -65,6 +66,8 @@ function draft(input: BoardDraft): BoardDraft {
   if (input.approval !== undefined && !['required', 'none'].includes(input.approval)) throw new Error('결재 방식을 확인해 주세요.')
   return {
     title, body, due, approval: input.approval ?? 'required', agent, team, chief,
+    ...(skills !== undefined ? { skills } : {}),
+    ...(model ? { model } : {}),
     review_agent: optional(input.review_agent), after_approval: optional(input.after_approval),
     allowed_tools: strings(input.allowed_tools), depends_on: strings(input.depends_on)
   }
@@ -868,6 +871,22 @@ export class WorkBoard {
         await this.transition(task, 'reported', '저장된 보고서로 검토·결재 요청')
         return
       }
+      if (action === 'approveAction') {
+        if (!['blocked', 'failed'].includes(task.status) || task.parentId) {
+          throw new Error('이 업무는 명령 허용 후 이어서 실행할 수 없는 상태입니다.')
+        }
+        const grant = reason.trim()
+        if (!grant || (!grant.startsWith('Bash(') && !/^mcp__[a-zA-Z0-9_-]+?__[a-zA-Z0-9_-]+$/.test(grant))) {
+          throw new Error('허용할 명령이나 도구 형식을 확인해 주세요.')
+        }
+        if (this.epoch) task.cwd = this.workspace
+        const actionFile = join(this.privatePath, 'action-grant-' + createHash('sha256').update(task.id).digest('hex') + '.json')
+        await replace(actionFile, JSON.stringify({ taskId: task.id, grants: [grant] }))
+        delete task.sessionId
+        delete task.reportReceipt
+        await this.transition(task, 'queued', '명령 1회 허용 · ' + grant.slice(0, 200))
+        return
+      }
       if (action === 'allowTodoRead') {
         if (!boardRequestsTodoRead(task) || this.tasks.some(child => child.parentId === id))
           throw new Error('이 업무에서 요청한 할일 조회 권한을 확인해 주세요.')
@@ -984,10 +1003,10 @@ export class WorkBoard {
   private dueRoutines() {
     const here = new Set([this.workspace, ...this.workspaceAliases()])
     const seen = new Set<string>()
-    const due: { team: BoardTeam; routine: Pick<BoardWorkspaceRoutine, 'id' | 'title' | 'body' | 'time' | 'days' | 'approval' | 'todoScope'>; date: string }[] = []
+    const due: { team?: BoardTeam; routine: Pick<BoardWorkspaceRoutine, 'id' | 'team' | 'skills' | 'model' | 'title' | 'body' | 'time' | 'days' | 'approval' | 'todoScope'>; date: string }[] = []
     for (const routine of this.routines) {
-      const team = this.teams.find(candidate => candidate.name === routine.team)
-      if (!team) continue
+      const team = routine.team ? this.teams.find(candidate => candidate.name === routine.team) : undefined
+      if (routine.team && !team) continue
       seen.add(routine.id)
       const date = boardRoutineDue(routine, this.routineRuns[routine.id])
       if (date) due.push({ team, routine, date })
@@ -1003,7 +1022,7 @@ export class WorkBoard {
   }
 
   /**
-   * Scheduled department work becomes an ordinary card, so approval, reports, recovery and cost apply as usual.
+   * Scheduled work becomes an ordinary card, so approval, reports, recovery and cost apply as usual.
    * Missed days are not made up; a routine whose previous card is still open is skipped for the day.
    */
   private async runRoutines() {
@@ -1011,9 +1030,16 @@ export class WorkBoard {
       const open = this.tasks.find(t => t.routine === routine.id && !['done', 'rejected', 'failed'].includes(t.status))
       if (open) this.changed(`정기 업무 건너뜀 · ${routine.title} · 이전 업무가 아직 끝나지 않았습니다.`)
       else {
-        const task = this.newTask({ title: routine.title, body: routine.body, team: team.name, approval: routine.approval ?? 'none' })
+        const task = this.newTask({
+          title: routine.title,
+          body: routine.body,
+          ...(team ? { team: team.name } : { skills: routine.skills ?? [] }),
+          ...(routine.model ? { model: routine.model } : {}),
+          approval: routine.approval ?? 'none'
+        })
         task.routine = routine.id
-        task.log = [{ at: task.createdAt, text: `정기 업무 · ${team.name} · ${routine.days === 'weekdays' ? '평일' : '매일'} ${routine.time}` }]
+        const label = team ? team.name : routine.skills?.length ? '스킬 ' + routine.skills.join(', ') : '스킬 자동'
+        task.log = [{ at: task.createdAt, text: `정기 업무 · ${label} · ${routine.days === 'weekdays' ? '평일' : '매일'} ${routine.time}` }]
         await this.enqueue(task, isBoardTodoReview(task.body) ? routine.todoScope ?? { kind: 'all' } : undefined)
       }
       this.routineRuns = { ...this.routineRuns, [routine.id]: date }
@@ -1333,8 +1359,23 @@ export class WorkBoard {
           if (mcpTodo) mcpSnapshot = report
           return report
         }) : undefined
+        // Claim any one-shot action grant issued via "이 명령 허용하고 이어서 실행".
+        let approvedActions: string[] | undefined
+        if (phase === 'work') {
+          const actionFile = join(this.privatePath, 'action-grant-' + createHash('sha256').update(task.id).digest('hex') + '.json')
+          const rawGrant = await privateText(actionFile)
+          if (rawGrant) {
+            await rm(actionFile, { force: true }).catch(() => {})
+            try {
+              const parsed = JSON.parse(rawGrant) as { taskId?: string; grants?: string[] }
+              if (parsed.taskId === task.id && Array.isArray(parsed.grants) && parsed.grants.length) {
+                approvedActions = parsed.grants
+              }
+            } catch { /* ignore malformed */ }
+          }
+        }
         const autoDepartmentMcpTodos =
-          phase === 'work' && !mcpTodo && !nativeTodo && !!departmentContext
+          phase === 'work' && !mcpTodo && !nativeTodo && (!!departmentContext || Array.isArray(task.skills))
             ? () => this.runOwned(controller.signal, async () => {
                 if (mcpSnapshot !== undefined) return mcpSnapshot
                 const account = await getBoardTodoAccount()
@@ -1354,7 +1395,7 @@ export class WorkBoard {
               })
             : undefined
         let result = await runBoardAgent({
-          task, phase, prompt, approvedTools, delegation, routing, budgetUsd, department: departmentContext,
+          task, phase, prompt, approvedTools, approvedActions, delegation, routing, budgetUsd, department: departmentContext,
           resume: phase === 'execute' || mcpTodo || department || chief ? undefined : task.sessionId,
           signal: controller.signal, onProgress, policyDir: this.privatePath,
           withOwnership: operation => this.runOwned(controller.signal, operation),

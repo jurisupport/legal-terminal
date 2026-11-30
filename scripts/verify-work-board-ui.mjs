@@ -265,8 +265,13 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
     return true
   })()`), 'enabled ' + label)
   const snap = w => evaluate(`window.lt.workBoard.snapshot(${JSON.stringify(w)})`)
-  const navBadge = label => evaluate(`Number([...document.querySelectorAll('.work-board-window .work-board-links button')]
+  const navBadge = label => evaluate(`Number([...document.querySelectorAll('.work-board-window .work-board-links button, .work-board-window .wb-subtabs button')]
     .find(b=>b.textContent.trim().startsWith(${JSON.stringify(label)}))?.querySelector('span')?.textContent || 0)`)
+  const openResultsTab = async (subtab) => {
+    await click('.work-board-window .work-board-links button', '결과 · 결재')
+    await visible('.wb-subtabs')
+    await click('.wb-subtabs button', subtab)
+  }
   const manifest = tasks => tasks.map(t=>[t.id,t.status,t.parentId ?? null,t.reportReceipt ?? null,t.followUp ?? null]).sort(([a],[b])=>a.localeCompare(b))
   const receiptState = path.join(temp,'receipts-on-restart.json')
   ;(async () => {
@@ -306,63 +311,48 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
     await evaluate(`window.lt.workBoard.configure(${JSON.stringify(workspace)}, {concurrency:4})`)
     await wait(() => queries.length === 4, 'four independent provider sessions')
     await wait(() => evaluate("JSON.stringify([...document.querySelectorAll('.wb-stat strong')].map(el=>el.textContent)) === '[\"4\",\"3\",\"2\",\"0\"]'"), 'summary counts')
-    await wait(async () => (await navBadge('결재함')) === 3,'approval header badge')
-    // Departments are the user's own: a new board shows none until the user creates one.
-    assert.equal(await evaluate("document.querySelector('.wb-org').textContent.includes('아직 부서가 없습니다')"), true)
-    await click('.wb-org button', '부서 관리')
-    await wait(() => evaluate("[...document.querySelectorAll('.wb-dialog button')].some(b => b.textContent.includes('부서 추가'))"), 'department editor')
-    await click('.wb-dialog button', '취소')
-    await evaluate(`window.lt.workBoard.saveTeams(${JSON.stringify(workspace)}, [{name:'송무팀',color:'#376ac6',agents:[]}])`)
-    await wait(() => evaluate("[...document.querySelectorAll('.wb-org .wb-org-lead')].some(el => el.textContent.includes('부서장 · 앱 기본 지침'))"), 'department head row')
-    // The editor lists departments; one opens at a time with name, description and members in front.
-    await click('.wb-org button', '부서 관리')
-    await click('.wb-dialog .wb-team-item', '송무팀')
-    await wait(() => evaluate("!!document.querySelector('.wb-dialog [aria-label=\"송무팀 부서원\"]')"), 'department members')
-    // A new member is written as ~/.claude/agents/<name>.md and checked into the open department.
+    await wait(async () => (await navBadge('결과 · 결재')) === 3,'combined results/approvals header badge')
+    // Skill-First right panel: shows available skills, lets the lawyer create/edit SKILL.md, and run with a skill pre-selected.
+    assert.equal(await evaluate("!!document.querySelector('.wb-skills') && !document.querySelector('.wb-org')"), true, 'skills panel replaces org chart')
     const setField = (selector, value) => evaluate(`(() => {
       const input = document.querySelector(${JSON.stringify(selector)})
       const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : input.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype
       Object.getOwnPropertyDescriptor(proto, 'value').set.call(input, ${JSON.stringify(value)})
       input.dispatchEvent(new Event(input.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
     })()`)
-    await click('.wb-dialog button', '새 부서원 만들기')
+    await click('.wb-skills button', '새 스킬')
     await visible('.wb-member-editor')
-    assert.equal(await evaluate("document.querySelector('.wb-member-editor textarea').value.startsWith('당신은 법률사무소의')"), true)
-    await setField('.wb-member-editor input[maxlength=\"100\"]', '판례 조사원')
-    await setField('.wb-member-editor input[maxlength=\"500\"]', '쟁점별 대법원 판례 요지 정리')
+    await setField('.wb-member-editor input[maxlength="100"]', '판례 요약')
+    await setField('.wb-member-editor input[maxlength="500"]', '쟁점별 대법원 판례 요지 정리')
     await setField('.wb-member-editor textarea', '쟁점마다 판례를 찾아 표로 정리합니다.')
-    await setField('.wb-member-editor select', 'sonnet')
-    await click('.wb-member-editor button', '부서원 만들기')
-    await wait(() => evaluate("!!document.querySelector('.wb-dialog [aria-label=\"송무팀 부서원\"]') && [...document.querySelectorAll('.wb-member-row')].some(r => r.textContent.includes('판례-조사원') && r.querySelector('input').checked)"), 'new member checked')
-    const memberPath = path.join(home, '.claude/agents/판례-조사원.md')
-    const memberFile = fs.readFileSync(memberPath, 'utf8')
-    assert.match(memberFile, /^---\nname: 판례-조사원\ndescription: 쟁점별 대법원 판례 요지 정리\nmodel: sonnet\n---\n\n쟁점마다 판례를 찾아 표로 정리합니다.\n$/)
-    // Editing keeps frontmatter the screen does not show.
-    fs.writeFileSync(memberPath, memberFile.replace('model: sonnet\n', 'model: sonnet\nmaxTurns: 7\n'))
-    await evaluate("[...document.querySelectorAll('.wb-member-row')].find(r => r.textContent.includes('판례-조사원')).querySelector('button').click()")
-    await wait(() => evaluate("document.querySelector('.wb-member-editor h3')?.textContent.includes('판례-조사원')"), 'member editor for the new member')
-    await setField('.wb-member-editor textarea', '쟁점마다 판례 3건 이내로 정리합니다.')
-    await click('.wb-member-editor button', '부서원 저장')
-    await wait(() => fs.readFileSync(memberPath, 'utf8').includes('판례 3건 이내'), 'member edited')
-    assert.match(fs.readFileSync(memberPath, 'utf8'), /maxTurns: 7/)
-    fs.writeFileSync(screenshot.replace(/board\.png$/, 'department-members.png'), (await win.webContents.capturePage()).toPNG())
-    // Rules, the head's extra guide, per-tool levels and warning lines sit under 고급 설정; bash can only ask or stay off.
-    await evaluate("document.querySelector('.wb-team-advanced').open = true")
-    await wait(() => evaluate("!!document.querySelector('.wb-dialog [aria-label=\"송무팀 도구 권한\"]')"), 'department tool levels')
-    assert.deepEqual(JSON.parse(await evaluate("JSON.stringify([...document.querySelectorAll('.wb-dialog [aria-label=\"송무팀 도구 권한\"] select')].map(s => [...s.options].map(o => o.value)))")),
-      [['allow', 'off'], ['allow', 'off'], ['allow', 'off'], ['ask', 'off'], ['ask', 'off']])
-    assert.equal(await evaluate("[...document.querySelectorAll('.wb-dialog label')].some(l => l.textContent.startsWith('부서 규칙')) && [...document.querySelectorAll('.wb-dialog label')].some(l => l.textContent.startsWith('월간 경고선'))"), true)
-    // A routine starts from the preset on this board and is kept only when the department is saved.
-    await click('.wb-dialog button', '매일 할일 점검 추가')
+    await click('.wb-member-editor button', '스킬 만들기')
+    await wait(() => evaluate("[...document.querySelectorAll('.wb-skill-card')].some(c => c.textContent.includes('판례-요약'))"), 'new skill listed')
+    const skillPath = path.join(home, '.claude/skills/판례-요약/SKILL.md')
+    const skillFile = fs.readFileSync(skillPath, 'utf8')
+    assert.match(skillFile, /description: 쟁점별 대법원 판례 요지 정리/)
+    assert.match(skillFile, /쟁점마다 판례를 찾아 표로 정리합니다\./)
+    await evaluate("[...document.querySelectorAll('.wb-skill-card')].find(c => c.textContent.includes('판례-요약')).querySelector('.wb-skill-edit-btn').click()")
+    await wait(() => evaluate("document.querySelector('.wb-dialog h2')?.textContent.includes('판례-요약')"), 'skill editor opened')
+    await setField('.wb-member-editor textarea', '쟁점마다 판례 3건 이내로 표 정리합니다.')
+    await click('.wb-member-editor button', '스킬 저장')
+    await wait(() => fs.readFileSync(skillPath, 'utf8').includes('판례 3건 이내'), 'skill edited')
+    // Clicking a skill opens the new instruction dialog with that skill chip pre-selected.
+    await click('.wb-skill-card-trigger', '판례-요약')
+    await wait(() => evaluate("[...document.querySelectorAll('.wb-dialog .wb-skill-chip')].some(b => b.textContent.includes('판례-요약') && b.getAttribute('aria-pressed') === 'true')"), 'skill preselected in new instruction')
+    fs.writeFileSync(screenshot.replace(/board\.png$/, 'skill-instruction.png'), (await win.webContents.capturePage()).toPNG())
+    await click('.wb-dialog button', '닫기')
+    // Workspace routines work directly with skills (no department required).
+    await click('.work-board-window .work-board-links button', '정기 업무')
+    await click('.wb-page button', '매일 할일 점검 추가')
     await wait(() => evaluate("[...document.querySelectorAll('.wb-routine input')].some(i => i.value === '매일 할일 점검')"), 'daily todo routine row')
-    assert.equal(await evaluate("document.querySelector('.wb-routine')?.textContent.includes('이 업무 보드에 만듭니다.')"), true)
     assert.equal(await evaluate("document.querySelector('.wb-routine input[type=time]').value"), '09:00')
-    fs.writeFileSync(screenshot.replace(/board\.png$/, 'departments.png'), (await win.webContents.capturePage()).toPNG())
-    await click('.wb-dialog button', '취소')
+    fs.writeFileSync(screenshot.replace(/board\.png$/, 'routines.png'), (await win.webContents.capturePage()).toPNG())
+    await click('.work-board-window .work-board-links button', '보드')
+    await wait(() => evaluate("document.querySelectorAll('.wb-lane').length === 5"), 'back to board')
     fs.writeFileSync(screenshot, (await win.webContents.capturePage()).toPNG())
     await click('.wb-stat', '기한 임박')
     await wait(() => evaluate("document.querySelectorAll('.wb-card').length === 2"), 'filter due cards')
-    await click('.work-board-window .work-board-links button', '결재함')
+    await openResultsTab('결재함')
     await click('.wb-page .wb-card', '안내 메일 발송 설계')
     await wait(() => evaluate("document.querySelector('.wb-dialog')?.textContent.includes('준법감시 검토 완료')"), 'report and review')
     const decisionReason = '검토서의 첨부 목록을 보완해 주세요.'
@@ -436,14 +426,12 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
     await evaluate(`(() => { const input = [...document.querySelectorAll('.agent-composer textarea')].find(el=>el.offsetWidth)
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input, ${JSON.stringify(bulk)})
       input.dispatchEvent(new Event('input', {bubbles:true})) })()`)
-    // "부서에 맡기기" sends the whole text as one instruction; unassigned, the chief of staff routes it.
-    await click('.agent-composer button', '부서에 맡기기')
-    await wait(() => evaluate("document.querySelectorAll('.wb-dialog .wb-draft').length === 1"), 'one department instruction')
+    // "업무 보드에 맡기기" sends the whole text as one Skill-First instruction.
+    await click('.agent-composer button', '업무 보드에 맡기기')
+    await wait(() => evaluate("document.querySelectorAll('.wb-dialog .wb-draft').length === 1"), 'one skill-first instruction')
     assert.equal(await evaluate("document.querySelector('.wb-dialog .wb-draft textarea').value"), bulk.trim())
-    assert.equal(await evaluate("document.querySelector('.wb-dialog .wb-primary').disabled"), false, 'no department needs choosing')
-    assert.equal(await evaluate("[...document.querySelectorAll('.wb-draft label')].find(el=>el.textContent.trim().startsWith('담당')).querySelector('select').value"), 'chief')
-    assert.deepEqual(JSON.parse(await evaluate("JSON.stringify([...[...document.querySelectorAll('.wb-draft label')].find(el=>el.textContent.trim().startsWith('담당')).querySelector('select').options].map(o=>o.value).filter(v=>v==='chief'||v.startsWith('team:')))")),
-      ['team:송무팀', 'chief'])
+    assert.equal(await evaluate("document.querySelector('.wb-dialog .wb-primary').disabled"), false, 'ready to submit without selecting department')
+    assert.equal(await evaluate("!!document.querySelector('.wb-dialog .wb-skill-picker')"), true, 'skill chips visible in instruction form')
     await click('.wb-dialog button', '닫기')
     await evaluate("document.querySelector('.work-board-window button[aria-label=\"작업 공간으로 돌아가기\"]').click()")
     await click('.agent-composer button', '일괄 지시')
@@ -459,10 +447,9 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
         const choice = field(draft,'업무 결과')
         if (!choice.offsetWidth || choice.value !== 'report') throw Error('새 지시는 보이는 업무 결과 선택란에서 보고서 받기로 시작해야 합니다.')
       }
-      for (const draft of drafts) if (field(draft,'담당').value !== 'chief') throw Error('담당을 고르지 않은 새 지시는 자동 배분으로 시작해야 합니다.')
-      set(field(drafts[0],'담당'),'compliance')
-      set(field(drafts[1],'담당'),'')
-      set(field(drafts[2],'담당'),'')
+      const skillChip = [...drafts[0].querySelectorAll('.wb-skill-chip')].find(b => b.textContent.includes('판례-요약'))
+      if (!skillChip) throw Error('판례-요약 skill chip missing')
+      skillChip.click()
       set(field(drafts[1],'업무 결과'),'final')
       set(field(drafts[2],'업무 결과'),'action')
     })()`)
@@ -479,13 +466,13 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
     await wait(() => evaluate("!document.querySelector('.wb-dialog')"), 'three instructions submitted')
     release()
     await wait(() => fs.readdirSync(board).filter(s=>/\.report\.md$/.test(s) && fs.readFileSync(path.join(board,s),'utf8').includes('합성 수행 보고서')).length === 7, 'seven reports persisted')
-    assert.ok(queries.find(q=>q.agent === 'compliance' && q.prompt.includes('준비서면 쟁점 정리')))
+    assert.ok(queries.find(q=>q.prompt.includes('준비서면 쟁점 정리') && q.prompt.includes('판례-요약')), 'selected skill injected into prompt')
     const [reportTitle, finalTitle, actionTitle] = bulk.split('\n')
     const row = async title => (await snap(workspace)).tasks.find(t=>t.title===title)
     await wait(async () => (await row(reportTitle))?.reportReceipt?.state==='unread' &&
       (await row(finalTitle))?.status==='awaiting_approval' && (await row(actionTitle))?.status==='awaiting_approval', 'three requested delivery modes')
+    await openResultsTab('보고서함')
     await wait(async () => await navBadge('결재함') === 4 && await navBadge('보고서함') === 5, 'report and approval badges count independent queues')
-    await click('.work-board-window .work-board-links button','보고서함')
     await wait(() => evaluate(`document.querySelector('.wb-page')?.innerText.includes(${JSON.stringify(reportTitle)})`),'report inbox available')
     assert.ok(!await evaluate(`document.querySelector('.wb-page').innerText.includes(${JSON.stringify(actionTitle)})`))
     await click('.wb-page .wb-card',reportTitle)
@@ -563,7 +550,7 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
     await confirmReceipt(workspace,(await row(reportTitle)).id)
     await wait(async () => await navBadge('결재함') === 4 && await navBadge('보고서함') === 4, 'ack reduces only report badge')
     await dismissReceipt()
-    await click('.work-board-window .work-board-links button','결재함')
+    await openResultsTab('결재함')
     assert.ok(!await evaluate(`document.querySelector('.wb-page').innerText.includes(${JSON.stringify(reportTitle)})`))
     await click('.wb-page .wb-card',finalTitle)
     await click('.wb-dialog button','최종안 승인')
@@ -591,7 +578,7 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
     assert.deepEqual((await snap(workspace)).tasks.filter(t=>t.parentId===actionId).map(t=>t.status),['done'],'exactly one authorized follow-up')
     assert.equal(await evaluate("document.querySelector('.wb-dialog[open]')?.getAttribute('aria-label')"),actionTitle,'external decision remains available for following its execution')
     await dismissReceipt()
-    await click('.work-board-window .work-board-links button', '일일 보고')
+    await openResultsTab('일일 보고')
     await click('.wb-page button', '오늘 보고서 저장')
     await wait(() => fs.existsSync(path.join(board,'_일일보고')) && fs.readdirSync(path.join(board,'_일일보고')).some(name=>name.endsWith('.html')), 'daily HTML')
     const providerRuns = queries.length
@@ -616,7 +603,7 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
     }
     async function review(title, choice, expectedStatus) {
       const before = taskReads.length
-      await click('.work-board-window button', '일괄 지시')
+      await click('.work-board-window button', '새 업무 지시')
       await visible('.wb-dialog textarea')
       const inputText = (selector, value) => evaluate(`(() => {
         const el = document.querySelector(${JSON.stringify(selector)})
@@ -662,7 +649,8 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
       const reads = taskReads.slice(before)
       assert.deepEqual(reads, [{ page: 1, limit: 100, type: 'todo', includeClosed: false, fields: 'compact',
         ...(choice === 'all' ? {} : { caseId: 'case-a' }) }])
-      await click('.work-board-window .work-board-links button', expectedStatus === 'done' ? '보고서함' : '업무 보드')
+      if (expectedStatus === 'done') await openResultsTab('보고서함')
+      else await click('.work-board-window .work-board-links button', '보드')
       await click('.wb-card', title)
       const report = fs.readFileSync(path.join(board, task.id + '.report.md'), 'utf8')
       if (expectedStatus === 'blocked') {
@@ -705,7 +693,7 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
         await confirmReceipt(workspace,task.id)
       }
       await dismissReceipt()
-      if (expectedStatus === 'done') await click('.work-board-window .work-board-links button','업무 보드')
+      if (expectedStatus === 'done') await click('.work-board-window .work-board-links button','보드')
       return report
     }
     const scoped = await review('사건 미완료 목록', 'case:case-a', 'done')
@@ -744,13 +732,13 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
     await wait(() => evaluate("document.querySelector('.work-board')?.textContent.includes('이 PC에서 관리')"), 'read-only shared board')
     const shared = () => evaluate(`window.lt.workBoard.snapshot(${JSON.stringify(formerBoardWorkspace)})`)
     assert.equal((await shared()).readOnly, true)
-    await click('.work-board-window .work-board-links button','보고서함')
+    await openResultsTab('보고서함')
     await click('.wb-page .wb-card','이전 기기의 보고서')
     await confirmReceipt(formerBoardWorkspace,'desk-report')
     assert.equal((await shared()).readOnly,true,'shared report receipt does not move execution ownership')
     assert.equal(fs.readFileSync(path.join(formerBoard,'_배분기'),'utf8'),formerOwner)
     await dismissReceipt()
-    await click('.work-board-window .work-board-links button','업무 보드')
+    await click('.work-board-window .work-board-links button','보드')
     await click('.wb-card', '이전 장치 결재 건')
     await wait(() => evaluate("document.querySelector('.wb-dialog')?.textContent.includes('결재 건 보고서 원문')"), 'read original report')
     assert.equal(await evaluate("[...document.querySelectorAll('.wb-dialog button')].some(b=>b.textContent.trim()==='최종안 승인' && !b.disabled)"), false)

@@ -5168,11 +5168,11 @@ export default function AgentPanel({
           <div className="agent-composer-board-bar" aria-label="업무 보드로 보내기">
             <span className="agent-composer-board-label">업무 보드로 보내기</span>
             <div className="agent-composer-board-actions">
-              <button type="button" title="작성한 내용을 업무별로 나누고 담당자를 지정합니다" onClick={() => onBulkInstructions(input)}>
+              <button type="button" title="작성한 내용을 여러 건으로 나눠 업무 보드에 등록합니다" onClick={() => onBulkInstructions(input)}>
                 일괄 지시
               </button>
-              <button type="button" title="작성한 내용을 지시 하나로 업무 보드에 올립니다. 담당을 고르지 않으면 비서실장이 맞는 부서에 배분합니다" onClick={() => onBulkInstructions(input, true)}>
-                부서에 맡기기
+              <button type="button" title="작성한 내용을 새 업무 지시로 업무 보드에 올립니다" onClick={() => onBulkInstructions(input, true)}>
+                업무 보드에 맡기기
               </button>
             </div>
           </div>
@@ -5250,7 +5250,6 @@ export default function AgentPanel({
             >
               {modelButtonLabel}
             </button>
-            <AgentDepartmentSelect sessionId={id} ready={sessionReady} />
             {usesAgentAuth && (
               <button
                 className="agent-auth-btn"
@@ -5376,92 +5375,5 @@ export default function AgentPanel({
         </details>
       </footer>
     </div>
-  )
-}
-
-// 이 대화를 어느 부서 기준으로 수행할지 고른다. 부서 규칙·허용 도구 정책과 작업일지 분류가 함께 적용된다.
-function AgentDepartmentSelect({ sessionId, ready }: { sessionId: string; ready: boolean }): JSX.Element | null {
-  const [teams, setTeams] = useState<{
-    name: string
-    color: string
-    description?: string
-    mode?: 'single' | 'team'
-    hasRules?: boolean
-    allowedTools?: string[]
-    defaultModel?: string
-  }[]>([])
-  const [value, setValue] = useState('')
-  const [suggested, setSuggested] = useState<string | undefined>()
-  const [error, setError] = useState('')
-  useEffect(() => {
-    if (!ready) return
-    let alive = true
-    const load = (): void => {
-      void window.lt.agent
-        .departments(sessionId)
-        .then((result) => {
-          if (!alive || !result.ok) return
-          setTeams(result.teams ?? [])
-          const current = result.current
-          if (current?.departmentSource === 'direct' || current?.departmentSource === 'confirmed') setValue(current.department ?? '')
-          else if (current?.departmentSource === 'none') setValue('__none')
-          else setValue('')
-          setSuggested(current?.departmentSource === 'suggested' ? current.department : undefined)
-        })
-        .catch(() => {})
-    }
-    load()
-    const unsubscribe = window.lt.workBoard?.onChange?.(() => load())
-    return () => {
-      alive = false
-      unsubscribe?.()
-    }
-  }, [sessionId, ready])
-  if (!teams.length) return null
-  const activeTeam = value && value !== '__none' ? teams.find((team) => team.name === value) : undefined
-  const activeHint = activeTeam
-    ? [
-        `「${activeTeam.name}」 부서 적용 중`,
-        activeTeam.hasRules ? '부서 규칙 적용' : undefined,
-        activeTeam.allowedTools?.length ? `허용 도구: ${activeTeam.allowedTools.join(', ')}` : undefined,
-        '작업일지 자동 분류'
-      ].filter(Boolean).join(' · ')
-    : '부서를 선택하면 해당 부서의 업무 규칙·허용 도구 정책과 작업일지 분류가 이 대화에 함께 적용됩니다.'
-  return (
-    <select
-      className={`agent-department-select${activeTeam ? ' active' : ''}`}
-      aria-label="이 대화의 부서"
-      title={error || activeHint}
-      value={value}
-      style={activeTeam ? { borderColor: activeTeam.color } : undefined}
-      onChange={(event) => {
-        const next = event.target.value
-        if (!next) return
-        const previous = value
-        setValue(next)
-        setError('')
-        void window.lt.agent
-          .setDepartment(sessionId, next === '__none' ? undefined : next)
-          .then((result) => {
-            if (result.ok) return
-            setValue(previous)
-            setError(result.error ?? '부서를 저장하지 못했습니다.')
-          })
-          .catch((reason: unknown) => {
-            setValue(previous)
-            setError(String(reason))
-          })
-      }}
-    >
-      <option value="" disabled>
-        {suggested ? `부서: ${suggested} 추천` : '부서 선택'}
-      </option>
-      {teams.map((team) => (
-        <option key={team.name} value={team.name} title={team.description}>
-          부서: {team.name}{team.hasRules ? ' (규칙 적용)' : ''}
-        </option>
-      ))}
-      <option value="__none">부서 미적용</option>
-    </select>
   )
 }

@@ -1,30 +1,24 @@
-import { boardDelegates, maxDepartmentRoutines, maxWorkspaceRoutines, boardRouted, boardChildren, isBoardChiefTask, boardDepartmentTools, boardInstructionCost, descriptionsOverlap, effectiveDepartmentMode, formatUsd, isBoardDepartmentTask, boardFollowUpRevision, boardRequestsTodoRead, boardResultKind, isBoardReport, isBoardDecisionPending, canRetryAsReport, boardReferencePaths, boardDocumentPaths, boardMutationIssue, boardReportAvailable, boardRevision, requestsCurrentBoardCase, isBoardTodoReview, boardWorkLogReviewBody } from '../../../shared/workBoard'
+import { boardDelegates, maxWorkspaceRoutines, boardRouted, boardChildren, isBoardChiefTask, boardInstructionCost, formatUsd, isBoardDepartmentTask, boardFollowUpRevision, boardRequestsTodoRead, boardResultKind, isBoardReport, isBoardDecisionPending, canRetryAsReport, boardReferencePaths, boardDocumentPaths, boardMutationIssue, boardReportAvailable, boardRevision, requestsCurrentBoardCase, isBoardTodoReview, boardWorkLogReviewBody } from '../../../shared/workBoard'
 import DOMPurify from 'dompurify'
 import { marked, Renderer } from 'marked'
 import { createPortal } from 'react-dom'
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type {
   BoardAgent,
-  BoardAgentFile,
   BoardDecision,
   BoardDraft,
   BoardSettings,
+  BoardSkill,
+  BoardSkillFile,
   BoardSnapshot,
   BoardStatus,
   BoardTask,
-  BoardRoutine,
   BoardTeam,
-  BoardToolLevel,
   BoardTodoScope,
-  BoardWorkspaceRoutine,
-  DepartmentBundleSave,
-  DepartmentDraftInput,
-  DepartmentDraftResult
+  BoardWorkspaceRoutine
 } from '../../../shared/workBoard'
 import { isBoardDueSoon, isBoardRunning } from '../../../shared/workBoardSummary'
 import { JS_TOKEN_UPDATED_EVENT } from './CasesDashboard'
-import DepartmentWizard from '../departments/DepartmentWizard'
-import '../departments/Departments.css'
 import './WorkBoard.css'
 
 export type WorkBoardView = 'board' | 'reports' | 'approvals' | 'daily' | 'bulk' | 'routines'
@@ -33,10 +27,11 @@ interface Props {
   view: WorkBoardView
   onView?: (view: WorkBoardView) => void
   onOpenFile: (path: string) => Promise<void>
+  onContinueInChat?: (task: BoardTask, report: string) => void
   bulkSeed?: string
-  /** The seed is one instruction for a department or the chief of staff, not a list to split. */
+  /** The seed is one instruction, not a list to split. */
   bulkDepartment?: boolean
-  /** A department to start the one instruction with, e.g. the department of a work log session handed on. */
+  /** Legacy optional team hint preserved for compatibility. */
   bulkTeam?: string
   boundCase?: { id: string; label: string }
 }
@@ -219,9 +214,72 @@ function ScopeField({
   )
 }
 
-// `auto`: a new instruction nobody has assigned yet. With departments it goes to the chief of staff, who routes it.
-type FormDraft = BoardDraft & { resultKind: ReturnType<typeof boardResultKind>; auto?: true }
+type FormDraft = BoardDraft & { resultKind: ReturnType<typeof boardResultKind> }
 const resultLabels = { report: '보고서 받기', final: '최종안 승인받기', action: '승인 후 실행' } as const
+const modelChoices: [string, string][] = [
+  ['', '앱 기본값'],
+  ['opus', 'Opus (법리 판단)'],
+  ['sonnet', 'Sonnet (정리·초안)'],
+  ['haiku', 'Haiku (단순 정리, 저렴)']
+]
+
+function SkillChips({
+  skills,
+  selected,
+  onChange,
+  disabled = false
+}: {
+  skills: BoardSkill[]
+  selected: string[]
+  onChange: (next: string[]) => void
+  disabled?: boolean
+}) {
+  const toggle = (name: string) => {
+    if (selected.includes(name)) onChange(selected.filter((item) => item !== name))
+    else onChange([...selected, name])
+  }
+  const missing = selected.filter((name) => !skills.some((s) => s.name === name))
+  return (
+    <div className="wb-wide wb-skill-picker" role="group" aria-label="적용할 스킬">
+      <span>적용할 스킬</span>
+      {skills.length > 0 || missing.length > 0 ? (
+        <div className="wb-skill-chips">
+          {skills.map((skill) => {
+            const active = selected.includes(skill.name)
+            return (
+              <button
+                key={skill.name}
+                type="button"
+                className="wb-skill-chip"
+                disabled={disabled}
+                aria-pressed={active}
+                title={skill.description || skill.name}
+                onClick={() => toggle(skill.name)}
+              >
+                {active ? '✓ ' : ''}{skill.name}
+              </button>
+            )
+          })}
+          {missing.map((name) => (
+            <button
+              key={name}
+              type="button"
+              className="wb-skill-chip"
+              disabled={disabled}
+              aria-pressed
+              onClick={() => toggle(name)}
+            >
+              ✓ {name} (미설치)
+            </button>
+          ))}
+        </div>
+      ) : (
+        <small className="wb-muted">설치된 스킬이 없습니다. AI가 기본 도구로 작업을 수행합니다.</small>
+      )}
+      <small className="wb-muted">선택하지 않으면 AI가 상황에 맞는 설치된 스킬을 자동으로 활용합니다.</small>
+    </div>
+  )
+}
 
 function approvalLabel(instruction: string) {
   // Label only an explicit delivery request. This never changes the allowed tools.
@@ -233,10 +291,10 @@ function approvalLabel(instruction: string) {
 
 function InstructionForm({
   agents,
-  teams = [],
+  skills = [],
+  initialSkills,
   seed,
   whole = false,
-  team,
   existing,
   followUp = false,
   issue,
@@ -244,10 +302,10 @@ function InstructionForm({
   submit
 }: {
   agents: BoardAgent[]
-  teams?: BoardTeam[]
+  skills?: BoardSkill[]
+  initialSkills?: string[]
   seed?: string
   whole?: boolean
-  team?: string
   existing?: BoardTask
   followUp?: boolean
   issue?: string
@@ -257,15 +315,31 @@ function InstructionForm({
   const [batchId] = useState(() => crypto.randomUUID())
   const [raw, setRaw] = useState(seed || '')
   const [blocks, setBlocks] = useState(false)
-  const [drafts, setDrafts] = useState<FormDraft[]>(() => existing ? [{
-    resultKind: boardResultKind(existing),
-    title: existing.title, body: existing.body, agent: existing.agent, team: existing.team, due: existing.due,
-    approval: existing.approval ?? 'required', review_agent: existing.review_agent,
-    depends_on: existing.depends_on,
-    after_approval: boardResultKind(existing) === 'action' ? existing.after_approval : undefined,
-    allowed_tools: boardResultKind(existing) === 'action' ? existing.allowed_tools : undefined
-  }] : followUp ? [{ title: '', body: '', resultKind: 'report' }]
-    : whole && seed?.trim() ? [{ title: seed.trim().split(/\r?\n/, 1)[0].slice(0, 120), body: seed.trim(), resultKind: 'report', ...(team ? { team } : { auto: true as const }) }] : [])
+  const [drafts, setDrafts] = useState<FormDraft[]>(() =>
+    existing
+      ? [{
+          resultKind: boardResultKind(existing),
+          title: existing.title,
+          body: existing.body,
+          agent: existing.agent,
+          team: existing.team,
+          skills: existing.skills ?? [],
+          model: existing.model,
+          due: existing.due,
+          approval: existing.approval ?? 'required',
+          review_agent: existing.review_agent,
+          depends_on: existing.depends_on,
+          after_approval: boardResultKind(existing) === 'action' ? existing.after_approval : undefined,
+          allowed_tools: boardResultKind(existing) === 'action' ? existing.allowed_tools : undefined
+        }]
+      : followUp
+        ? [{ title: '', body: '', resultKind: 'report', skills: initialSkills ?? [] }]
+        : initialSkills?.length
+          ? [{ title: '', body: seed?.trim() || '', resultKind: 'report', skills: initialSkills }]
+          : whole && seed?.trim()
+            ? [{ title: seed.trim().split(/\r?\n/, 1)[0].slice(0, 120), body: seed.trim(), resultKind: 'report', skills: [] }]
+            : []
+  )
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const update = (index: number, patch: Partial<FormDraft>) =>
@@ -275,13 +349,13 @@ function InstructionForm({
     setDrafts(rows => rows.map(({ todoScope, ...draft }) => draft))
   })
   const DraftSettings = followUp ? 'details' : 'div'
-  const routed = (d: FormDraft) => !!d.chief || (!!d.auto && teams.length > 0 && !d.team && !d.agent)
-  const ready: BoardDraft[] = drafts.map(({ resultKind, todoScope, after_approval, allowed_tools, auto, ...draft }, i) => {
+  const ready: BoardDraft[] = drafts.map(({ resultKind, todoScope, after_approval, allowed_tools, ...draft }, i) => {
     const originalMode = existing && resultKind === boardResultKind(existing)
     const explicitAll = !requestsCurrentBoardCase(draft.body) && /(?:전체|모든)/u.test(draft.body.replace(/\s+/gu, ''))
     return {
       ...draft,
-      chief: routed({ ...draft, resultKind, auto }) || undefined,
+      skills: draft.skills ?? [],
+      model: draft.model || undefined,
       title: followUp ? draft.body.trim().split(/\r?\n/, 1)[0].slice(0, 120) : draft.title,
       approval: resultKind === 'report' ? 'none' : 'required',
       after_approval: resultKind === 'action' ? after_approval : originalMode ? existing.after_approval : undefined,
@@ -299,6 +373,7 @@ function InstructionForm({
   const emptyFollowUp = followUp && !drafts[0]?.body.trim()
   const missingAction = drafts.some(d => d.resultKind === 'action' && !d.after_approval?.trim())
   const missingScope = ready.some((d, i) => reviewRows[i] && !d.todoScope)
+  const missingBodyOrTitle = drafts.length > 0 && !followUp && drafts.some((d) => !d.title.trim() || !d.body.trim())
   const options = agents.map((a) => (
     <option key={a.name} value={a.name} title={a.description}>
       {a.name}
@@ -316,11 +391,11 @@ function InstructionForm({
             .map((line) => line.trim())
             .filter(Boolean)
           setDrafts(
-            parts.map((body) => ({ body, title: body.split('\n')[0].slice(0, 120), resultKind: 'report', auto: true }))
+            parts.map((body) => ({ body, title: body.split('\n')[0].slice(0, 120), resultKind: 'report', skills: initialSkills ?? [] }))
           )
           return
         }
-        if (busy || issue || emptyFollowUp || missingScope || missingAction) return
+        if (busy || issue || emptyFollowUp || missingScope || missingAction || missingBodyOrTitle) return
         setBusy(true)
         setError('')
         try {
@@ -343,22 +418,26 @@ function InstructionForm({
           </label>
           <label>
             업무 지시
-            <textarea autoFocus required rows={8} value={raw} onChange={(e) => setRaw(e.target.value)} />
+            <textarea autoFocus required rows={8} value={raw} placeholder="예: 이번 사건 판례 쟁점을 정리하고 서면 초안 목차를 작성해 줘" onChange={(e) => setRaw(e.target.value)} />
           </label>
         </>
       ) : (
-        drafts.map((d, i) => (
+        drafts.map((d, i) => {
+          const modelOpts = d.model && !modelChoices.some(([value]) => value === d.model)
+            ? [...modelChoices, [d.model, d.model] as [string, string]]
+            : modelChoices
+          return (
           <fieldset key={i} className="wb-draft" disabled={busy}>
-            {!followUp && <legend>{existing ? '지시 내용' : `${i + 1}. ${d.title}`}</legend>}
+            {!followUp && <legend>{existing ? '지시 내용' : `${i + 1}. ${d.title || '새 업무 지시'}`}</legend>}
             <div className="wb-fields">
               {!followUp && <label className="wb-wide">
                 제목
-                <input required value={d.title} onChange={(e) => update(i, { title: e.target.value })} />
+                <input required autoFocus={!!initialSkills?.length && i === 0} value={d.title} placeholder="예: 2026년 4월 블로그 성과 분석" onChange={(e) => update(i, { title: e.target.value })} />
               </label>}
               <label className="wb-wide">
                 {followUp ? '추가 지시 내용' : '지시 본문'}
-                <textarea required ref={el => { if (followUp && el) el.autofocus = true }} rows={followUp ? 4 : 2} value={d.body}
-                  placeholder={followUp ? '예: 기한 초과 건의 안내문 초안을 작성해 줘' : undefined}
+                <textarea required ref={el => { if (followUp && el) el.autofocus = true }} rows={followUp ? 4 : 3} value={d.body}
+                  placeholder={followUp ? '예: 기한 초과 건의 안내문 초안을 작성해 줘' : '구체적인 작업 범위와 원하는 결과 형식을 적어 주세요.'}
                   onChange={(e) => update(i, { body: e.target.value })} />
               </label>
               {reviewRows[i] && <ScopeField options={scopes} value={ready[i].todoScope}
@@ -368,45 +447,17 @@ function InstructionForm({
             <DraftSettings className="wb-draft-options">
               {followUp && <summary>업무 설정 · {resultLabels[d.resultKind]}</summary>}
               <div className="wb-fields">
+              <SkillChips
+                skills={skills}
+                selected={d.skills ?? []}
+                disabled={busy}
+                onChange={(next) => update(i, { skills: next })}
+              />
               <label>
-                담당
-                <select value={routed(d) ? 'chief' : d.team ? 'team:' + d.team : d.agent || ''} onChange={(e) => {
-                  const value = e.target.value
-                  update(i, value === 'chief' ? { chief: true, team: undefined, agent: undefined, auto: undefined }
-                    : value.startsWith('team:') ? { team: value.slice(5), agent: undefined, chief: undefined, auto: undefined }
-                    : { agent: value || undefined, team: undefined, chief: undefined, auto: undefined })
-                }}>
-                  <option value="">{teams.length ? '기본 세션 · 부서 없이 직접 처리' : '기본 세션'}</option>
-                  {!existing?.delegatedBy && (teams.length > 0 || d.team) && <optgroup label="부서 · 바로 맡기기">
-                    {d.team && !teams.some(team => team.name === d.team) && <option value={'team:' + d.team}>{d.team} (현재 미등록)</option>}
-                    {teams.map(team => {
-                      const mode = effectiveDepartmentMode(team)
-                      return (
-                        <option key={team.name} value={'team:' + team.name}>
-                          {team.name} · {mode === 'single' ? '단일 실행' : `분업 ${team.agents.length}명`}{team.description ? ' · ' + team.description : ''}
-                        </option>
-                      )
-                    })}
-                  </optgroup>}
-                  {!existing?.delegatedBy && !existing?.routedBy && (teams.length > 0 || d.chief) &&
-                    <option value="chief">자동 배분 (선택) · 비서실장이 맞는 부서를 골라 맡김</option>}
-                  <optgroup label="개별 담당 에이전트">
-                    {d.agent && !agents.some(a => a.name === d.agent) && <option value={d.agent}>{d.agent} (현재 미등록)</option>}
-                    {options}
-                  </optgroup>
+                모델
+                <select value={d.model || ''} onChange={(e) => update(i, { model: e.target.value || undefined })}>
+                  {modelOpts.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                 </select>
-                {d.team && (() => {
-                  const chosen = teams.find(t => t.name === d.team)
-                  const mode = chosen ? effectiveDepartmentMode(chosen) : 'single'
-                  return (
-                    <small>
-                      {mode === 'single'
-                        ? '선택한 부서 AI가 규칙과 조회 도구(korean-law·JuriSupport 등)를 사용해 직접 완료 보고서를 작성합니다.'
-                        : '부서장이 업무를 나눠 부서원에게 맡긴 뒤 보고서를 취합해 최종 보고서를 작성합니다.'}
-                    </small>
-                  )
-                })()}
-                {routed(d) && <small>비서실장이 맡을 부서를 고르고, 여러 부서가 필요하면 순서대로 맡긴 뒤 부서 보고서를 모아 최종 보고서를 씁니다.</small>}
               </label>
               <label>
                 기한
@@ -417,7 +468,7 @@ function InstructionForm({
                 <select value={d.resultKind} onChange={e => update(i, { resultKind: e.target.value as FormDraft['resultKind'] })}>
                   {(['report', 'final', 'action'] as const).map(kind => <option key={kind} value={kind}>{resultLabels[kind]}</option>)}
                 </select>
-                <small>{d.resultKind === 'report' ? '업무가 끝나면 보고서함에서 결과를 확인합니다.'
+                <small>{d.resultKind === 'report' ? '업무가 끝나면 결과·결재함의 보고서함에서 확인합니다.'
                   : d.resultKind === 'final' ? '결재함에서 보고서와 산출물을 읽고 최종안을 승인하거나 수정을 요청합니다.'
                   : '승인하면 아래에 적은 후속 작업을 대기열에 넣습니다.'}</small>
               </label>
@@ -448,7 +499,7 @@ function InstructionForm({
               )}
             </div>
             <details>
-              <summary>검토 · 선행 지시</summary>
+              <summary>고급 · 검토 및 선행 지시</summary>
               <div className="wb-fields">
                 <label>
                   검토 담당
@@ -479,7 +530,8 @@ function InstructionForm({
             </details>
             </DraftSettings>
           </fieldset>
-        ))
+          )
+        })
       )}
       {error && (
         <div role="alert" className="wb-error">
@@ -490,7 +542,7 @@ function InstructionForm({
       {existing && <p className="wb-muted">내용을 변경하면 확인 필요 상태로 저장됩니다. 수정한 지시를 수행하려면 다시 대기열에 넣으세요.</p>}
       <div className="wb-actions">
         {ready.some(d => d.todoScope?.kind === 'all') && <small>{allTodosNotice}</small>}
-        <button disabled={busy || !!issue || emptyFollowUp || (!existing && !followUp && !raw.trim()) || missingScope || missingAction} className="wb-btn wb-primary">
+        <button disabled={busy || !!issue || emptyFollowUp || (!existing && !followUp && !drafts.length && !raw.trim()) || missingScope || missingAction || missingBodyOrTitle} className="wb-btn wb-primary">
           {existing ? '변경 저장' : followUp ? '추가 지시 등록' : drafts.length ? drafts.length + '건 등록' : '지시 내용 확인'}
         </button>
       </div>
@@ -586,185 +638,196 @@ function Settings({
   )
 }
 
-function Organization({ data, edit }: { data: BoardSnapshot; edit?: () => void }) {
-  const seen = new Set(data.teams.flatMap((t) => t.agents))
-  const extra = new Set(
-    [...data.agents.map((a) => a.name), ...data.tasks.filter(t => !t.team && !t.chief).map(agentName)].filter((a) => !seen.has(a))
-  )
-  const active = (t: BoardTask) => !['done', 'approved', 'rejected', 'failed'].includes(t.status)
-  const member = (name: string) => {
-    const tasks = data.tasks.filter(
-      (t) => (!t.team && agentName(t) === name) || (t.status === 'in_review' && t.review_agent === name)
-    )
-    const open = tasks.filter(active)
-    const recent = tasks
-      .filter((t) => !active(t))
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
-    const running = open.some((t) =>
-      t.status === 'in_review' ? t.review_agent === name : t.status === 'running'
-    )
-    return (
-      <div className="wb-split-label" key={name}>
-        <span>
-          {running && <i className="wb-dot" aria-label="수행 중" />}
-          {name}
-        </span>
-        <span>
-          {open.length}건{recent && ' · ' + statusLabel[recent.status]}
-        </span>
-      </div>
-    )
-  }
+const skillTemplate = `## 목적
+- 이 스킬이 해결하는 법률/사무 업무를 간단히 적습니다.
+
+## 수행 절차
+1. 관련 기록과 자료를 먼저 확인한다.
+2. 법령·판례는 확인한 출처만 인용하고 출처를 적는다.
+3. 확인하지 못한 내용은 추정이라고 밝힌다.
+
+## 결과 형식
+- 핵심 요약과 근거를 항목별로 정리한다.
+`
+
+function SkillsPanel({
+  skills,
+  readOnly,
+  onRunSkill,
+  onCreateSkill,
+  onEditSkill
+}: {
+  skills: BoardSkill[]
+  readOnly: boolean
+  onRunSkill: (skillName: string) => void
+  onCreateSkill: () => void
+  onEditSkill: (skillName: string) => void
+}) {
   return (
-    <aside className="wb-org" aria-label="조직도">
+    <aside className="wb-skills" aria-label="사용 가능한 스킬">
       <h3 className="wb-split-label">
-        조직도
-        {edit && <button type="button" className="wb-btn" onClick={edit}>부서 관리</button>}
+        <span>사용 가능한 스킬 ({skills.length})</span>
+        {!readOnly && (
+          <button type="button" className="wb-btn" onClick={onCreateSkill}>
+            ＋ 새 스킬
+          </button>
+        )}
       </h3>
-      <div className="wb-org-head">대표 (결재)</div>
-      {data.teams.length > 0 && <div className="wb-split-label wb-org-lead">
-        <span>
-          {data.tasks.some((t) => isBoardChiefTask(t) && t.status === 'running') && <i className="wb-dot" aria-label="비서실장 수행 중" />}
-          비서실장 · 부서 배분·취합
-        </span>
-        <span>{data.tasks.filter((t) => isBoardChiefTask(t) && active(t)).length}건</span>
-      </div>}
-      {!data.teams.length && (
+      <p className="wb-skills-hint">
+        스킬을 클릭하면 해당 스킬이 선택된 상태로 새 업무 지시를 바로 작성합니다.
+      </p>
+      {skills.length === 0 ? (
         <p className="wb-muted">
-          아직 부서가 없습니다. 부서를 만들면 큰 업무를 부서에 맡기고, 부서장이 부서원에게 나눠 맡깁니다.
+          아직 설치된 스킬이 없습니다. 「＋ 새 스킬」로 자주 쓰는 업무 지침을 만들어 보세요.
         </p>
-      )}
-      {data.teams.map((team) => {
-        const work = data.tasks.filter((t) => t.team === team.name && !t.delegatedBy)
-        const leading = work.some((t) => t.status === 'running')
-        return (
-          <section key={team.name} className="wb-team">
-            <h4>
-              <i style={{ backgroundColor: team.color }} />
-              {team.name}
-            </h4>
-            {team.description && <p className="wb-muted wb-team-description">{team.description}</p>}
-            <div className="wb-split-label wb-org-lead">
-              <span>
-                {leading && <i className="wb-dot" aria-label="부서 수행 중" />}
-                {team.mode === 'single'
-                  ? `단일 실행${team.defaultModel ? ' · ' + team.defaultModel : ''}`
-                  : `부서장 · 앱 기본 지침${team.leadGuide ? ' + 추가 지침' : ''}`}
-              </span>
-              <span>부서 업무 {work.filter(active).length}건</span>
-            </div>
-            {(data.departments?.usage[team.name] ?? 0) > 0 && <div className="wb-split-label">
-              <span>이번 달 비용</span>
-              <span className={team.warnMonthlyUsd && (data.departments?.usage[team.name] ?? 0) >= team.warnMonthlyUsd ? 'wb-needs-action' : ''}>
-                {formatUsd(data.departments!.usage[team.name])}{team.warnMonthlyUsd ? ' / 경고선 ' + formatUsd(team.warnMonthlyUsd) : ''}
-              </span>
-            </div>}
-            {team.mode !== 'single' && team.agents.map(member)}
-            {team.mode !== 'single' && !team.agents.length && <p className="wb-muted">부서원이 없습니다.</p>}
-            {[
-              ...(data.routines ?? []).filter((r) => r.team === team.name).map((r) => ({ ...r, otherBoard: false })),
-              ...(team.routines ?? []).filter((r) => !(data.routines ?? []).some((wr) => wr.id === r.id)).map((r) => ({ ...r, otherBoard: r.workspace !== data.workspace }))
-            ].map((routine) => (
-              <div className="wb-split-label wb-org-routine" key={routine.id}>
-                <span>정기 · {routine.title}</span>
-                <span>{routine.days === 'weekdays' ? '평일' : '매일'} {routine.time}{routine.otherBoard ? ' · 다른 보드' : ''}</span>
+      ) : (
+        <div className="wb-skill-list">
+          {skills.map((skill) => (
+            <div className="wb-skill-card" key={`${skill.source}:${skill.name}`}>
+              <div className="wb-skill-card-head">
+                <button
+                  type="button"
+                  className="wb-skill-card-trigger"
+                  title={`${skill.name} 스킬로 새 업무 지시`}
+                  onClick={() => onRunSkill(skill.name)}
+                >
+                  <span className="wb-skill-card-title">
+                    <span>{skill.name}</span>
+                    <span className={`wb-skill-origin${skill.source === 'user' ? ' user' : ''}`}>
+                      {skill.source === 'user' ? '내 스킬' : '플러그인'}
+                    </span>
+                  </span>
+                  {skill.description && <span className="wb-skill-card-desc">{skill.description}</span>}
+                </button>
+                {skill.editable && !readOnly && (
+                  <button
+                    type="button"
+                    className="wb-btn wb-skill-edit-btn"
+                    aria-label={`${skill.name} 스킬 편집`}
+                    onClick={() => onEditSkill(skill.name)}
+                  >
+                    편집
+                  </button>
+                )}
               </div>
-            ))}
-          </section>
-        )
-      })}
-      {extra.size > 0 && (
-        <section className="wb-team">
-          <h4>
-            <i style={{ backgroundColor: '#64748b' }} />
-            부서 미지정
-          </h4>
-          {[...extra].sort().map(member)}
-        </section>
+            </div>
+          ))}
+        </div>
       )}
     </aside>
   )
 }
 
-const teamColors = ['#376ac6', '#148369', '#c65f16', '#8c44bb', '#c42c32', '#168097']
-
-const toolLevelLabel: Record<BoardToolLevel, string> = { allow: '허용 (결재 없음)', ask: '먼저 묻기 (결재함)', off: '끔' }
-
-function usdInput(value: number | undefined) {
-  return value === undefined ? '' : String(value)
+function SkillEditorModal({
+  mode,
+  initial,
+  save,
+  remove,
+  close
+}: {
+  mode: 'create' | 'update'
+  initial: BoardSkillFile
+  save: (file: BoardSkillFile, mode: 'create' | 'update') => Promise<void>
+  remove: (name: string) => Promise<void>
+  close: () => void
+}) {
+  const [file, setFile] = useState(initial)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const set = (patch: Partial<BoardSkillFile>) => setFile((cur) => ({ ...cur, ...patch }))
+  const run = async (work: () => Promise<void>) => {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await work()
+      close()
+    } catch (err) {
+      setError(errMsg(err).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, ''))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Dialog title={mode === 'create' ? '새 스킬 만들기' : `스킬 편집 · ${file.name}`} close={() => { if (!busy) close() }}>
+      <form
+        className="wb-member-editor"
+        onSubmit={(e) => {
+          e.preventDefault()
+          void run(() => save({ ...file, name: file.name.trim() }, mode))
+        }}
+      >
+        <fieldset className="wb-fields" disabled={busy}>
+          <label className="wb-wide">
+            스킬 이름 <small>한글·영문·숫자·-·_ (띄어쓰기 없이)</small>
+            <input
+              required
+              maxLength={100}
+              disabled={mode === 'update'}
+              value={file.name}
+              placeholder="예: contract-review"
+              onChange={(e) => set({ name: e.target.value.replace(/\s+/g, '-') })}
+            />
+          </label>
+          <label className="wb-wide">
+            한 줄 설명 <small>이 스킬이 어떤 업무에 쓰이는지 적습니다.</small>
+            <input
+              required
+              maxLength={500}
+              value={file.description}
+              placeholder="예: 계약서 독소조항 점검 및 수정안 표 작성"
+              onChange={(e) => set({ description: e.target.value })}
+            />
+          </label>
+          <label className="wb-wide">
+            스킬 지침 (SKILL.md 본문)
+            <textarea
+              required
+              rows={12}
+              maxLength={40000}
+              value={file.body}
+              onChange={(e) => set({ body: e.target.value })}
+            />
+          </label>
+        </fieldset>
+        <p className="wb-muted">
+          이 보드를 실행하는 컴퓨터의 <code>~/.claude/skills/{file.name.trim() || '스킬이름'}/SKILL.md</code>에 저장되어 업무 보드와 일반 대화 모두에서 사용할 수 있습니다.
+        </p>
+        {error && <p className="wb-error" role="alert">{error}</p>}
+        <div className="wb-actions">
+          {mode === 'update' && (
+            <button
+              type="button"
+              className="wb-btn wb-remove"
+              disabled={busy}
+              onClick={() => {
+                if (!window.confirm(`스킬 「${file.name}」을(를) 삭제할까요?`)) return
+                void run(() => remove(file.name))
+              }}
+            >
+              스킬 삭제
+            </button>
+          )}
+          <button type="button" className="wb-btn" disabled={busy} onClick={close}>취소</button>
+          <button className="wb-btn wb-primary" disabled={busy}>
+            {mode === 'create' ? '스킬 만들기' : '스킬 저장'}
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  )
 }
 
 const routineId = () => crypto.randomUUID().replace(/-/g, '').slice(0, 12)
 
-/** Scheduled work for one department. Each run becomes an ordinary card on the chosen board. */
-function RoutineEditor({ workspace, routines, change }: { workspace: string; routines: BoardRoutine[]; change: (routines: BoardRoutine[]) => void }) {
-  const set = (index: number, patch: Partial<BoardRoutine>) => change(routines.map((row, i) => (i === index ? { ...row, ...patch } : row)))
-  const full = routines.length >= maxDepartmentRoutines
-  return (
-    <div className="wb-routines" role="group" aria-label="정기 업무">
-      <span>정기 업무 <small>정해진 시각(한국 시간)에 이 부서 앞으로 카드가 만들어집니다. 지시 없이 비용이 나가므로 하나씩 늘리세요.</small></span>
-      {routines.map((routine, i) => (
-        <fieldset className="wb-routine" key={routine.id}>
-          <div className="wb-fields">
-            <label className="wb-wide">
-              제목
-              <input required maxLength={120} value={routine.title} onChange={(e) => set(i, { title: e.target.value })} />
-            </label>
-            <label className="wb-wide">
-              지시 내용
-              <textarea required rows={2} maxLength={20000} value={routine.body} onChange={(e) => set(i, { body: e.target.value })} />
-            </label>
-            <label>
-              시각
-              <input type="time" required value={routine.time} onChange={(e) => set(i, { time: e.target.value })} />
-            </label>
-            <label>
-              요일
-              <select value={routine.days} onChange={(e) => set(i, { days: e.target.value as BoardRoutine['days'] })}>
-                <option value="weekdays">평일</option>
-                <option value="daily">매일</option>
-              </select>
-            </label>
-            <label>
-              업무 결과
-              <select value={routine.approval ?? 'none'} onChange={(e) => set(i, { approval: e.target.value as 'none' | 'required' })}>
-                <option value="none">보고서 받기</option>
-                <option value="required">최종안 승인받기</option>
-              </select>
-            </label>
-            <small className="wb-wide">
-              {routine.workspace === workspace ? '이 업무 보드에 만듭니다.' : '다른 업무 보드에 만듭니다: ' + routine.workspace}
-            </small>
-          </div>
-          <div className="wb-actions">
-            <button type="button" className="wb-btn wb-remove" onClick={() => change(routines.filter((_, j) => j !== i))}>정기 업무 삭제</button>
-          </div>
-        </fieldset>
-      ))}
-      <div className="wb-actions wb-team-start">
-        <button type="button" className="wb-btn" disabled={full || !workspace} onClick={() => change([...routines,
-          { id: routineId(), title: '', body: '', time: '09:00', days: 'weekdays', workspace }])}>＋ 정기 업무</button>
-        <button type="button" className="wb-btn" disabled={full || !workspace} onClick={() => change([...routines,
-          { id: routineId(), title: '매일 할일 점검', body: '할일 점검', time: '09:00', days: 'weekdays', workspace, todoScope: { kind: 'all' } }])}>
-          매일 할일 점검 추가
-        </button>
-        <button type="button" className="wb-btn" disabled={full || !workspace} onClick={() => change([...routines,
-          { id: routineId(), title: '오늘 작업일지 정리', body: boardWorkLogReviewBody, time: '18:00', days: 'weekdays', workspace }])}>
-          저녁 작업일지 정리 추가
-        </button>
-      </div>
-    </div>
-  )
-}
-
-/** Workspace-scoped scheduled routines separated from office-wide department definitions. */
+/** Workspace-scoped scheduled routines driven by skills. */
 function WorkspaceRoutinesPage({
-  teams,
+  skills,
   routines,
   readOnly,
   save
 }: {
-  teams: BoardTeam[]
+  skills: BoardSkill[]
   routines: BoardWorkspaceRoutine[]
   readOnly?: boolean
   save: (next: BoardWorkspaceRoutine[]) => Promise<void>
@@ -778,7 +841,6 @@ function WorkspaceRoutinesPage({
   }, [routines])
   const setRow = (index: number, patch: Partial<BoardWorkspaceRoutine>) =>
     setRows((current) => current.map((row, i) => (i === index ? { ...row, ...patch } : row)))
-  const defaultTeam = teams[0]?.name ?? ''
   const full = rows.length >= maxWorkspaceRoutines
   const submit = async () => {
     if (busy || readOnly) return
@@ -803,30 +865,37 @@ function WorkspaceRoutinesPage({
         </button>
       </div>
       <p className="wb-muted">
-        이 작업 폴더의 업무 보드에서만 정해진 시각(한국 시간)에 자동으로 카드가 생성됩니다. 부서 자체는 사무실 전역으로 유지되며, 여기서는 어느 부서에 맡길지만 지정합니다.
+        이 작업 폴더의 업무 보드에서 정해진 시각(한국 시간)에 자동으로 업무 카드가 생성되어 실행됩니다.
       </p>
-      {!teams.length && (
-        <p className="wb-error">먼저 부서를 하나 이상 만들어 주세요. 상단 「부서 관리」에서 AI로 부서를 만들 수 있습니다.</p>
-      )}
       {error && <p className="wb-error" role="alert">{error}</p>}
       {notice && <p className="wb-status" role="status">{notice}</p>}
-      <div className="wb-routines" style={{ maxWidth: 720 }}>
-        {rows.map((routine, i) => (
+      <div className="wb-routines" style={{ maxWidth: 740 }}>
+        {rows.map((routine, i) => {
+          const modelOpts = routine.model && !modelChoices.some(([value]) => value === routine.model)
+            ? [...modelChoices, [routine.model, routine.model] as [string, string]]
+            : modelChoices
+          return (
           <fieldset className="wb-routine" key={routine.id} disabled={busy || readOnly}>
             <div className="wb-fields">
-              <label>
-                담당 부서
-                <select value={routine.team} onChange={(e) => setRow(i, { team: e.target.value })}>
-                  {teams.map((t) => <option key={t.name} value={t.name}>{t.name}</option>)}
-                </select>
-              </label>
-              <label>
+              <label className="wb-wide">
                 제목
-                <input required maxLength={120} value={routine.title} onChange={(e) => setRow(i, { title: e.target.value })} />
+                <input required maxLength={120} value={routine.title} placeholder="예: 매일 할일 점검" onChange={(e) => setRow(i, { title: e.target.value })} />
               </label>
               <label className="wb-wide">
                 지시 내용
                 <textarea required rows={2} maxLength={20000} value={routine.body} onChange={(e) => setRow(i, { body: e.target.value })} />
+              </label>
+              <SkillChips
+                skills={skills}
+                selected={routine.skills ?? []}
+                disabled={busy || readOnly}
+                onChange={(next) => setRow(i, { skills: next })}
+              />
+              <label>
+                모델
+                <select value={routine.model ?? ''} onChange={(e) => setRow(i, { model: e.target.value || undefined })}>
+                  {modelOpts.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select>
               </label>
               <label>
                 시각
@@ -853,417 +922,27 @@ function WorkspaceRoutinesPage({
               </button>
             </div>
           </fieldset>
-        ))}
+          )
+        })}
         <div className="wb-actions wb-team-start">
-          <button type="button" className="wb-btn" disabled={busy || readOnly || full || !defaultTeam} onClick={() =>
-            setRows([...rows, { id: routineId(), team: defaultTeam, title: '', body: '', time: '09:00', days: 'weekdays' }])
+          <button type="button" className="wb-btn" disabled={busy || readOnly || full} onClick={() =>
+            setRows([...rows, { id: routineId(), title: '', body: '', skills: [], time: '09:00', days: 'weekdays' }])
           }>
             ＋ 정기 업무 추가
           </button>
-          <button type="button" className="wb-btn" disabled={busy || readOnly || full || !defaultTeam} onClick={() =>
-            setRows([...rows, { id: routineId(), team: defaultTeam, title: '매일 할일 점검', body: '할일 점검', time: '09:00', days: 'weekdays', todoScope: { kind: 'all' } }])
+          <button type="button" className="wb-btn" disabled={busy || readOnly || full} onClick={() =>
+            setRows([...rows, { id: routineId(), title: '매일 할일 점검', body: '할일 점검', skills: [], time: '09:00', days: 'weekdays', todoScope: { kind: 'all' } }])
           }>
             매일 할일 점검 추가
           </button>
-          <button type="button" className="wb-btn" disabled={busy || readOnly || full || !defaultTeam} onClick={() =>
-            setRows([...rows, { id: routineId(), team: defaultTeam, title: '오늘 작업일지 정리', body: boardWorkLogReviewBody, time: '18:00', days: 'weekdays' }])
+          <button type="button" className="wb-btn" disabled={busy || readOnly || full} onClick={() =>
+            setRows([...rows, { id: routineId(), title: '오늘 활동 기록 정리', body: boardWorkLogReviewBody, skills: [], time: '18:00', days: 'weekdays' }])
           }>
-            저녁 작업일지 정리 추가
+            저녁 활동 기록 정리 추가
           </button>
         </div>
       </div>
     </main>
-  )
-}
-
-const memberTemplate = `당신은 법률사무소의 ○○ 담당입니다.
-
-## 할 일
-- 
-
-## 지켜야 할 것
-- 법령·판례는 확인한 출처만 인용하고 출처를 적는다.
-- 확인하지 못한 내용은 추정이라고 밝힌다.
-
-## 보고 형식
-- `
-
-const memberModels: [string, string][] = [['', '앱 기본값'], ['opus', 'Opus (법리 판단)'], ['sonnet', 'Sonnet (정리·초안)'], ['haiku', 'Haiku (단순 정리, 저렴)']]
-
-export interface BoardMemberFiles {
-  read(name: string): Promise<BoardAgentFile>
-  save(file: BoardAgentFile, mode: 'create' | 'update'): Promise<void>
-  remove(name: string): Promise<void>
-}
-
-/** Writes one member's specialist file: who they are, what they take on, and how they work. */
-function MemberEditor({ mode, initial, files, close, saved, removed }: {
-  mode: 'create' | 'update'
-  initial: BoardAgentFile
-  files: BoardMemberFiles
-  close: () => void
-  saved: (name: string) => void
-  removed: (name: string) => void
-}) {
-  const [file, setFile] = useState(initial)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const set = (patch: Partial<BoardAgentFile>) => setFile((current) => ({ ...current, ...patch }))
-  const run = async (work: () => Promise<void>) => {
-    if (busy) return
-    setBusy(true)
-    setError('')
-    try { await work() } catch (err) {
-      setError(errMsg(err).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, ''))
-    } finally { setBusy(false) }
-  }
-  const models = file.model && !memberModels.some(([value]) => value === file.model) ? [...memberModels, [file.model, file.model] as [string, string]] : memberModels
-  return (
-    <form className="wb-member-editor" aria-label={mode === 'create' ? '새 부서원 만들기' : '부서원 고치기'} onSubmit={(e) => {
-      e.preventDefault()
-      void run(async () => {
-        const name = file.name.trim()
-        await files.save({ ...file, name, model: file.model || undefined }, mode)
-        saved(name)
-      })
-    }}>
-      <h3>{mode === 'create' ? '새 부서원 만들기' : `부서원 고치기 · ${file.name}`}</h3>
-      <fieldset className="wb-fields" disabled={busy}>
-        <label>
-          이름 <small>한글·영문·숫자·-·_ (띄어쓰기 없이)</small>
-          <input required maxLength={100} value={file.name} disabled={mode === 'update'} placeholder="예: 판례조사원"
-            onChange={(e) => set({ name: e.target.value.replace(/\s+/g, '-') })} />
-        </label>
-        <label>
-          모델
-          <select value={file.model ?? ''} onChange={(e) => set({ model: e.target.value || undefined })}>
-            {models.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-          </select>
-        </label>
-        <label className="wb-wide">
-          맡는 일 <small>부서장이 이 설명을 보고 일을 맡깁니다. 같은 부서의 다른 부서원과 겹치지 않게 적으세요.</small>
-          <input required maxLength={500} value={file.description} placeholder="예: 사건 쟁점에 맞는 대법원 판례를 찾아 요지를 표로 정리"
-            onChange={(e) => set({ description: e.target.value })} />
-        </label>
-        <label className="wb-wide">
-          일하는 방법 <small>이 부서원이 매번 받는 지침입니다.</small>
-          <textarea required rows={12} maxLength={20000} value={file.prompt} onChange={(e) => set({ prompt: e.target.value })} />
-        </label>
-      </fieldset>
-      <p className="wb-muted">이 업무를 실행하는 컴퓨터의 <code>~/.claude/agents/{file.name.trim() || '이름'}.md</code> 파일로 저장됩니다. 고치거나 지우기 전 내용은 부서 폴더의 <code>agent-history</code>에 남습니다.</p>
-      {error && <p className="wb-error" role="alert">{error}</p>}
-      <div className="wb-actions">
-        {mode === 'update' && (
-          <button type="button" className="wb-btn wb-remove" disabled={busy} onClick={() => {
-            if (!window.confirm(`부서원 「${file.name}」의 파일을 지울까요?`)) return
-            void run(async () => {
-              await files.remove(file.name)
-              removed(file.name)
-            })
-          }}>부서원 지우기</button>
-        )}
-        <button type="button" className="wb-btn" disabled={busy} onClick={close}>돌아가기</button>
-        <button className="wb-btn wb-primary" disabled={busy}>{mode === 'create' ? '부서원 만들기' : '부서원 저장'}</button>
-      </div>
-    </form>
-  )
-}
-
-function TeamEditor({ data, save, saveBundle, draftWithAi, close, restore, importLegacy, suggest, members }: {
-  data: BoardSnapshot
-  save: (teams: BoardTeam[]) => Promise<void>
-  saveBundle: (bundle: DepartmentBundleSave) => Promise<void>
-  draftWithAi: (input: DepartmentDraftInput) => Promise<DepartmentDraftResult>
-  close: () => void
-  restore: (versionId: string) => Promise<void>
-  importLegacy: () => Promise<void>
-  suggest: () => Promise<{ teams: BoardTeam[]; missing: string[] }>
-  members: BoardMemberFiles
-}) {
-  const [rows, setRows] = useState<BoardTeam[]>(() => data.teams.map((team) => structuredClone(team)))
-  // One department at a time: the list shows them all, a click opens one.
-  const [opened, setOpened] = useState<number | null>(null)
-  const [wizardOpen, setWizardOpen] = useState(false)
-  const [member, setMember] = useState<{ mode: 'create' | 'update'; file: BoardAgentFile } | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
-  const names = data.agents.map((agent) => agent.name)
-  const describe = (name: string) => data.agents.find((agent) => agent.name === name)?.description
-  const update = (index: number, patch: Partial<BoardTeam>) =>
-    setRows((current) => current.map((row, i) => (i === index ? { ...row, ...patch } : row)))
-  const inUse = data.teams
-    .filter((team) => !rows.some((row) => row.name.trim() === team.name))
-    .filter((team) => data.tasks.some((t) => t.team === team.name && !['done', 'approved', 'rejected', 'failed'].includes(t.status)))
-  const issue = inUse.length
-    ? `진행 중인 업무가 있는 부서는 삭제하거나 이름을 바꿀 수 없습니다: ${inUse.map((team) => team.name).join(', ')}`
-    : undefined
-  // Overlapping descriptions make the wrong department or member easy to pick.
-  const overlaps = useMemo(() => {
-    const found: string[] = []
-    rows.forEach((a, i) => rows.slice(i + 1).forEach((b) => {
-      if (descriptionsOverlap(a.description ?? '', b.description ?? '')) found.push(`부서 설명이 겹칩니다: ${a.name || '새 부서'} · ${b.name || '새 부서'}`)
-    }))
-    for (const row of rows) row.agents.forEach((a, i) => row.agents.slice(i + 1).forEach((b) => {
-      if (descriptionsOverlap(describe(a) ?? '', describe(b) ?? '')) found.push(`${row.name || '새 부서'} 부서원 설명이 겹칩니다: ${a} · ${b}`)
-    }))
-    return found
-  }, [rows, data.agents])
-  const run = async (work: () => Promise<void>) => {
-    if (busy) return
-    setBusy(true)
-    setError('')
-    try { await work() } catch (err) {
-      setError(errMsg(err).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, ''))
-    } finally { setBusy(false) }
-  }
-  const addDepartment = () => {
-    setRows((current) => [...current, { name: '', color: teamColors[current.length % teamColors.length], agents: [] }])
-    setOpened(rows.length)
-  }
-  const history = data.departments?.history ?? []
-  const legacy = data.departments?.legacy ?? []
-  const row = opened === null ? undefined : rows[opened]
-  if (wizardOpen) {
-    return (
-      <Dialog title="AI로 부서 만들기" close={() => setWizardOpen(false)}>
-        <div className="dept-view" style={{ height: 'auto', padding: 4, borderRadius: 8 }}>
-          <DepartmentWizard
-            existingTeams={rows}
-            onDraft={draftWithAi}
-            onSaveBundle={async (bundle) => {
-              await saveBundle(bundle)
-              setRows(bundle.teams.map((t) => structuredClone(t)))
-            }}
-            onCancel={() => setWizardOpen(false)}
-            onManualCreate={() => {
-              setWizardOpen(false)
-              addDepartment()
-            }}
-          />
-        </div>
-      </Dialog>
-    )
-  }
-  if (member) {
-    return (
-      <Dialog title="부서 관리" close={() => setMember(null)}>
-        <MemberEditor mode={member.mode} initial={member.file} files={members} close={() => setMember(null)}
-          saved={(name) => {
-            if (member.mode === 'create' && opened !== null) update(opened, { agents: [...new Set([...rows[opened].agents, name])] })
-            setNotice(member.mode === 'create' ? `부서원 「${name}」을(를) 만들었습니다.${opened !== null ? ' 부서 저장을 눌러야 이 부서에 들어갑니다.' : ''}` : `부서원 「${name}」을(를) 고쳤습니다.`)
-            setMember(null)
-          }}
-          removed={(name) => {
-            setRows((current) => current.map((team) => ({ ...team, agents: team.agents.filter((agent) => agent !== name) })))
-            setNotice(`부서원 「${name}」을(를) 지웠습니다.`)
-            setMember(null)
-          }} />
-      </Dialog>
-    )
-  }
-  const memberRow = (index: number, team: BoardTeam, name: string) => (
-    <div className="wb-member-row" key={name}>
-      <label className="wb-check" title={describe(name)}>
-        <input type="checkbox" checked={team.agents.includes(name)} onChange={(e) =>
-          update(index, { agents: e.target.checked ? [...team.agents, name] : team.agents.filter((agent) => agent !== name) })} />
-        <span>{name}{!names.includes(name) && ' (파일 없음)'}{describe(name) && <small> · {describe(name)}</small>}</span>
-      </label>
-      {!name.includes(':') && names.includes(name) && (
-        <button type="button" className="wb-btn" disabled={busy} onClick={() => void run(async () => {
-          setMember({ mode: 'update', file: await members.read(name) })
-        })}>고치기</button>
-      )}
-    </div>
-  )
-  return (
-    <Dialog title="부서 관리" close={() => { if (!busy) close() }}>
-      <form onSubmit={(e) => {
-        e.preventDefault()
-        if (issue) return
-        void run(async () => {
-          await save(rows.map((team) => ({ ...team, name: team.name.trim() })))
-          close()
-        })
-      }}>
-        {opened === null || !row ? (
-          <>
-            <p className="wb-muted">
-              부서를 만들고 부서원을 넣은 뒤 「부서 저장」을 누르세요. 부서에 업무를 맡기면 부서장이 필요한 부서원에게만 일을 나눠 맡기고 보고서를 모아 올립니다.
-            </p>
-            {rows.length > 0 && (
-              <ul className="wb-team-list" aria-label="부서 목록">
-                {rows.map((team, i) => (
-                  <li key={i}>
-                    <button type="button" className="wb-team-item" onClick={() => setOpened(i)}>
-                      <i style={{ backgroundColor: team.color }} />
-                      <span>
-                        <b>{team.name.trim() || '새 부서'}</b>
-                        <small>{team.description || '설명 없음'}</small>
-                        <small>{team.agents.length ? `부서원 ${team.agents.length}명 · ${team.agents.join(', ')}` : '부서원 없음 · 부서장이 직접 처리'}</small>
-                      </span>
-                      <em>편집 ›</em>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-            <div className="wb-actions wb-team-start">
-              <button type="button" className="wb-btn wb-primary" disabled={busy} onClick={() => setWizardOpen(true)}>✨ AI로 부서 만들기</button>
-              <button type="button" className="wb-btn" disabled={busy} onClick={addDepartment}>＋ 부서 추가</button>
-              {!rows.length && (
-                <button type="button" className="wb-btn" disabled={busy} onClick={() => void run(async () => {
-                  const { teams, missing } = await suggest()
-                  setRows(teams)
-                  setNotice(missing.length ? `부서원 파일이 없어 빼고 불러온 부서원 ${missing.length}명: ${missing.join(', ')}` : '제안 구성을 불러왔습니다. 확인 후 저장하세요.')
-                })}>제안 구성 불러오기</button>
-              )}
-              {!rows.length && legacy.length > 0 && !data.teams.length && (
-                <button type="button" className="wb-btn" disabled={busy} onClick={() => void run(async () => {
-                  await importLegacy()
-                  close()
-                })}>이 보드의 기존 부서 {legacy.length}개 가져오기</button>
-              )}
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="wb-actions wb-team-start">
-              <button type="button" className="wb-btn" onClick={() => setOpened(null)}>‹ 부서 목록</button>
-            </div>
-            <fieldset className="wb-draft" disabled={busy}>
-              <legend>{row.name.trim() || '새 부서'}</legend>
-              <div className="wb-fields">
-                <label>
-                  부서 이름
-                  <input required maxLength={40} value={row.name} onChange={(e) => update(opened, { name: e.target.value })} />
-                </label>
-                <label>
-                  색상
-                  <input type="color" value={row.color} onChange={(e) => update(opened, { color: e.target.value })} />
-                </label>
-                <label className="wb-wide">
-                  부서 설명
-                  <input maxLength={300} value={row.description ?? ''} placeholder="이 부서가 맡는 일. 다른 부서와 겹치지 않게 적으세요."
-                    onChange={(e) => update(opened, { description: e.target.value || undefined })} />
-                </label>
-                <div className="wb-wide wb-members" role="group" aria-label={(row.name.trim() || '새 부서') + ' 부서원'}>
-                  <span>부서원 <small>체크한 부서원에게만 부서장이 일을 나눠 줍니다.</small></span>
-                  {(() => {
-                    const own = [...new Set([...names, ...row.agents])].filter((name) => !name.includes(':'))
-                    const plugin = [...new Set([...names, ...row.agents])].filter((name) => name.includes(':'))
-                    return (
-                      <>
-                        {own.map((name) => memberRow(opened, row, name))}
-                        {!own.length && <small>아직 만든 부서원이 없습니다. 아래 버튼으로 만드세요.</small>}
-                        <div className="wb-actions wb-team-start">
-                          <button type="button" className="wb-btn" onClick={() => setMember({ mode: 'create', file: { name: '', description: '', prompt: memberTemplate } })}>
-                            ＋ 새 부서원 만들기
-                          </button>
-                        </div>
-                        {plugin.length > 0 && (
-                          <details className="wb-plugin-members" open={plugin.some((name) => row.agents.includes(name))}>
-                            <summary>플러그인 전문가 {plugin.length}명</summary>
-                            {plugin.map((name) => memberRow(opened, row, name))}
-                          </details>
-                        )}
-                      </>
-                    )
-                  })()}
-                </div>
-              </div>
-              <details className="wb-team-advanced">
-                <summary>고급 설정 <small>부서 규칙 · 부서장 지침 · 도구 권한 · 비용 경고선 · 정기 업무</small></summary>
-                <div className="wb-fields">
-                  <label className="wb-wide">
-                    부서 규칙 <small>부서원 모두의 지침 앞에 붙습니다.</small>
-                    <textarea rows={4} maxLength={20000} value={row.rules ?? ''} placeholder="예: 사건 폴더의 _사건개요.md를 먼저 읽는다. 광고 문구는 변호사법·변호사 광고 규정을 지킨다."
-                      onChange={(e) => update(opened, { rules: e.target.value || undefined })} />
-                  </label>
-                  <label className="wb-wide">
-                    부서장 추가 지침 <small>앱 기본 부서장 지침에 덧붙습니다.</small>
-                    <textarea rows={3} maxLength={20000} value={row.leadGuide ?? ''} placeholder="예: 서면 초안은 반드시 법리 검토 뒤에 맡긴다."
-                      onChange={(e) => update(opened, { leadGuide: e.target.value || undefined })} />
-                  </label>
-                  <div className="wb-wide wb-team-tools" role="group" aria-label={(row.name.trim() || '새 부서') + ' 도구 권한'}>
-                    <span>도구 권한</span>
-                    {boardDepartmentTools.map((tool) => (
-                      <label key={tool.key}>
-                        {tool.label}
-                        <select value={row.tools?.[tool.key] ?? 'off'} onChange={(e) => {
-                          const tools = { ...row.tools, [tool.key]: e.target.value as BoardToolLevel }
-                          if (e.target.value === 'off') delete tools[tool.key]
-                          update(opened, { tools: Object.keys(tools).length ? tools : undefined })
-                        }}>
-                          {(tool.readOnly ? ['allow', 'off'] as const : ['ask', 'off'] as const).map((level) =>
-                            <option key={level} value={level}>{toolLevelLabel[level]}</option>)}
-                        </select>
-                      </label>
-                    ))}
-                    <small>결재 없이 허용할 수 있는 것은 읽기 전용 도구뿐입니다. 꺼 둔 도구는 결재 요청도 만들지 않습니다.</small>
-                  </div>
-                  <label>
-                    지시 1건 경고선 (USD)
-                    <input type="number" min="0.01" step="0.01" value={usdInput(row.warnInstructionUsd)}
-                      onChange={(e) => update(opened, { warnInstructionUsd: e.target.value ? Number(e.target.value) : undefined })} />
-                  </label>
-                  <label>
-                    지시 1건 정지선 (USD)
-                    <input type="number" min="0.01" step="0.01" value={usdInput(row.stopInstructionUsd)} title="닿으면 업무를 멈추고 확인 필요로 표시합니다. 실제 사용량을 본 뒤 정하세요."
-                      onChange={(e) => update(opened, { stopInstructionUsd: e.target.value ? Number(e.target.value) : undefined })} />
-                  </label>
-                  <label>
-                    월간 경고선 (USD)
-                    <input type="number" min="0.01" step="0.01" value={usdInput(row.warnMonthlyUsd)}
-                      onChange={(e) => update(opened, { warnMonthlyUsd: e.target.value ? Number(e.target.value) : undefined })} />
-                  </label>
-                </div>
-                <RoutineEditor workspace={data.workspace ?? ''} routines={row.routines ?? []}
-                  change={(routines) => update(opened, { routines: routines.length ? routines : undefined })} />
-              </details>
-              <div className="wb-actions">
-                <button type="button" className="wb-btn wb-remove" onClick={() => {
-                  setRows((current) => current.filter((_, j) => j !== opened))
-                  setOpened(null)
-                }}>
-                  부서 삭제
-                </button>
-              </div>
-            </fieldset>
-          </>
-        )}
-        {notice && <p className="wb-muted" role="status">{notice}</p>}
-        {!names.length && opened === null && rows.length > 0 && (
-          <p className="wb-muted">아직 부서원이 없습니다. 부서를 눌러 「＋ 새 부서원 만들기」로 만드세요. 부서원이 없어도 부서장이 직접 처리합니다.</p>
-        )}
-        {overlaps.length > 0 && <ul className="wb-warning" aria-label="설명 겹침">{overlaps.map((text) => <li key={text}>{text}</li>)}</ul>}
-        {opened === null && history.length > 0 && (
-          <details className="wb-team-history">
-            <summary>변경 이력 {history.length}건{data.departments?.home && <> · 저장 위치 <code>{data.departments.home}</code></>}</summary>
-            <ol>
-              {history.map((version) => (
-                <li key={version.id}>
-                  <span>{new Date(version.at).toLocaleString('ko-KR')} 이전 판 · 부서 {version.teams}개</span>
-                  <button type="button" className="wb-btn" disabled={busy} onClick={() => {
-                    if (!window.confirm('이 판으로 되돌릴까요? 지금 구성은 변경 이력에 보관됩니다.')) return
-                    void run(async () => {
-                      await restore(version.id)
-                      close()
-                    })
-                  }}>이 판으로 되돌리기</button>
-                </li>
-              ))}
-            </ol>
-          </details>
-        )}
-        {issue && <p className="wb-error" role="status">{issue}</p>}
-        {error && <p className="wb-error" role="alert">{error}</p>}
-        <div className="wb-actions">
-          <button type="button" className="wb-btn" disabled={busy} onClick={close}>취소</button>
-          <button className="wb-btn wb-primary" disabled={busy || !!issue}>부서 저장</button>
-        </div>
-      </form>
-    </Dialog>
   )
 }
 
@@ -1313,7 +992,13 @@ function TaskCard({
         {isBoardReport(t) && t.reportReceipt?.state === 'unread' && <span className="wb-report-unread">미확인</span>}
       </strong>
       <div className="wb-split-label">
-        <span className="wb-team-label">{t.chief ? '비서실장' : t.team ? t.team + ' 부서' : team?.name || agentName(t)}</span>
+        <span className="wb-team-label">
+          {t.skills?.length
+            ? `${t.skills.slice(0, 2).join(', ')}${t.skills.length > 2 ? ` 외 ${t.skills.length - 2}` : ''}`
+            : t.team
+              ? t.team
+              : team?.name || (t.agent ? agentName(t) : '기본 AI')}
+        </span>
         <span className={isBoardDueSoon(t) ? 'wb-due' : ''}>{t.due || '기한 미지정'}</span>
       </div>
       <small>
@@ -1481,11 +1166,13 @@ function Details({
   readOnly,
   tasks,
   agents,
+  skills,
   teams,
   refresh,
   manageHere,
   scopeOptions,
   onOpenFile,
+  onContinueInChat,
   selectTask,
   onDecision,
   close,
@@ -1497,11 +1184,13 @@ function Details({
   readOnly: boolean
   tasks: BoardTask[]
   agents: BoardAgent[]
+  skills: BoardSkill[]
   teams: BoardTeam[]
   refresh: () => Promise<void>
   manageHere?: () => void
   scopeOptions: ScopeOptions
   onOpenFile: Props['onOpenFile']
+  onContinueInChat?: Props['onContinueInChat']
   selectTask: (id: string) => void
   close: () => void
   onDecision: (task: BoardTask, action: BoardDecision, reason: string, revision?: string, todoScope?: BoardTodoScope) => Promise<void>
@@ -1588,12 +1277,18 @@ function Details({
     ? (lastPermission?.startsWith('결재 필요 · ') ? lastPermission : lastEntry).replace(/^결재 필요 · /, '') : '')
   const bashBlocked = /(?:^|\n)\s*Bash\s*\(/i.test(diagnostic)
   const toolBlocked = /^mcp__[\w.-]+__[\w.-]+$/u.test(diagnostic)
+  const blockedGrant = (() => {
+    const bashMatch = diagnostic.match(/(?:^|\n)\s*(Bash\([^\n]+\))/i)
+    if (bashMatch) return bashMatch[1].trim()
+    if (toolBlocked) return diagnostic.trim()
+    return ''
+  })()
   const blockReason = bashBlocked
     ? (todoReview
       ? '이전 실행에서 터미널 명령이 차단됐습니다. 조회 범위를 선택해 할일 정리를 다시 실행할 수 있습니다.'
-      : '요청한 터미널 명령이 이 지시에 허용되지 않아 실행이 중단됐습니다.')
+      : '요청한 터미널 명령이 자동 허용 범위를 넘어 실행이 중단됐습니다. 아래 명령을 확인하고 허용하거나 대화창에서 이어서 처리할 수 있습니다.')
     : toolBlocked
-      ? (todoReview ? '이전 실행은 할일 목록 조회 단계에서 멈췄습니다.' : '요청한 도구를 사용할 권한이 없어 실행이 중단됐습니다.')
+      ? (todoReview ? '이전 실행은 할일 목록 조회 단계에서 멈췄습니다.' : '요청한 외부 도구 실행 승인이 필요해 중단됐습니다.')
       : diagnostic
   const targetReport = !todoReview && reportAvailable ? files?.report : undefined
   const paths = useMemo(() => targetReport ? boardDocumentPaths(targetReport, workspace, folder, task.id) : [], [targetReport, workspace, folder, task.id])
@@ -1617,6 +1312,11 @@ function Details({
   const nearDecision = !readOnly && isBoardDecisionPending(task) && !recovery
   const followUpActions = <nav className="wb-followups" aria-label="추가 업무">
     <button className="wb-btn wb-followup-open" type="button" disabled={busy || !files} onClick={beginFollowUp}>추가 업무 지시</button>
+    {onContinueInChat && (
+      <button className="wb-btn" type="button" disabled={busy} onClick={() => onContinueInChat(task, files?.report || diagnostic)}>
+        대화창에서 이어하기
+      </button>
+    )}
     {task.followUp && (sourceTask
       ? <button className="wb-btn" type="button" title={sourceTask.title} onClick={() => selectTask(sourceTask.id)}>원 지시 · {task.followUp.title}</button>
       : <details className="wb-followup-snapshot">
@@ -1635,11 +1335,15 @@ function Details({
     <Dialog title={task.title} close={close}>
       <div className="wb-detail-meta">
         <span className={recovery ? 'wb-needs-action' : ''}>{resultKind === 'action' && task.status === 'approved' ? '승인됨 · 실행 결과 대기' : statusLabel[task.status]}</span>
-        {task.team && <span>{task.team} 부서{teams.some(team => team.name === task.team) ? '' : ' (현재 미등록)'}</span>}
-        {task.agent && <span>{task.delegatedBy ? '부서원 ' : ''}{agentName(task)}</span>}
+        {task.skills?.map((skillName) => (
+          <span key={skillName} className="wb-skill-badge">{skillName}</span>
+        ))}
+        {task.model && <span>모델 {task.model}</span>}
+        {task.team && <span>{task.team}{teams.some(team => team.name === task.team) ? '' : ' (이전 설정)'}</span>}
+        {task.agent && <span>{agentName(task)}</span>}
         {task.due && <span>기한 {task.due}</span>}
         {boardInstructionCost(task, tasks) > 0 && <span title="SDK가 추정한 모델 사용 비용입니다. 청구 금액과 다를 수 있습니다.">
-          비용 {formatUsd(boardInstructionCost(task, tasks))}{boardRouted(task, tasks).length ? ' · 부서 포함' : boardDelegates(task, tasks).length ? ' · 부서원 포함' : ''}
+          비용 {formatUsd(boardInstructionCost(task, tasks))}
         </span>}
       </div>
       {!nearReport && !nearDecision && followUpActions}
@@ -1720,17 +1424,44 @@ function Details({
           if (busy || (retryTodo && !retryScope)) return
           void act(() => onDecision(task, retryAsReport ? 'retryReport' : 'retry', reason.trim(), retryAsReport ? boardRevision(task, files) : undefined, retryScope), true)
         }}>
-          <h3>{retryTodo ? (retryScope ? '할일을 다시 조회하세요' : '조회할 할일을 선택하세요') : canSubmit ? '지금까지의 결과를 확인하세요' : '업무를 다시 실행하세요'}</h3>
+          <h3>{retryTodo ? (retryScope ? '할일을 다시 조회하세요' : '조회할 할일을 선택하세요')
+            : (bashBlocked || toolBlocked) && blockedGrant ? (bashBlocked ? '터미널 명령 실행 승인이 필요합니다' : '외부 도구 실행 승인이 필요합니다')
+            : canSubmit ? '지금까지의 결과를 확인하세요' : '업무를 다시 실행하세요'}</h3>
           <p>{retryTodo && (toolBlocked || bashBlocked)
             ? (retryAsReport ? '이전 실행은 할일 목록 조회 단계에서 멈췄습니다.' : '할일 목록을 가져오기 전에 멈췄습니다. 다시 조회하면 이 카드에 보고서가 표시됩니다.')
             : blockReason || (task.editedNeedsRun ? '저장한 수정 내용으로 실행합니다.' :
               missingApprovalReport ? '보고서가 없어 결재를 진행할 수 없습니다.' :
               task.status === 'rejected' ? '반려 사유를 확인한 뒤 필요한 내용을 보완하세요.' :
               canSubmit ? '보고서를 읽고 결재를 요청하거나 남은 작업을 다시 실행할 수 있습니다.' : '필요한 답변이나 수정 사항을 반영해 다시 시작할 수 있습니다.')}</p>
+          {!retryTodo && (bashBlocked || toolBlocked) && blockedGrant && (
+            <code className="wb-blocked-cmd">{blockedGrant}</code>
+          )}
           {retryAsReport && <p>다시 조회한 결과는 보고서함에 도착합니다. 원본 할일 상태는 그대로 유지됩니다.</p>}
           <div className="wb-recovery-action">
             {retryTodo && <ScopeField options={scopes} value={retryScope} change={setChosenScope} />}
-            <button type="submit" className="wb-btn wb-primary" disabled={busy}>{retryTodo ? '할일 다시 조회' : '다시 실행'}</button>
+            {!retryTodo && (bashBlocked || toolBlocked) && blockedGrant && files && (
+              <button
+                type="button"
+                className="wb-btn wb-primary"
+                disabled={busy}
+                onClick={() => void act(() => onDecision(task, 'approveAction', blockedGrant, boardRevision(task, files)), true)}
+              >
+                {bashBlocked ? '이 명령 허용하고 이어서 실행' : '이 도구 허용하고 이어서 실행'}
+              </button>
+            )}
+            {!retryTodo && onContinueInChat && (
+              <button
+                type="button"
+                className="wb-btn"
+                disabled={busy}
+                onClick={() => onContinueInChat(task, files?.report || diagnostic)}
+              >
+                대화창에서 이어하기
+              </button>
+            )}
+            <button type="submit" className={!retryTodo && (bashBlocked || toolBlocked) && blockedGrant ? 'wb-btn' : 'wb-btn wb-primary'} disabled={busy}>
+              {retryTodo ? '할일 다시 조회' : '다시 실행'}
+            </button>
           </div>
           {retryScope?.kind === 'all' && <small>{allTodosNotice}</small>}
           <details><summary>{retryTodo ? '메모 추가' : '추가 답변 또는 지시 입력'}</summary>
@@ -1879,7 +1610,7 @@ function Details({
           {files.review && <><strong>현재 검토 결과</strong><p className="wb-notes">{files.review}</p></>}
           <button type="button" className="wb-btn" onClick={beginFollowUp}>이 내용을 참고해 계속 작성</button>
         </details>}
-        <InstructionForm agents={agents} teams={teams} followUp scopeOptions={scopeOptions}
+        <InstructionForm agents={agents} skills={skills} initialSkills={task.skills} followUp scopeOptions={scopeOptions}
           issue={sourceRevision && followUp.revision !== sourceRevision ? '변경된 원 지시를 확인한 뒤 등록하세요.' : undefined}
           submit={async ([draft], requestId) => {
             setBusy(true)
@@ -1896,7 +1627,7 @@ function Details({
           }} />
       </Dialog>}
       {mutation?.kind === 'update' && <Dialog title="지시 수정" close={() => { if (!busy) setMutation(null) }}>
-        <InstructionForm agents={agents} teams={teams} existing={mutation.task} scopeOptions={scopeOptions} issue={changeIssue}
+        <InstructionForm agents={agents} skills={skills} existing={mutation.task} scopeOptions={scopeOptions} issue={changeIssue}
           submit={async ([draft]) => {
             setBusy(true)
             try {
@@ -1921,14 +1652,15 @@ function Details({
 export function WorkBoard(props: Props) {
   return <BoardWorkspace key={props.workspace} {...props} />
 }
-function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bulkTeam, boundCase, onOpenFile }: Props) {
+function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, boundCase, onOpenFile, onContinueInChat }: Props) {
   const api = window.lt.workBoard
   const [data, setData] = useState<BoardSnapshot | null>(null)
   const [error, setError] = useState('')
   const [tab, setTab] = useState(view)
   const [takeover, setTakeover] = useState<string | null>(null)
   const [settings, setSettings] = useState(false)
-  const [editingTeams, setEditingTeams] = useState(false)
+  const [editingSkill, setEditingSkill] = useState<{ mode: 'create' | 'update'; file: BoardSkillFile } | null>(null)
+  const [preselectedSkills, setPreselectedSkills] = useState<string[] | undefined>(undefined)
   const [selected, setSelected] = useState<string | null>(null)
   const [filter, setFilter] = useState<number | null>(null)
   const [report, setReport] = useState('')
@@ -1991,12 +1723,15 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
     setTab(view)
     setSelected(null)
     setSettings(false)
+    if (view !== 'bulk') setPreselectedSkills(undefined)
   }, [view])
   const navigate = (next: WorkBoardView) => {
     setTab(next)
     setSelected(null)
+    if (next !== 'bulk') setPreselectedSkills(undefined)
     onView?.(next)
   }
+  const skills = data?.skills ?? []
   const ordered = [...(data?.tasks || [])].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
   const queued = ordered.filter((t) => t.status === 'queued')
   const task = ordered.find((t) => t.id === selected)
@@ -2017,7 +1752,7 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
   }
   const progressOf = (t: BoardTask) => {
     const children = isBoardDepartmentTask(t) || isBoardChiefTask(t) ? boardChildren(t, ordered) : []
-    return children.length ? `${isBoardChiefTask(t) ? '부서 업무' : '하위 업무'} ${children.filter((child) => child.status === 'done').length}/${children.length}` : undefined
+    return children.length ? `하위 업무 ${children.filter((child) => child.status === 'done').length}/${children.length}` : undefined
   }
   const card = (t: BoardTask) => (
     <TaskCard
@@ -2043,16 +1778,27 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
   const actionHost = onView && data ? document.getElementById('work-board-actions') : null
   const actions = (
     <div className="wb-actions">
-      <button disabled={!data} onClick={() => navigate('bulk')}>
-        ＋ 일괄 지시
-      </button>
-      <button disabled={!data} aria-pressed={tab === 'routines'} onClick={() => navigate(tab === 'routines' ? 'board' : 'routines')}>
-        정기 업무{data?.routines?.length ? ` (${data.routines.length})` : ''}
+      <button disabled={!data} onClick={() => { setPreselectedSkills(undefined); navigate('bulk') }}>
+        ＋ 새 업무 지시
       </button>
       <button disabled={!data || data.readOnly} onClick={() => setSettings(true)}>
         설정
       </button>
     </div>
+  )
+  const resultsSubTabs = (
+    <nav className="wb-subtabs" aria-label="결과 및 결재 보기">
+      <button type="button" aria-pressed={tab === 'reports'} onClick={() => navigate('reports')}>
+        보고서함 ({reports.length})
+        {unreadCount > 0 && <span className="wb-count">{unreadCount}</span>}
+      </button>
+      <button type="button" aria-pressed={tab === 'approvals'} onClick={() => navigate('approvals')}>
+        결재함{approvalCount > 0 ? <span className="wb-count">{approvalCount}</span> : ' (0)'}
+      </button>
+      <button type="button" aria-pressed={tab === 'daily'} onClick={() => navigate('daily')}>
+        일일 보고
+      </button>
+    </nav>
   )
   return (
     <section className="work-board" aria-label="업무 보드">
@@ -2061,13 +1807,14 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
       ) : (
         <header className="wb-toolbar">
           {!onView && (
-            <nav className="wb-tabs" aria-label="업무지시 메뉴">
+            <nav className="wb-tabs" aria-label="업무 보드 메뉴">
               {(
                 [
-                  ['board', '업무 보드'],
+                  ['board', '보드'],
                   ['reports', '보고서함'],
                   ['approvals', '결재함'],
-                  ['daily', '일일 보고']
+                  ['daily', '일일 보고'],
+                  ['routines', '정기 업무']
                 ] as const
               ).map(([key, label]) => (
                 <button key={key} aria-current={tab === key ? 'page' : undefined} onClick={() => navigate(key)}>
@@ -2095,7 +1842,7 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
         !data &&
         !error && (
           <p className="wb-status" role="status">
-            업무지시를 불러오는 중…
+            업무 보드를 불러오는 중…
           </p>
         )
       )}
@@ -2146,16 +1893,33 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
                   })}
                 </div>
               </main>
-              <Organization data={data} edit={data.readOnly ? undefined : () => setEditingTeams(true)} />
+              <SkillsPanel
+                skills={skills}
+                readOnly={!!data.readOnly}
+                onRunSkill={(skillName) => {
+                  setPreselectedSkills([skillName])
+                  setTab('bulk')
+                  setSelected(null)
+                }}
+                onCreateSkill={() => setEditingSkill({ mode: 'create', file: { name: '', description: '', body: skillTemplate } })}
+                onEditSkill={(skillName) => {
+                  void api.skillFile(workspace, skillName).then(
+                    (file) => setEditingSkill({ mode: 'update', file }),
+                    (err) => setError(errMsg(err))
+                  )
+                }}
+              />
             </div>
           )}
           {tab === 'reports' && <main className="wb-page" aria-label="보고서함">
+            {resultsSubTabs}
             <div className="wb-page-head"><h2>보고서함 · {reports.length}건</h2>{unreadCount > 0 && <span className="wb-report-unread">미확인 {unreadCount}건</span>}</div>
             {reports.map(card)}
             {!reports.length && <p className="wb-muted">아직 도착한 보고서가 없습니다.</p>}
           </main>}
           {tab === 'approvals' && (
-            <main className="wb-page">
+            <main className="wb-page" aria-label="결재함">
+              {resultsSubTabs}
               <div className="wb-page-head">
                 <h2>결재함 · {approvalCount}건</h2>
               </div>
@@ -2164,7 +1928,8 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
             </main>
           )}
           {tab === 'daily' && (
-            <main className="wb-page">
+            <main className="wb-page" aria-label="일일 보고">
+              {resultsSubTabs}
               <div className="wb-page-head">
                 <h2>일일 보고</h2>
                 <button
@@ -2203,7 +1968,7 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
           )}
           {tab === 'routines' && (
             <WorkspaceRoutinesPage
-              teams={data.teams}
+              skills={skills}
               routines={data.routines ?? []}
               readOnly={data.readOnly}
               save={async (next) => {
@@ -2213,13 +1978,14 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
             />
           )}
           {tab === 'bulk' && (
-            <Dialog title="일괄 지시" close={() => navigate('board')}>
+            <Dialog title="새 업무 지시" close={() => navigate('board')}>
               <InstructionForm
+                key={preselectedSkills?.join(',') || bulkSeed || 'new'}
                 agents={data.agents}
-                teams={data.teams}
+                skills={skills}
+                initialSkills={preselectedSkills}
                 seed={bulkSeed}
                 whole={bulkDepartment}
-                team={bulkTeam}
                 scopeOptions={scopeOptions}
                 submit={async (drafts, batchId) => {
                   await api.add(workspace, drafts, batchId)
@@ -2242,38 +2008,18 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
               />
             </Dialog>
           )}
-          {editingTeams && (
-            <TeamEditor
-              data={data}
-              close={() => setEditingTeams(false)}
-              save={async (teams) => {
-                await api.saveTeams(workspace, teams)
+          {editingSkill && (
+            <SkillEditorModal
+              mode={editingSkill.mode}
+              initial={editingSkill.file}
+              close={() => setEditingSkill(null)}
+              save={async (file, mode) => {
+                await api.saveSkillFile(workspace, file, mode)
                 await refresh()
               }}
-              saveBundle={async (bundle) => {
-                await api.saveDepartmentBundle(workspace, bundle)
+              remove={async (name) => {
+                await api.removeSkillFile(workspace, name)
                 await refresh()
-              }}
-              draftWithAi={(input) => api.draftDepartment(workspace, input)}
-              restore={async (versionId) => {
-                await api.restoreTeams(workspace, versionId)
-                await refresh()
-              }}
-              importLegacy={async () => {
-                await api.importLegacyTeams(workspace)
-                await refresh()
-              }}
-              suggest={() => api.suggestedTeams(workspace)}
-              members={{
-                read: (name) => api.agentFile(workspace, name),
-                save: async (file, mode) => {
-                  await api.saveAgentFile(workspace, file, mode)
-                  await refresh()
-                },
-                remove: async (name) => {
-                  await api.removeAgentFile(workspace, name)
-                  await refresh()
-                }
               }}
             />
           )}
@@ -2288,11 +2034,13 @@ function BoardWorkspace({ workspace, view, onView, bulkSeed, bulkDepartment, bul
               tasks={data.tasks}
               selectTask={setSelected}
               agents={data.agents}
+              skills={skills}
               teams={data.teams}
               refresh={refresh}
               manageHere={requestTakeover}
               close={() => setSelected(null)}
               onOpenFile={onOpenFile}
+              onContinueInChat={onContinueInChat}
               onDecision={async (t, action, reason, revision, todoScope) => {
                 await api.decide(workspace, t.id, action, reason, revision, todoScope)
                 await refresh()

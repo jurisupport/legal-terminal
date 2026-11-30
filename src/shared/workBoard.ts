@@ -30,10 +30,14 @@ export interface BoardDraft {
   todoScope?: BoardTodoScope
   title: string
   body: string
+  /** Skill names (e.g. 'court-doc-format', 'lbox-search', 'korean-law') explicitly highlighted for this task. */
+  skills?: string[]
+  /** Preferred model for this task ('opus' | 'sonnet' | 'haiku'). */
+  model?: string
   agent?: string
-  /** A department instruction. Its head splits the work into member sub-cards and combines their reports. */
+  /** Legacy department instruction (kept for backward compatibility with existing board cards). */
   team?: string
-  /** Left to the chief of staff, who picks the departments, orders them and combines their reports. */
+  /** Legacy chief-of-staff routing (kept for backward compatibility). */
   chief?: true
   due?: string
   review_agent?: string
@@ -151,7 +155,9 @@ export interface BoardRoutine {
 /** A workspace-scoped scheduled instruction managed inside a specific WorkBoard. */
 export interface BoardWorkspaceRoutine {
   id: string
-  team: string
+  team?: string
+  skills?: string[]
+  model?: string
   title: string
   body: string
   time: string
@@ -228,6 +234,20 @@ export function boardRoutineDue(routine: Pick<BoardRoutine, 'time' | 'days'>, la
 export interface BoardAgent { name: string; description: string }
 /** One of the lawyer's own specialist files as the department screen edits it. */
 export interface BoardAgentFile { name: string; description: string; prompt: string; model?: string }
+/** A Claude Code skill (~/.claude/skills/<name>/SKILL.md or an enabled plugin skill) available on the workspace's host. */
+export interface BoardSkill {
+  name: string
+  description: string
+  source: 'user' | 'plugin'
+  pluginName?: string
+  editable: boolean
+}
+/** Editable contents of a user skill (~/.claude/skills/<name>/SKILL.md). */
+export interface BoardSkillFile {
+  name: string
+  description: string
+  body: string
+}
 /** A saved version of the office departments, newest first. */
 export interface BoardTeamVersion { id: string; at: string; teams: number }
 export interface BoardDepartments {
@@ -253,13 +273,19 @@ export interface BoardSnapshot {
   departments?: BoardDepartments
   /** Workspace-scoped scheduled routines (separated from office-wide department definitions). */
   routines?: BoardWorkspaceRoutine[]
+  /** Installed Claude skills available on this workspace's host (local or SSH). */
+  skills?: BoardSkill[]
   agents: BoardAgent[]
   folder: string
 }
-export type BoardDecision = 'acknowledge' | 'allowTodoRead' | 'retryReport' | 'approve' | 'reject' | 'revise' | 'retry' | 'complete' | 'submit'
+export type BoardDecision = 'acknowledge' | 'allowTodoRead' | 'approveAction' | 'retryReport' | 'approve' | 'reject' | 'revise' | 'retry' | 'complete' | 'submit'
 export interface BoardApi {
   open(workspace: string, folder?: string): Promise<BoardSnapshot>
   snapshot(workspace: string): Promise<BoardSnapshot>
+  skills(workspace: string): Promise<BoardSkill[]>
+  skillFile(workspace: string, name: string): Promise<BoardSkillFile>
+  saveSkillFile(workspace: string, file: BoardSkillFile, mode: 'create' | 'update'): Promise<void>
+  removeSkillFile(workspace: string, name: string): Promise<void>
   takeOwnership(workspace: string, expectedOwner: string): Promise<void>
   updateTask(workspace: string, id: string, draft: BoardDraft, revision: string): Promise<void>
   removeTask(workspace: string, id: string, revision: string): Promise<void>
