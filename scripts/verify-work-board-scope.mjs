@@ -53,6 +53,17 @@ assert.deepEqual(boardDocumentPaths(documents, 'ssh://office/case'), [
   '서면/의견서 (최종).pdf', '서면/답변서.docx', '서면/답변 초안.hwpx', '초안.html', '_업무산출물/원문.md'
 ].map(name => 'ssh://office/case/' + name))
 assert.deepEqual(boardDocumentPaths('산출물 · c:\\Cases\\A\\의견서.pdf', 'C:\\Cases\\A'), ['C:/Cases/A/의견서.pdf'])
+// Phantom unprefixed/bare duplicates are collapsed when the real _업무산출물/<taskId>-<name> output exists.
+const dedupReport = [
+  '## 산출물',
+  '- `_업무산출물/쥬리서포트_할일정리_20261130.md`',
+  '- `20261130-9ba4b5e7-5b08-4ece-ad92-af8aa921e6c0-쥬리서포트_할일정리_20261130.md`',
+  '산출물 · _업무산출물/20261130-9ba4b5e7-5b08-4ece-ad92-af8aa921e6c0-쥬리서포트_할일정리_20261130.md'
+].join('\n')
+assert.deepEqual(
+  boardDocumentPaths(dedupReport, 'ssh://office/case'),
+  ['ssh://office/case/_업무산출물/20261130-9ba4b5e7-5b08-4ece-ad92-af8aa921e6c0-쥬리서포트_할일정리_20261130.md']
+)
 
 const at = '2026-11-24T12:30:00Z'
 const reads = ['_업무산출물/안내.html','참고 자료/원본.md','ssh://office/case/참고 자료/원본.md',
@@ -88,7 +99,9 @@ assert.deepEqual(await boardTodoCaseIds('/cases/a/'), ['localA'])
 assert.deepEqual(await boardTodoCaseIds('ssh://office/cases/a', ['ssh://office/alias/a']), ['caseA','second'])
 assert.deepEqual(await boardTodoCaseIds('/cases/a/child'), [])
 await verifyBoardTodoScope('/cases/a', {kind:'case',caseId:'localA'})
-await assert.rejects(verifyBoardTodoScope('/cases/a', {kind:'all'}))
+// Explicit all-todos lookup is allowed even when the board folder is paired with a case (unless requireMapped is true).
+assert.equal(await verifyBoardTodoScope('/cases/a', {kind:'all'}), true)
+await assert.rejects(verifyBoardTodoScope('/cases/a', {kind:'all'}, [], true))
 await assert.rejects(verifyBoardTodoScope('ssh://office/cases/a', {kind:'case',caseId:'localA'}))
 await assert.rejects(verifyBoardTodoScope('/unbound', {kind:'case',caseId:' '}))
 await assert.rejects(verifyBoardTodoScope('/unbound', {kind:'all',caseId:'localA'}))

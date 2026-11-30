@@ -87,6 +87,13 @@ export type BoardDepartmentToolKey = typeof boardDepartmentTools[number]['key']
 /** 'single': runs directly as one department agent (default). 'team': head splits work into member specialists. */
 export type BoardDepartmentMode = 'single' | 'team'
 /**
+ * Simplified 2-mode department execution permission:
+ * - 'auto' (default): reads, MCP lookups (korean-law/JuriSupport/lbox/legal-books), and drafting run freely;
+ *   only destructive/external-write actions require approval.
+ * - 'readonly': read-only lookups and new drafts in _업무산출물 only; no shell or mutating external tools.
+ */
+export type BoardDepartmentPermission = 'auto' | 'readonly'
+/**
  * An office-wide department. Used both as a WorkBoard execution unit and an AgentPanel work preset.
  * `rules` is applied to the department itself (and prepended to members in team mode).
  */
@@ -96,6 +103,8 @@ export interface BoardTeam {
   agents: string[]
   /** Execution mode. Defaults to 'team' when legacy agents exist, otherwise 'single'. */
   mode?: BoardDepartmentMode
+  /** Simplified permission mode. Defaults to 'auto' when omitted. */
+  permission?: BoardDepartmentPermission
   /** Preferred model for single-mode execution (e.g. 'opus' | 'sonnet' | 'haiku'). */
   defaultModel?: string
   description?: string
@@ -113,6 +122,20 @@ export interface BoardTeam {
 export function effectiveDepartmentMode(team: Pick<BoardTeam, 'mode' | 'agents'>): BoardDepartmentMode {
   if (team.mode === 'single' || team.mode === 'team') return team.mode
   return team.agents.length > 0 ? 'team' : 'single'
+}
+export function effectiveDepartmentPermission(team?: Pick<BoardTeam, 'permission'>): BoardDepartmentPermission {
+  return team?.permission === 'readonly' ? 'readonly' : 'auto'
+}
+/** Resolves effective permission for a tool key: read-only tools are enabled by default; legacy explicit overrides win. */
+export function departmentAllowsTool(
+  team: Pick<BoardTeam, 'permission' | 'tools'> | undefined,
+  key: BoardDepartmentToolKey
+): BoardToolLevel {
+  const explicit = team?.tools?.[key]
+  if (explicit === 'allow' || explicit === 'ask' || explicit === 'off') return explicit
+  const spec = boardDepartmentTools.find((candidate) => candidate.key === key)
+  if (spec?.readOnly) return 'allow'
+  return effectiveDepartmentPermission(team) === 'readonly' ? 'off' : 'ask'
 }
 /** A scheduled department instruction, created as a card at `time` (Korea time) on the board for `workspace`. */
 export interface BoardRoutine {
@@ -159,6 +182,7 @@ export interface DepartmentDraftResult {
     rules: string
     leadGuide?: string
     mode: BoardDepartmentMode
+    permission?: BoardDepartmentPermission
     defaultModel?: string
     tools: Partial<Record<BoardDepartmentToolKey, BoardToolLevel>>
     warnInstructionUsd?: number

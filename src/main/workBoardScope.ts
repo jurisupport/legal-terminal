@@ -35,7 +35,11 @@ export async function verifyBoardTodoScope(workspace: string, scope: BoardTodoSc
     scope?.kind === 'case' && typeof scope.caseId === 'string' && !!scope.caseId && scope.caseId === scope.caseId.trim()
   if (!valid) throw Error('할일 조회 범위를 선택해 주세요.')
   const cases = await boardTodoCaseIds(workspace, aliases)
-  if ((requireMapped || cases.length > 0) && (scope.kind !== 'case' || !cases.includes(scope.caseId))) {
+  if (scope.kind === 'all') {
+    if (requireMapped) throw Error('작업 폴더에 연결된 사건이 변경되었습니다. 조회할 사건을 다시 확인해 주세요.')
+    return cases.length > 0
+  }
+  if ((requireMapped || cases.length > 0) && !cases.includes(scope.caseId)) {
     throw Error('작업 폴더에 연결된 사건이 변경되었습니다. 조회할 사건을 다시 확인해 주세요.')
   }
   return cases.length > 0

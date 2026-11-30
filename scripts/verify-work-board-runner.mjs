@@ -124,21 +124,21 @@ try {
     instruction:'## 목표\n사건 경과표\n\n## 참고 자료\n- 기록/소장.pdf\n\n## 범위\n기록을 시간순으로 정리\n\n## 산출물 형식\n표'}])
   assert.ok(observedTools?.includes('mcp__board__assign_members'))
   assert.ok(progress.some(message=>message.startsWith('부서장 배분 · fixture 사실관계 정리')))
-  // A member works under its department's rules; a tool the department keeps off is refused without an approval request.
+  // A member works under its department's rules; in readonly mode Bash is refused without an approval request.
   toolCalled=false; scenario='command'
   const member = await runBoardAgent({task:{id:'member',cwd:directory,agent:'member',delegatedBy:'dept'},phase:'work',prompt:'하위 업무',
-    department:{team:'송무팀',role:'member',rules:'DEPARTMENT_RULES_MARKER',tools:{}},approvedTools:[],signal:AbortSignal.timeout(30000),policyDir:directory,onProgress:message=>progress.push(message)})
+    department:{team:'송무팀',role:'member',permission:'readonly',rules:'DEPARTMENT_RULES_MARKER'},approvedTools:[],signal:AbortSignal.timeout(30000),policyDir:directory,onProgress:message=>progress.push(message)})
   assert.equal(member.blocked,undefined)
   assert.match(member.text,/검수 완료/)
   assert.ok(progress.includes('부서 도구 권한 없음 · Bash'))
-  assert.match(toolResult,/부서에는 이 도구\(Bash\)를 쓸 권한이 없습니다/)
+  assert.match(toolResult,/읽기 · 초안만.*Bash/)
   assert.match(observedSystem,/DEPARTMENT_RULES_MARKER[\s\S]*MEMBER_AGENT_MARKER/)
   assert.match(observedModel,/haiku/)
   assert.ok(member.costUsd > 0, 'session cost is reported')
-  // A department that asks first still sends the command to the approval inbox.
+  // A department in default autonomous mode sends external/shell commands to the approval inbox.
   toolCalled=false
   const asking = await runBoardAgent({task:{id:'member2',cwd:directory,agent:'member',delegatedBy:'dept'},phase:'work',prompt:'하위 업무',
-    department:{team:'송무팀',role:'member',tools:{bash:'ask'}},approvedTools:[],signal:AbortSignal.timeout(30000),policyDir:directory,onProgress:message=>progress.push(message)})
+    department:{team:'송무팀',role:'member'},approvedTools:[],signal:AbortSignal.timeout(30000),policyDir:directory,onProgress:message=>progress.push(message)})
   assert.equal(asking.blocked,true)
   assert.match(asking.text,/결재 필요[\s\S]*Bash\(echo approved\)/)
   // The chief of staff routes to departments in order with the same instruction form.
@@ -170,17 +170,17 @@ try {
     assert.deepEqual(research.map(([url,body]) => [url, body.query ?? body.queries]), [['/search','소멸시효'],['/search',['소멸시효 중단']]])
     assert.match(toolResult, /2020다1/)
     assert.ok(observedTools.includes('mcp__research__legal_books_search') && observedTools.includes('mcp__research__lbox_fetch'))
-    // Without the department's permission the tools are not offered at all.
+    // Read-only research tools are enabled by default for departments; explicit 'off' disables them.
     toolCalled=false; scenario='report'
     await runBoardAgent({task:{id:'plain',cwd:directory,agent:'fixture',delegatedBy:'dept'},phase:'work',prompt:'조사',
-      department:{team:'조사부',role:'member',tools:{}},approvedTools:[],signal:AbortSignal.timeout(30000),policyDir:directory,onProgress:()=>{}})
+      department:{team:'조사부',role:'member',tools:{'legal-books':'off',lbox:'off'}},approvedTools:[],signal:AbortSignal.timeout(30000),policyDir:directory,onProgress:()=>{}})
     assert.equal(observedTools.some(name => name.startsWith('mcp__research__')), false)
   } finally { services.close(); delete process.env.LEGAL_BOOKS_URL; delete process.env.LBOX_SERVER_URL }
 
   // A session past the department's stop line ends as a review item, not a failure.
   toolCalled=false; scenario='command'
   const stopped = await runBoardAgent({task:{id:'budget',cwd:directory,agent:'member',delegatedBy:'dept'},phase:'work',prompt:'하위 업무',budgetUsd:0.0000001,
-    department:{team:'송무팀',role:'member',tools:{}},approvedTools:[],signal:AbortSignal.timeout(30000),policyDir:directory,onProgress:message=>progress.push(message)})
+    department:{team:'송무팀',role:'member',permission:'readonly'},approvedTools:[],signal:AbortSignal.timeout(30000),policyDir:directory,onProgress:message=>progress.push(message)})
   assert.equal(stopped.blocked,true)
   assert.match(stopped.text,/비용 정지선 도달/)
   assert.ok(stopped.costUsd > 0)

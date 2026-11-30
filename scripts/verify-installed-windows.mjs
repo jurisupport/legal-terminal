@@ -60,7 +60,7 @@ try {
     throw Error(`Timed out: ${label}\n${output}`)
   }
   const port = await wait(async () => {
-    try { return Number((await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]) } catch (error) { if (error.code !== 'ENOENT') throw error }
+    try { return Number((await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]) } catch (error) { if (error.code !== 'ENOENT' && error.code !== 'EBUSY' && error.code !== 'EPERM') throw error }
   }, 'isolated Chromium debugging port')
   const page = await wait(async () => {
     const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()

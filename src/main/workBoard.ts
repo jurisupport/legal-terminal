@@ -3,7 +3,7 @@ import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs
 import { join, resolve, sep } from 'node:path'
 import { dump, JSON_SCHEMA, load } from 'js-yaml'
 import type { BoardAgent, BoardDecision, BoardDepartments, BoardDraft, BoardSettings, BoardSnapshot, BoardTask, BoardTeam, BoardTodoScope, BoardWorkspaceRoutine, DepartmentBundleSave } from '../shared/workBoard'
-import { boardDelegates, boardRoutineDue, boardRouted, isBoardChiefTask, boardInstructionCost, formatUsd, isBoardDepartmentTask, boardDocumentPaths, boardFollowUpContext, boardFollowUpRevision, boardReferencePaths, boardMutationIssue, boardReportAvailable, boardRequestsTodoRead, boardResultKind, boardRevision, canRetryAsReport, isBoardReport, isBoardDecisionPending, isBoardDocumentPath, isBoardTodoReview, isBoardWorkLogReview } from '../shared/workBoard'
+import { boardDelegates, boardRoutineDue, boardRouted, isBoardChiefTask, boardInstructionCost, formatUsd, isBoardDepartmentTask, boardDocumentPaths, boardFollowUpContext, boardFollowUpRevision, boardReferencePaths, boardMutationIssue, boardReportAvailable, boardRequestsTodoRead, boardResultKind, boardRevision, canRetryAsReport, isBoardReport, isBoardDecisionPending, isBoardDocumentPath, isBoardTodoReview, isBoardWorkLogReview, requestsCurrentBoardCase } from '../shared/workBoard'
 import { workspaceDocumentPath } from '../shared/workBoardDocuments'
 import { kstDateKey } from '../shared/todoSummary'
 import { WorkBoardStore, followUpSnapshot, maxCardSessions, unreadReportReceipt } from './workBoardStore'
@@ -1164,12 +1164,20 @@ export class WorkBoard {
         departmentContext = {
           team: team.name,
           role: 'single',
+          ...(team.permission ? { permission: team.permission } : {}),
           rules: team.rules,
           ...(team.defaultModel ? { defaultModel: team.defaultModel } : {}),
           tools: team.tools
         }
       } else {
-        departmentContext = { team: team.name, role: 'head', rules: team.rules, leadGuide: team.leadGuide, tools: team.tools }
+        departmentContext = {
+          team: team.name,
+          role: 'head',
+          ...(team.permission ? { permission: team.permission } : {}),
+          rules: team.rules,
+          leadGuide: team.leadGuide,
+          tools: team.tools
+        }
         delegates = boardDelegates(task, this.tasks)
         if (delegates.length && !task.log.some(entry => entry.text.startsWith('부서 배분 · '))) {
           // Sub-cards were saved but the head's state was not, e.g. the app closed in between.
@@ -1231,7 +1239,13 @@ export class WorkBoard {
     if (phase !== 'execute' && task.delegatedBy) {
       const head = this.tasks.find(candidate => candidate.id === task.delegatedBy)
       const team = head && this.teams.find(candidate => candidate.name === head.team)
-      if (team) departmentContext = { team: team.name, role: 'member', rules: team.rules, tools: team.tools }
+      if (team) departmentContext = {
+        team: team.name,
+        role: 'member',
+        ...(team.permission ? { permission: team.permission } : {}),
+        rules: team.rules,
+        tools: team.tools
+      }
     }
     if (phase === 'execute') {
       const parent = this.tasks.find(t => t.id === task.parentId && t.status === 'approved')
@@ -1319,13 +1333,34 @@ export class WorkBoard {
           if (mcpTodo) mcpSnapshot = report
           return report
         }) : undefined
+        const autoDepartmentMcpTodos =
+          phase === 'work' && !mcpTodo && !nativeTodo && !!departmentContext
+            ? () => this.runOwned(controller.signal, async () => {
+                if (mcpSnapshot !== undefined) return mcpSnapshot
+                const account = await getBoardTodoAccount()
+                if (!account) throw new Error('JuriSupport에 로그인되어 있지 않습니다. 설정에서 연결을 확인해 주세요.')
+                const scopeMod = await import('./workBoardScope').catch(() => undefined)
+                const pairedCases = scopeMod?.boardTodoCaseIds
+                  ? await scopeMod.boardTodoCaseIds(this.workspace, this.workspaceAliases()).catch(() => [])
+                  : []
+                const scope: BoardTodoScope =
+                  requestsCurrentBoardCase(task.body) && pairedCases.length === 1
+                    ? { kind: 'case', caseId: pairedCases[0] }
+                    : { kind: 'all' }
+                const report = await readBoardMcpTodos(scope, account)
+                controller.signal.throwIfAborted()
+                mcpSnapshot = report
+                return report
+              })
+            : undefined
         let result = await runBoardAgent({
           task, phase, prompt, approvedTools, delegation, routing, budgetUsd, department: departmentContext,
           resume: phase === 'execute' || mcpTodo || department || chief ? undefined : task.sessionId,
           signal: controller.signal, onProgress, policyDir: this.privatePath,
           withOwnership: operation => this.runOwned(controller.signal, operation),
           readTodos: nativeTodo ? readScopedTodos : undefined,
-          readMcpTodos: mcpTodo ? readScopedTodos : undefined
+          readMcpTodos: mcpTodo ? readScopedTodos : autoDepartmentMcpTodos,
+          requireTodoLookup: mcpTodo
         })
         await this.runOwned(controller.signal, async () => {
           const current = mcpTodo ? await this.store.readTask(task.id) : structuredClone(this.find(task.id))

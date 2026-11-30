@@ -443,7 +443,7 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
     assert.equal(await evaluate("document.querySelector('.wb-dialog .wb-primary').disabled"), false, 'no department needs choosing')
     assert.equal(await evaluate("[...document.querySelectorAll('.wb-draft label')].find(el=>el.textContent.trim().startsWith('담당')).querySelector('select').value"), 'chief')
     assert.deepEqual(JSON.parse(await evaluate("JSON.stringify([...[...document.querySelectorAll('.wb-draft label')].find(el=>el.textContent.trim().startsWith('담당')).querySelector('select').options].map(o=>o.value).filter(v=>v==='chief'||v.startsWith('team:')))")),
-      ['chief', 'team:송무팀'])
+      ['team:송무팀', 'chief'])
     await click('.wb-dialog button', '닫기')
     await evaluate("document.querySelector('.work-board-window button[aria-label=\"작업 공간으로 돌아가기\"]').click()")
     await click('.agent-composer button', '일괄 지시')

@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   boardDepartmentTools,
+  departmentAllowsTool,
   descriptionsOverlap,
   effectiveDepartmentMode,
+  effectiveDepartmentPermission,
   formatUsd,
   type BoardAgentFile,
   type BoardDepartmentMode,
+  type BoardDepartmentPermission,
   type BoardDepartmentToolKey,
   type BoardTeam,
   type BoardToolLevel,
@@ -370,7 +373,7 @@ export default function DepartmentsView({
                   전문가 분업 {currentMode === 'team' ? `(${current.agents.length})` : ''}
                 </button>
                 <button type="button" role="tab" aria-selected={tab === 'tools'} className={`dept-tab${tab === 'tools' ? ' active' : ''}`} onClick={() => setTab('tools')}>
-                  도구 · 예산
+                  권한 · 예산
                 </button>
                 <button type="button" role="tab" aria-selected={tab === 'history'} className={`dept-tab${tab === 'history' ? ' active' : ''}`} onClick={() => setTab('history')}>
                   변경 이력 ({snap?.departments.history.length ?? 0})
@@ -681,28 +684,70 @@ export default function DepartmentsView({
               {tab === 'tools' && (
                 <section className="dept-section">
                   <div className="dept-field">
-                    <span>도구 권한 <small>읽기 전용 조회 도구는 일반 대화와 업무 보드에서 결재 없이 바로 사용할 수 있습니다.</small></span>
-                    {boardDepartmentTools.map((tool) => (
-                      <div className="dept-tool-row" key={tool.key}>
-                        <span>{tool.label}</span>
-                        <select
-                          aria-label={`${tool.label} 권한`}
-                          value={current.tools?.[tool.key] ?? 'off'}
-                          onChange={(e) => {
-                            const nextTools: Partial<Record<BoardDepartmentToolKey, BoardToolLevel>> = { ...current.tools }
-                            const val = e.target.value as BoardToolLevel
-                            if (val === 'off') delete nextTools[tool.key]
-                            else nextTools[tool.key] = val
-                            updateRow(selectedIndex, { tools: Object.keys(nextTools).length ? nextTools : undefined })
-                          }}
-                        >
-                          {(tool.readOnly ? (['allow', 'off'] as const) : (['ask', 'off'] as const)).map((level) => (
-                            <option key={level} value={level}>{TOOL_LEVEL_LABEL[level]}</option>
-                          ))}
-                        </select>
-                      </div>
-                    ))}
+                    <span>
+                      실행 권한
+                      <small>설치된 법률·업무 조회 도구(korean-law, JuriSupport, lbox, legal-books 등)는 별도 설정 없이 기본으로 사용할 수 있습니다.</small>
+                    </span>
+                    <div className="dept-mode-group" role="radiogroup" aria-label="부서 실행 권한">
+                      {([
+                        [
+                          'auto',
+                          '자율 수행 (기본)',
+                          '일반 대화창과 동일하게 법령·판례·할일 조회와 문서 작성을 막힘없이 수행합니다. 외부 발송·삭제 같은 위험 작업만 결재함으로 넘깁니다.'
+                        ],
+                        [
+                          'readonly',
+                          '읽기 · 초안만',
+                          '기존 파일 수정이나 외부 명령 실행 없이 자료 조회·분석과 새 초안(_업무산출물) 작성만 수행합니다.'
+                        ]
+                      ] as [BoardDepartmentPermission, string, string][]).map(([perm, title, desc]) => {
+                        const active = effectiveDepartmentPermission(current) === perm
+                        return (
+                          <button
+                            key={perm}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            className={`dept-mode-card${active ? ' active' : ''}`}
+                            onClick={() => updateRow(selectedIndex, { permission: perm === 'auto' ? undefined : 'readonly' })}
+                          >
+                            <strong>{title}</strong>
+                            <span>{desc}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
                   </div>
+
+                  <details className="dept-advanced-details">
+                    <summary style={{ cursor: 'pointer', color: 'var(--fg-muted)', fontSize: 12 }}>
+                      고급: 개별 도구 예외 설정 (보통 변경하지 않아도 됩니다)
+                    </summary>
+                    <div className="dept-field" style={{ marginTop: 10 }}>
+                      {boardDepartmentTools.map((tool) => {
+                        const effective = departmentAllowsTool(current, tool.key)
+                        return (
+                          <div className="dept-tool-row" key={tool.key}>
+                            <span>{tool.label}</span>
+                            <select
+                              aria-label={`${tool.label} 권한`}
+                              value={effective}
+                              onChange={(e) => {
+                                const nextTools: Partial<Record<BoardDepartmentToolKey, BoardToolLevel>> = { ...current.tools }
+                                const val = e.target.value as BoardToolLevel
+                                nextTools[tool.key] = val
+                                updateRow(selectedIndex, { tools: nextTools })
+                              }}
+                            >
+                              {(tool.readOnly ? (['allow', 'off'] as const) : (['ask', 'off'] as const)).map((level) => (
+                                <option key={level} value={level}>{TOOL_LEVEL_LABEL[level]}</option>
+                              ))}
+                            </select>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </details>
 
                   <div className="dept-grid">
                     <label className="dept-field">

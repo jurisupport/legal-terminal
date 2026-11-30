@@ -1,10 +1,7 @@
 import { useState } from 'react'
 import {
-  boardDepartmentTools,
   type BoardDepartmentMode,
-  type BoardDepartmentToolKey,
   type BoardTeam,
-  type BoardToolLevel,
   type DepartmentBundleSave,
   type DepartmentDraftInput,
   type DepartmentDraftMember,
@@ -41,12 +38,6 @@ const QUICK_GOALS: { label: string; goal: string }[] = [
     goal: '사무실 내부 업무 지시 정리, 주간·일일 업무일지 취합, 기한 임박 일정과 의사결정 안건을 우선 보고하는 사무실 운영 부서'
   }
 ]
-
-const TOOL_LEVEL_LABEL: Record<BoardToolLevel, string> = {
-  allow: '자동 허용 (읽기 전용)',
-  ask: '사용 시 결재 요청',
-  off: '사용 안 함'
-}
 
 interface DepartmentWizardProps {
   existingTeams: BoardTeam[]
@@ -132,6 +123,7 @@ export default function DepartmentWizard({
         name: trimmedName,
         color: draft.color,
         mode: draft.mode,
+        ...(draft.permission === 'readonly' ? { permission: 'readonly' } : {}),
         ...(draft.defaultModel ? { defaultModel: draft.defaultModel } : {}),
         description: draft.description.trim() || undefined,
         rules: draft.rules.trim() || undefined,
@@ -317,27 +309,28 @@ export default function DepartmentWizard({
             </label>
 
             <div className="dept-field dept-wide">
-              <span>도구 권한 <small>읽기 전용 조회 도구만 결재 없이 자동 허용할 수 있습니다.</small></span>
-              {boardDepartmentTools.map((tool) => (
-                <div className="dept-tool-row" key={tool.key}>
-                  <span>{tool.label}</span>
-                  <select
-                    aria-label={`${tool.label} 권한`}
-                    value={result.draft.tools[tool.key] ?? 'off'}
-                    onChange={(e) => {
-                      const nextTools: Partial<Record<BoardDepartmentToolKey, BoardToolLevel>> = { ...result.draft.tools }
-                      const val = e.target.value as BoardToolLevel
-                      if (val === 'off') delete nextTools[tool.key]
-                      else nextTools[tool.key] = val
-                      updateDraft({ tools: nextTools })
-                    }}
-                  >
-                    {(tool.readOnly ? (['allow', 'off'] as const) : (['ask', 'off'] as const)).map((level) => (
-                      <option key={level} value={level}>{TOOL_LEVEL_LABEL[level]}</option>
-                    ))}
-                  </select>
-                </div>
-              ))}
+              <span>실행 권한 <small>korean-law · JuriSupport · lbox · legal-books 조회는 기본으로 열려 있습니다.</small></span>
+              <div className="dept-mode-group" role="radiogroup" aria-label="부서 실행 권한">
+                {([
+                  ['auto', '자율 수행 (기본)', '조회·검색·초안 작성을 막힘없이 수행하고 외부 발송·삭제만 결재함으로 넘깁니다.'],
+                  ['readonly', '읽기 · 초안만', '기존 파일 수정이나 외부 명령 없이 조회·분석과 새 초안 작성만 수행합니다.']
+                ] as const).map(([perm, title, desc]) => {
+                  const active = (result.draft.permission ?? 'auto') === perm
+                  return (
+                    <button
+                      key={perm}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={`dept-mode-card${active ? ' active' : ''}`}
+                      onClick={() => updateDraft({ permission: perm })}
+                    >
+                      <strong>{title}</strong>
+                      <span>{desc}</span>
+                    </button>
+                  )
+                })}
+              </div>
             </div>
           </div>
 

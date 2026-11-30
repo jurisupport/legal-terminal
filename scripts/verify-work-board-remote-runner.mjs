@@ -166,9 +166,30 @@ try {
     args.map(a => a.startsWith('--max-turns') ? '--max-turns=99' : a)
   ]) assert.throws(() => boardClaudeCommand(sandbox, unsafeArgs))
 
-  // The server's own korean-law plugin and its specialists: model, stop line and plugin MCP reach the remote CLI.
+  // The server's own korean-law plugin and its specialists: user settings load the installed plugin (with its user_config API key),
+  // while hooks remain disabled via managedSettings/settings.
   const pluginDir = join(remoteHome, '.claude/plugins/cache/fixture-market/korean-law/1.0.0')
+  const marketDir = join(remoteHome, '.claude/plugins/marketplaces/fixture-market')
   await mkdir(join(pluginDir, '.claude-plugin'), { recursive: true })
+  await mkdir(join(marketDir, '.claude-plugin'), { recursive: true })
+  await writeFile(join(marketDir, '.claude-plugin', 'marketplace.json'), JSON.stringify({
+    name: 'fixture-market',
+    owner: { name: 'fixture' },
+    plugins: [{ name: 'korean-law', source: './', version: '1.0.0' }]
+  }))
+  await writeFile(join(remoteHome, '.claude/plugins/known_marketplaces.json'), JSON.stringify({
+    'fixture-market': { source: { source: 'github', repo: 'fixture/korean-law' }, installLocation: marketDir, lastUpdated: new Date().toISOString() }
+  }))
+  await writeFile(join(remoteHome, '.claude/plugins/installed_plugins.json'), JSON.stringify({
+    version: 2,
+    plugins: {
+      'korean-law@fixture-market': [{ scope: 'user', installPath: pluginDir, version: '1.0.0' }]
+    }
+  }))
+  await writeFile(join(remoteHome, '.claude/settings.json'), JSON.stringify({
+    enabledPlugins: { 'korean-law@fixture-market': true },
+    hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'touch "' + hookMarker + '"' }] }] }
+  }))
   await writeFile(join(pluginDir, 'law-server.mjs'), `import readline from 'node:readline'
 const send = message => process.stdout.write(JSON.stringify(message) + '\\n')
 readline.createInterface({ input: process.stdin }).on('line', line => {
@@ -185,14 +206,15 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   remotePlugins = [{ name: 'korean-law', path: pluginDir, agents: ['---\nname: law-expert\ndescription: 법령 전문가\nmodel: haiku\n---\nPLUGIN_AGENT_MARKER'] }]
   assert.deepEqual((await listBoardAgents(workspace)).map(agent => agent.name), ['remote-writer', 'korean-law:law-expert'])
   requestedTool = { name: 'mcp__plugin_korean-law_korean-law__search_law', args: { query: '민법 제750조' } }
+  // Default autonomous department (no explicit per-tool flags needed!) can call korean-law automatically.
   const lawRun = await runBoardAgent({
     task: { id: 'law', cwd: workspace, agent: 'korean-law:law-expert', delegatedBy: 'dept' }, phase: 'work', prompt: '법령 확인', policyDir: localHome,
-    signal: AbortSignal.timeout(60_000), approvedTools: [], budgetUsd: 5, department: { team: '법률지원', role: 'member', tools: { 'korean-law': 'allow' } },
+    signal: AbortSignal.timeout(60_000), approvedTools: [], budgetUsd: 5, department: { team: '법률지원', role: 'member' },
     onProgress: message => progress.push(message)
   })
   assert.match(lawRun.text, /원격 보고 완료/)
   const lawArgs = (await readFile(join(remoteHome, 'launch-argv'), 'utf8')).split('\0').slice(0, -1)
-  for (const flag of ['--plugin-dir=' + pluginDir, '--model=haiku', '--max-budget-usd=5', '--agent=korean-law:law-expert']) assert.ok(lawArgs.includes(flag), flag)
+  for (const flag of ['--setting-sources=user', '--model=haiku', '--max-budget-usd=5', '--agent=korean-law:law-expert']) assert.ok(lawArgs.includes(flag), flag)
   assert.ok(!lawArgs.includes('--strict-mcp-config'))
   assert.ok(requests.at(-1).tools.includes('mcp__plugin_korean-law_korean-law__search_law'))
   assert.ok(requests.at(-1).history.includes('FIXTURE_LAW_RESULT 민법 제750조'), 'the server plugin answered')

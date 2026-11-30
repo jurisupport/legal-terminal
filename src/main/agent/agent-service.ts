@@ -2953,9 +2953,9 @@ function isDepartmentReadOnlyToolAllowed(
   toolName: string
 ): boolean {
   if (!tools) return false
-  if (tools['korean-law'] === 'allow' && /^mcp__(?:plugin_)?korean[-_]law__/i.test(toolName)) return true
-  if (tools['legal-books'] === 'allow' && /^(?:mcp__[^_]+__)?legal_books_search$/i.test(toolName)) return true
-  if (tools.lbox === 'allow' && /^(?:mcp__[^_]+__)?lbox_(?:search|fetch)$/i.test(toolName)) return true
+  if ((tools['korean-law'] ?? 'allow') === 'allow' && /^mcp__(?:plugin_korean[-_]law_)?korean[-_]law__/i.test(toolName)) return true
+  if ((tools['legal-books'] ?? 'allow') === 'allow' && /^(?:mcp__[^_]+__)?legal_books_search$/i.test(toolName)) return true
+  if ((tools.lbox ?? 'allow') === 'allow' && /^(?:mcp__[^_]+__)?lbox_(?:search|fetch)$/i.test(toolName)) return true
   return false
 }
 
@@ -2973,21 +2973,30 @@ async function resolveActiveSessionDepartment(session: AgentSession): Promise<Ca
 async function activeSessionDepartmentContext(session: AgentSession): Promise<{ prompt?: string; tools?: CachedDepartmentTeam['tools'] }> {
   const team = await resolveActiveSessionDepartment(session)
   if (!team) return {}
-  const { boardDepartmentTools } = await import('../../shared/workBoard')
+  const { boardDepartmentTools, departmentAllowsTool, effectiveDepartmentPermission } = await import('../../shared/workBoard')
+  const permission = effectiveDepartmentPermission(team)
+  const effectiveTools: NonNullable<CachedDepartmentTeam['tools']> = {
+    'korean-law': departmentAllowsTool(team, 'korean-law'),
+    'legal-books': departmentAllowsTool(team, 'legal-books'),
+    lbox: departmentAllowsTool(team, 'lbox')
+  }
   const allowedReadTools = boardDepartmentTools
-    .filter((tool) => tool.readOnly && team.tools?.[tool.key] === 'allow')
+    .filter((tool) => tool.readOnly && effectiveTools[tool.key] === 'allow')
     .map((tool) => tool.label)
   const lines = [
     `<legal-terminal-department name="${team.name.replace(/"/g, '&quot;')}">`,
     `현재 대화는 「${team.name}」 부서 기준으로 수행됩니다.`
   ]
   if (team.description) lines.push(`부서 업무 범위: ${team.description}`)
+  if (permission === 'readonly') {
+    lines.push('실행 권한: 읽기 · 초안만 (기존 파일 수정 및 외부 명령 실행을 피하고 조회·초안 중심으로 응답하세요.)')
+  }
   if (team.rules?.trim()) lines.push('', '## 부서 규칙 (반드시 준수)', team.rules.trim())
   if (allowedReadTools.length) {
-    lines.push('', `허용된 읽기 전용 조회 도구: ${allowedReadTools.join(', ')} — 필요한 근거는 확인한 출처와 함께 인용하세요.`)
+    lines.push('', `사용 가능한 조회 도구: ${allowedReadTools.join(', ')} — 법령·판례 등 근거는 확인한 출처와 함께 인용하세요.`)
   }
   lines.push('</legal-terminal-department>')
-  return { prompt: lines.join('\n'), tools: team.tools }
+  return { prompt: lines.join('\n'), tools: effectiveTools }
 }
 
 // 입력창의 부서 선택: 이 세션이 쓰는 사무소의 부서 목록과 지금 적용 중인 부서.

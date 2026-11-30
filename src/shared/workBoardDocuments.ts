@@ -100,5 +100,25 @@ export function boardDocumentPaths(report: string, workspace: string, boardFolde
       } else add(cell)
     }
   }
-  return [...paths.values()]
+  const all = [...paths.values()]
+  // Collapse phantom unprefixed or bare duplicates when a real _업무산출물/<taskId>-<name> output exists.
+  const base = workspace.replaceAll('\\', '/').replace(/\/+$/, '')
+  const prefix = base + '/'
+  const isWin = /^(?:[a-z]:|[\\/]{2})/iu.test(workspace)
+  const norm = (value: string) => (isWin ? value.toLowerCase() : value).normalize('NFC')
+  const phantomKeys = new Set<string>()
+  const outputRe = /^_업무산출물\/((?:20\d{6}-[0-9a-f-]{8,}|(?:batch|follow)-[0-9a-f-]{8,}|[a-z0-9_-]{4,64})-([^/]+))$/iu
+  for (const full of all) {
+    if (!full.startsWith(prefix)) continue
+    const rel = full.slice(prefix.length)
+    const match = outputRe.exec(rel)
+    if (!match) continue
+    const [, prefixedFile, originalName] = match
+    // Suppress duplicates missing the taskId prefix or missing the _업무산출물/ folder.
+    phantomKeys.add(norm(prefix + '_업무산출물/' + originalName))
+    phantomKeys.add(norm(prefix + prefixedFile))
+    phantomKeys.add(norm(prefix + originalName))
+  }
+  if (!phantomKeys.size) return all
+  return all.filter((full) => !phantomKeys.has(norm(full)))
 }

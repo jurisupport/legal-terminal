@@ -6,12 +6,13 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { dump, JSON_SCHEMA, load } from 'js-yaml'
 import { boardDepartmentTools, descriptionsOverlap, maxDepartmentRoutines, maxWorkspaceRoutines } from '../shared/workBoard.ts'
-import type { BoardAgent, BoardDepartmentMode, BoardRoutine, BoardTeam, BoardTeamVersion, BoardToolLevel, BoardWorkspaceRoutine } from '../shared/workBoard'
+import type { BoardAgent, BoardDepartmentMode, BoardDepartmentPermission, BoardRoutine, BoardTeam, BoardTeamVersion, BoardToolLevel, BoardWorkspaceRoutine } from '../shared/workBoard'
 
 const maxRuleChars = 20_000
 const maxHistory = 50
 const levels: BoardToolLevel[] = ['allow', 'ask', 'off']
 const modes: BoardDepartmentMode[] = ['single', 'team']
+const permissions: BoardDepartmentPermission[] = ['auto', 'readonly']
 const modelPattern = /^[\w.:-]{1,100}$/
 
 function record(value: unknown, what: string): Record<string, unknown> {
@@ -84,6 +85,11 @@ export function validDepartments(rows: unknown[]): BoardTeam[] {
       if (!modes.includes(value.mode as BoardDepartmentMode)) throw new Error('부서 실행 방식은 single 또는 team이어야 합니다: ' + name)
       mode = value.mode as BoardDepartmentMode
     }
+    let permission: BoardDepartmentPermission | undefined
+    if (value.permission != null && value.permission !== '') {
+      if (!permissions.includes(value.permission as BoardDepartmentPermission)) throw new Error('부서 권한 모드는 auto 또는 readonly여야 합니다: ' + name)
+      permission = value.permission as BoardDepartmentPermission
+    }
     let defaultModel: string | undefined
     if (value.defaultModel != null && value.defaultModel !== '') {
       if (typeof value.defaultModel !== 'string' || !modelPattern.test(value.defaultModel.trim())) throw new Error('부서 기본 모델 이름을 확인해 주세요: ' + name)
@@ -98,7 +104,7 @@ export function validDepartments(rows: unknown[]): BoardTeam[] {
     if (stopInstructionUsd && warnInstructionUsd && stopInstructionUsd < warnInstructionUsd) throw new Error('지시 1건 정지선은 경고선보다 낮을 수 없습니다: ' + name)
     const routines = validRoutines(value.routines, name, routineIds)
     return {
-      ...team, ...(mode && { mode }), ...(defaultModel && { defaultModel }), ...(description && { description: description.trim() }), ...(rules && { rules }), ...(leadGuide && { leadGuide }),
+      ...team, ...(mode && { mode }), ...(permission && { permission }), ...(defaultModel && { defaultModel }), ...(description && { description: description.trim() }), ...(rules && { rules }), ...(leadGuide && { leadGuide }),
       ...(Object.keys(tools).length && { tools }), ...(warnInstructionUsd && { warnInstructionUsd }), ...(warnMonthlyUsd && { warnMonthlyUsd }),
       ...(stopInstructionUsd && { stopInstructionUsd }), ...(routines.length && { routines })
     }

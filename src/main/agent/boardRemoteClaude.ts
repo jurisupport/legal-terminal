@@ -12,12 +12,13 @@ export function boardClaudeCommand(cwd: string, args: readonly string[]): string
   const required = new Map<string,string | null>([
     ['--output-format','stream-json'], ['--input-format','stream-json'], ['--verbose',null],
     ['--permission-prompt-tool','stdio'], ['--tools',''],
-    ['--setting-sources',''], ['--permission-mode','default'],
+    ['--permission-mode','default'],
     ['--managed-settings',JSON.stringify({disableAllHooks:true})],
     ['--settings',JSON.stringify({disableAllHooks:true,disableSkillShellExecution:true,disableBundledSkills:true,autoMemoryEnabled:false})]
   ])
-  // A specialist's own model, effort and turn budget, the department's stop line, and the korean-law plugin.
+  // A specialist's own model, effort and turn budget, the department's stop line, user plugin settings, and the korean-law plugin.
   const checked = new Map<string, (value: string) => boolean>([
+    ['--setting-sources', value => value === '' || value === 'user'],
     ['--max-turns', value => /^(?:[1-9]|[1-3]\d|40)$/.test(value)],
     ['--model', value => /^[\w.:-]{1,100}$/.test(value)],
     ['--effort', value => ['low', 'medium', 'high', 'xhigh', 'max'].includes(value)],
@@ -48,9 +49,10 @@ export function boardClaudeCommand(cwd: string, args: readonly string[]): string
     }
     flags.push(key + '=' + value)
   }
-  if ([...required.keys(), '--max-turns'].some(key => !seen.has(key))) throw new Error('보드 세션의 필수 권한 설정이 누락되었습니다.')
-  // Only the korean-law plugin may lift strict MCP config; the app still allows nothing outside its own list.
-  if (!seen.has('--strict-mcp-config') && !seen.has('--plugin-dir')) throw new Error('보드 세션의 필수 권한 설정이 누락되었습니다.')
+  if ([...required.keys(), '--setting-sources', '--max-turns'].some(key => !seen.has(key))) throw new Error('보드 세션의 필수 권한 설정이 누락되었습니다.')
+  const usesUserSettings = flags.includes('--setting-sources=user')
+  // Only user-settings departments or the korean-law plugin may lift strict MCP config; the app still guards destructive tools.
+  if (!seen.has('--strict-mcp-config') && !seen.has('--plugin-dir') && !usesUserSettings) throw new Error('보드 세션의 필수 권한 설정이 누락되었습니다.')
   const script = [
     'umask 077',
     'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin"; export PATH',

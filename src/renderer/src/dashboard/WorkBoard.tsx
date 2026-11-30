@@ -1,4 +1,4 @@
-import { boardDelegates, maxDepartmentRoutines, maxWorkspaceRoutines, boardRouted, boardChildren, isBoardChiefTask, boardDepartmentTools, boardInstructionCost, descriptionsOverlap, formatUsd, isBoardDepartmentTask, boardFollowUpRevision, boardRequestsTodoRead, boardResultKind, isBoardReport, isBoardDecisionPending, canRetryAsReport, boardReferencePaths, boardDocumentPaths, boardMutationIssue, boardReportAvailable, boardRevision, requestsCurrentBoardCase, isBoardTodoReview, boardWorkLogReviewBody } from '../../../shared/workBoard'
+import { boardDelegates, maxDepartmentRoutines, maxWorkspaceRoutines, boardRouted, boardChildren, isBoardChiefTask, boardDepartmentTools, boardInstructionCost, descriptionsOverlap, effectiveDepartmentMode, formatUsd, isBoardDepartmentTask, boardFollowUpRevision, boardRequestsTodoRead, boardResultKind, isBoardReport, isBoardDecisionPending, canRetryAsReport, boardReferencePaths, boardDocumentPaths, boardMutationIssue, boardReportAvailable, boardRevision, requestsCurrentBoardCase, isBoardTodoReview, boardWorkLogReviewBody } from '../../../shared/workBoard'
 import DOMPurify from 'dompurify'
 import { marked, Renderer } from 'marked'
 import { createPortal } from 'react-dom'
@@ -178,16 +178,32 @@ function useTodoScopeOptions(needed: boolean, { caseIds, boundCase }: ScopeOptio
 }
 
 type ScopeList = ReturnType<typeof useTodoScopeOptions>
-function selectedScope(options: ScopeList, choice?: BoardTodoScope, defaultToAll = false): BoardTodoScope | undefined {
-  if (options.pinned) return { kind: 'case', caseId: options.pinned }
+function selectedScope(
+  options: ScopeList,
+  choice?: BoardTodoScope,
+  defaultToAll = false,
+  explicitAllRequested = false
+): BoardTodoScope | undefined {
+  if (explicitAllRequested && choice?.kind !== 'case') return { kind: 'all' }
+  if (options.pinned && !explicitAllRequested) return { kind: 'case', caseId: options.pinned }
   if (choice?.kind === 'case') return options.cases.some(c => c.id === choice.caseId) ? choice : undefined
-  if (options.allowAll && (choice?.kind === 'all' || (defaultToAll && !options.accountChanged))) return { kind: 'all' }
+  if ((options.allowAll || explicitAllRequested) && (choice?.kind === 'all' || (defaultToAll && !options.accountChanged))) return { kind: 'all' }
 }
 
 const allTodosNotice = '현재 계정에서 볼 수 있는 전체 미완료 할일을 이 보드 폴더에 보고서로 저장합니다.'
 
-function ScopeField({ options, value, change }: { options: ScopeList; value?: BoardTodoScope; change: (scope: BoardTodoScope) => void }) {
-  if (options.pinned) return <p className="wb-wide">할일 검토 범위 · {options.pinnedLabel}</p>
+function ScopeField({
+  options,
+  value,
+  explicitAllRequested = false,
+  change
+}: {
+  options: ScopeList
+  value?: BoardTodoScope
+  explicitAllRequested?: boolean
+  change: (scope: BoardTodoScope) => void
+}) {
+  if (options.pinned && !explicitAllRequested) return <p className="wb-wide">할일 검토 범위 · {options.pinnedLabel}</p>
   return (
     <div className="wb-wide">
       <label>할일 검토 범위
@@ -195,7 +211,7 @@ function ScopeField({ options, value, change }: { options: ScopeList; value?: Bo
           onChange={e => change(e.target.value === 'all' ? { kind: 'all' } : { kind: 'case', caseId: e.target.value.slice(5) })}>
           <option value="" disabled>검토할 범위 선택</option>
           {options.cases.map(c => <option key={c.id} value={'case:' + c.id}>{c.label}</option>)}
-          {options.allowAll && <option value="all">전체 미완료 할일</option>}
+          {(options.allowAll || explicitAllRequested) && <option value="all">전체 미완료 할일</option>}
         </select>
       </label>
       {options.error && <p role="alert">{options.error} <button type="button" className="wb-btn" onClick={options.retry}>다시 조회</button></p>}
@@ -262,6 +278,7 @@ function InstructionForm({
   const routed = (d: FormDraft) => !!d.chief || (!!d.auto && teams.length > 0 && !d.team && !d.agent)
   const ready: BoardDraft[] = drafts.map(({ resultKind, todoScope, after_approval, allowed_tools, auto, ...draft }, i) => {
     const originalMode = existing && resultKind === boardResultKind(existing)
+    const explicitAll = !requestsCurrentBoardCase(draft.body) && /(?:전체|모든)/u.test(draft.body.replace(/\s+/gu, ''))
     return {
       ...draft,
       chief: routed({ ...draft, resultKind, auto }) || undefined,
@@ -269,7 +286,14 @@ function InstructionForm({
       approval: resultKind === 'report' ? 'none' : 'required',
       after_approval: resultKind === 'action' ? after_approval : originalMode ? existing.after_approval : undefined,
       allowed_tools: resultKind === 'action' ? allowed_tools : originalMode ? existing.allowed_tools : undefined,
-      todoScope: reviewRows[i] ? selectedScope(scopes, todoScope, !requestsCurrentBoardCase(draft.body) && (!followUp || /전체|모든/u.test(draft.body.replace(/\s+/gu, '')))) : undefined
+      todoScope: reviewRows[i]
+        ? selectedScope(
+            scopes,
+            todoScope,
+            !requestsCurrentBoardCase(draft.body) && (!followUp || explicitAll),
+            explicitAll
+          )
+        : undefined
     }
   })
   const emptyFollowUp = followUp && !drafts[0]?.body.trim()
@@ -338,6 +362,7 @@ function InstructionForm({
                   onChange={(e) => update(i, { body: e.target.value })} />
               </label>
               {reviewRows[i] && <ScopeField options={scopes} value={ready[i].todoScope}
+                explicitAllRequested={!requestsCurrentBoardCase(d.body) && /(?:전체|모든)/u.test(d.body.replace(/\s+/gu, ''))}
                 change={todoScope => update(i, { todoScope })} />}
             </div>
             <DraftSettings className="wb-draft-options">
@@ -352,20 +377,35 @@ function InstructionForm({
                     : { agent: value || undefined, team: undefined, chief: undefined, auto: undefined })
                 }}>
                   <option value="">{teams.length ? '기본 세션 · 부서 없이 직접 처리' : '기본 세션'}</option>
-                  {!existing?.delegatedBy && !existing?.routedBy && (teams.length > 0 || d.chief) &&
-                    <option value="chief">자동 배분 · 비서실장이 맞는 부서를 골라 맡김</option>}
-                  {!existing?.delegatedBy && (teams.length > 0 || d.team) && <optgroup label="부서 · 부서장이 나눠 맡김">
+                  {!existing?.delegatedBy && (teams.length > 0 || d.team) && <optgroup label="부서 · 바로 맡기기">
                     {d.team && !teams.some(team => team.name === d.team) && <option value={'team:' + d.team}>{d.team} (현재 미등록)</option>}
-                    {teams.map(team => <option key={team.name} value={'team:' + team.name}>
-                      {team.name} · 부서원 {team.agents.length}명{team.description ? ' · ' + team.description : ''}
-                    </option>)}
+                    {teams.map(team => {
+                      const mode = effectiveDepartmentMode(team)
+                      return (
+                        <option key={team.name} value={'team:' + team.name}>
+                          {team.name} · {mode === 'single' ? '단일 실행' : `분업 ${team.agents.length}명`}{team.description ? ' · ' + team.description : ''}
+                        </option>
+                      )
+                    })}
                   </optgroup>}
+                  {!existing?.delegatedBy && !existing?.routedBy && (teams.length > 0 || d.chief) &&
+                    <option value="chief">자동 배분 (선택) · 비서실장이 맞는 부서를 골라 맡김</option>}
                   <optgroup label="개별 담당 에이전트">
                     {d.agent && !agents.some(a => a.name === d.agent) && <option value={d.agent}>{d.agent} (현재 미등록)</option>}
                     {options}
                   </optgroup>
                 </select>
-                {d.team && <small>부서장이 업무를 나눠 부서원에게 하위 업무로 맡기고, 부서원 보고서를 모아 최종 보고서를 씁니다.</small>}
+                {d.team && (() => {
+                  const chosen = teams.find(t => t.name === d.team)
+                  const mode = chosen ? effectiveDepartmentMode(chosen) : 'single'
+                  return (
+                    <small>
+                      {mode === 'single'
+                        ? '선택한 부서 AI가 규칙과 조회 도구(korean-law·JuriSupport 등)를 사용해 직접 완료 보고서를 작성합니다.'
+                        : '부서장이 업무를 나눠 부서원에게 맡긴 뒤 보고서를 취합해 최종 보고서를 작성합니다.'}
+                    </small>
+                  )
+                })()}
                 {routed(d) && <small>비서실장이 맡을 부서를 고르고, 여러 부서가 필요하면 순서대로 맡긴 뒤 부서 보고서를 모아 최종 보고서를 씁니다.</small>}
               </label>
               <label>

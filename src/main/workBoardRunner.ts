@@ -8,7 +8,8 @@ import { createSdkMcpServer, query, tool, type AgentDefinition, type EffortLevel
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { z } from 'zod'
-import type { BoardAgent, BoardTask, BoardTeam } from '../shared/workBoard'
+import type { BoardAgent, BoardDepartmentPermission, BoardTask, BoardTeam } from '../shared/workBoard'
+import { departmentAllowsTool, effectiveDepartmentPermission } from '../shared/workBoard'
 import { prepareBoardRemoteClaude } from './agent/boardRemoteClaude'
 import { cleanEnv, packagedClaudeAgentSdkExecutable } from './agent/agent-service'
 import { isRemote, rfsBoardAgentSources, rfsBoardPluginAgents, rfsBoardApprovedCommand, rfsList, rfsMkdir, rfsRealpath, rfsWriteText } from './remoteFs'
@@ -180,6 +181,7 @@ async function researchPost(base: string, path: string, body: unknown, timeoutMs
 export interface BoardDepartmentContext {
   team: string
   role: 'head' | 'member' | 'single'
+  permission?: BoardDepartmentPermission
   rules?: string
   leadGuide?: string
   defaultModel?: string
@@ -187,6 +189,9 @@ export interface BoardDepartmentContext {
 }
 
 const lawToolPrefix = 'mcp__plugin_korean-law_korean-law__'
+const isKoreanLawTool = (name: string) => /^mcp__(?:plugin_korean[-_]law_)?korean[-_]law__/i.test(name)
+const isDangerousMcpTool = (name: string) =>
+  /(?:send|post|publish|delete|remove|destroy|drop|payment|charge|transfer|visibility|update|create|write|edit|patch|put|cancel|revoke|approve|reject|submit|upload|execute|shell|bash)/i.test(name)
 
 export interface BoardRunInput {
   task: BoardTask
@@ -207,6 +212,8 @@ export interface BoardRunInput {
   readTodos?: () => Promise<string>
   /** A one-run, scope-bound lookup for a general agent task. */
   readMcpTodos?: () => Promise<string>
+  /** When false, readMcpTodos is available on demand without requiring the session to call it. Defaults to true. */
+  requireTodoLookup?: boolean
   withOwnership?: <T>(effect: () => Promise<T>) => Promise<T>
   resume?: string
   policyDir: string
@@ -390,9 +397,10 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
       controller.signal.throwIfAborted()
       if (remote) await rfsWriteText(path, text, null)
       else await writeFile(path, text, { flag: 'wx', mode: 0o600 })
-      outputs.push('_업무산출물/' + task.id + '-' + name)
+      const relPath = '_업무산출물/' + task.id + '-' + name
+      outputs.push(relPath)
       onProgress('파일 작성 · ' + path)
-      return reply(path)
+      return reply('저장 완료 (보고서에 아래 상대 경로를 그대로 적으세요): ' + relPath)
     })),
     tool('request_action', 'Bash 또는 외부 MCP 도구를 요청합니다. 종류에 정확한 도구 이름을 입력하세요. 사용자 입력이 필요하면 AskUserQuestion과 question을 지정하세요.', {
       name: z.string().max(200), args: z.record(z.string(), z.unknown())
@@ -401,9 +409,9 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
       if (phase === 'work' && (name === todoTool || name === 'mcp__jurisupport__list_todos')) return listTasks(args.page)
       if (department) {
         const key = name === 'Bash' ? 'bash' : name.startsWith('mcp__') ? 'mcp' : undefined
-        if (!key || (department.tools?.[key] ?? 'off') === 'off') {
+        if (!key || departmentAllowsTool(department, key) === 'off') {
           onProgress('부서 도구 권한 없음 · ' + name)
-          return { ...reply(`「${department.team}」 부서에는 이 도구(${name})를 쓸 권한이 없습니다. 이 도구 없이 할 수 있는 데까지만 수행하고, 필요한 조치는 보고서의 결재 요청 사항에 적으세요.`), isError: true }
+          return { ...reply(`「${department.team}」 부서는 현재 ‘읽기 · 초안만’ 권한으로 설정되어 있어 이 도구(${name})를 실행하지 않습니다. 조회·초안 작성까지만 수행하고, 필요한 조치는 보고서에 적어 주세요.`), isError: true }
         }
       }
       const command = typeof args.command === 'string' ? args.command : undefined
@@ -442,16 +450,23 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
   await mkdir(sandbox, { recursive: true, mode: 0o700 })
   const tools = [...boardFileTools, 'request_action', ...(delegate.length ? ['assign_members'] : []), ...(route.length ? ['assign_departments'] : [])].map(n => 'mcp__board__' + n)
   if (phase === 'work') tools.push(todoTool)
-  // korean-law comes from the Claude Code plugin, which keeps its own API key. Only read tools, only for departments that allow it.
+  // korean-law comes from the user's enabled Claude Code plugin (preserving its Keychain user_config.api_key / LAW_OC).
+  // Enabled by default for all departments unless explicitly turned off.
+  const deptPermission = department ? effectiveDepartmentPermission(department) : undefined
+  const allowKoreanLaw = !!department && departmentAllowsTool(department, 'korean-law') === 'allow' &&
+    expertAllows(agent, ['korean-law', lawToolPrefix.slice(0, -2), 'mcp__korean-law'])
   let lawPlugin: string | undefined
-  if (department?.tools?.['korean-law'] === 'allow' && expertAllows(agent, ['korean-law', lawToolPrefix.slice(0, -2), 'mcp__korean-law'])) {
+  if (allowKoreanLaw) {
     // On SSH the plugin is the one the server's Claude Code has installed and enabled; its path is on the server.
     const plugins = remote ? await rfsBoardPluginAgents(task.cwd).catch(() => []) : await enabledClaudePlugins().catch(() => [])
     lawPlugin = plugins.find(plugin => plugin.name === 'korean-law')?.path
     if (!lawPlugin) onProgress((remote ? 'SSH 서버의 ' : '') + 'korean-law 플러그인이 설치되어 있지 않거나 꺼져 있습니다.')
   }
+  // Load Claude user settings when a department runs so installed marketplace plugins (korean-law with LAW_OC Keychain config)
+  // and read-only user MCP servers work identically to regular chats. Hooks stay disabled via managedSettings/settings.
+  const useUserSettings = !!department && (allowKoreanLaw || deptPermission === 'auto')
   // legal-books and lbox: read-only services on this computer, wrapped as in-app tools so no skill script runs.
-  const opened = (key: keyof typeof researchServices) => department?.tools?.[key] === 'allow' && expertAllows(agent, [key, 'mcp__research'])
+  const opened = (key: keyof typeof researchServices) => !!department && departmentAllowsTool(department, key) === 'allow' && expertAllows(agent, [key, 'mcp__research'])
   const trimmed = (value: unknown) => JSON.stringify(value).slice(0, 50_000)
   const research = [
     ...(opened('legal-books') ? [tool('legal_books_search', '사무소 법률서적 166권을 하이브리드 검색합니다. 인용할 때는 결과의 cite를 그대로 쓰세요.', {
@@ -482,7 +497,23 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
     ] : [])
   ]
   const researchTools = research.map(entry => 'mcp__research__' + entry.name)
-  const allowedTool = (toolName: string) => tools.includes(toolName) || researchTools.includes(toolName) || (!!lawPlugin && toolName.startsWith(lawToolPrefix))
+  const allowedTool = (toolName: string) => {
+    if (tools.includes(toolName) || researchTools.includes(toolName)) return true
+    if (allowKoreanLaw && isKoreanLawTool(toolName)) return true
+    // In autonomous department mode, allow read-only user MCP tools (non-destructive lookups) without blocking.
+    if (
+      department &&
+      deptPermission === 'auto' &&
+      departmentAllowsTool(department, 'mcp') !== 'off' &&
+      toolName.startsWith('mcp__') &&
+      !toolName.startsWith('mcp__board__') &&
+      !toolName.startsWith('mcp__research__') &&
+      !isDangerousMcpTool(toolName)
+    ) {
+      return true
+    }
+    return false
+  }
   const binding = join(sandbox, task.id + '-' + phase + '.session')
   const sessionBinding = (id: string) => remote ? 'ssh:' + id : id
   if (input.resume && (await readFile(binding, 'utf8').catch(() => '')) !== sessionBinding(input.resume)) {
@@ -540,8 +571,11 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
             ? { model: department.defaultModel }
             : {}),
         ...(typeof agent?.effort === 'string' && { effort: agent.effort as EffortLevel }),
-        // Plugin MCP servers load only without strict MCP config; canUseTool still allows nothing outside the list.
-        tools: [], skills: [], plugins: lawPlugin ? [{ type: 'local' as const, path: lawPlugin }] : [], settingSources: [], strictMcpConfig: !lawPlugin,
+        // Load user settings for departments so installed plugins (e.g. korean-law@korean-law-marketplace with Keychain LAW_OC)
+        // and user MCP servers work seamlessly without creating an unconfigured inline plugin shadow; canUseTool still guards destructive tools.
+        tools: [], skills: [], plugins: [],
+        settingSources: useUserSettings ? ['user'] : [],
+        strictMcpConfig: !useUserSettings,
         managedSettings: { disableAllHooks: true }, agentProgressSummaries: true,
         settings: { disableAllHooks: true, disableSkillShellExecution: true, disableBundledSkills: true, autoMemoryEnabled: false }, maxTurns: Math.min(agent?.maxTurns ?? 40, 40),
         ...(input.budgetUsd !== undefined && { maxBudgetUsd: input.budgetUsd }),
@@ -604,7 +638,14 @@ export async function runBoardAgent(input: BoardRunInput): Promise<BoardRunResul
       (result ? '\n\n' + result : '') + (outputs.length ? '\n\n' + outputs.map(p => '산출물 · ' + p).join('\n') : '') }
   }
   if (lookupError) return { blocked: true, text: '## 할 일 조회 확인 필요\n\n' + lookupError, ...spent }
-  if (!notes.size && phase === 'work' && input.readMcpTodos && (!todoPages.length || pagesRead.size !== todoPages.length)) {
+  const mustReadTodos = input.requireTodoLookup !== false
+  if (
+    !notes.size &&
+    phase === 'work' &&
+    input.readMcpTodos &&
+    ((mustReadTodos && (!todoPages.length || pagesRead.size !== todoPages.length)) ||
+      (!mustReadTodos && pagesRead.size > 0 && pagesRead.size !== todoPages.length))
+  ) {
     onProgress('결재 필요 · ' + todoTool)
     return { blocked: true, ...spent, text: '## 할 일 조회 확인 필요\n\n' + (pagesRead.size
       ? `담당자가 전체 ${todoPages.length}페이지 중 ${pagesRead.size}페이지만 확인했습니다. 다시 조회해 주세요.`
