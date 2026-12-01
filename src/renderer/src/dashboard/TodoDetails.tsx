@@ -1,7 +1,198 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import type { JsTodo, TodoCapabilities, TodoEvidence } from '../env'
-import { kstDateKey, setTodoDate } from '../../../shared/todoSummary'
+import type { JsCase, JsTodo, TodoCapabilities, TodoEvidence } from '../env'
+import { addDaysKst, kstDateKey, setTodoDate } from '../../../shared/todoSummary'
 import { caseWebUrl } from './caseUtils'
+
+export function QuickDateChips({
+  value,
+  onChange,
+  disabled = false
+}: {
+  value: string
+  onChange: (dateKey: string) => void
+  disabled?: boolean
+}): JSX.Element {
+  const presets: [string, number][] = [
+    ['오늘', 0],
+    ['내일', 1],
+    ['+3일', 3],
+    ['+7일', 7]
+  ]
+  return (
+    <span className="todo-quick-dates" role="group" aria-label="빠른 날짜 선택">
+      {presets.map(([label, offset]) => {
+        const target = addDaysKst(offset)
+        return (
+          <button
+            key={label}
+            type="button"
+            className={`todo-chip${value === target ? ' active' : ''}`}
+            disabled={disabled}
+            onClick={() => onChange(target)}
+          >
+            {label}
+          </button>
+        )
+      })}
+      {value && (
+        <button type="button" className="todo-chip" disabled={disabled} onClick={() => onChange('')}>
+          지우기
+        </button>
+      )}
+    </span>
+  )
+}
+
+export function ManualNextTodoDialog({
+  sourceTodo,
+  capabilities,
+  canSelectAsNext = false,
+  onClose,
+  onSaved
+}: {
+  sourceTodo: JsTodo
+  capabilities?: TodoCapabilities | null
+  canSelectAsNext?: boolean
+  onClose: () => void
+  onSaved: (created: JsTodo, opts: { selectAsNext: boolean }) => void
+}): JSX.Element {
+  const [title, setTitle] = useState('')
+  const [due, setDue] = useState('')
+  const [review, setReview] = useState('')
+  const [priority, setPriority] = useState('medium')
+  const [notes, setNotes] = useState('')
+  const [completeSource, setCompleteSource] = useState(false)
+  const [selectAsNext, setSelectAsNext] = useState(canSelectAsNext && !!sourceTodo.caseId)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const saving = useRef(false)
+  const sourceOpen = ['pending', 'in_progress', 'open'].includes(sourceTodo.status)
+  const hasOpenChildren = !!sourceTodo.children?.some((c) => ['pending', 'in_progress', 'open'].includes(c.status))
+
+  const submit = async (): Promise<void> => {
+    const cleanTitle = title.trim()
+    if (!cleanTitle || saving.current) return
+    saving.current = true
+    setBusy(true)
+    setError('')
+    try {
+      const originLine = `후속 업무 · 원 할일: ${sourceTodo.title || '(제목 없음)'} (${sourceTodo.id})`
+      const combinedNotes = notes.trim() ? `${notes.trim()}\n\n${originLine}` : originLine
+      const result = await window.lt.todo.create({
+        title: cleanTitle,
+        caseId: sourceTodo.caseId || undefined,
+        court: sourceTodo.court ?? undefined,
+        caseNumber: sourceTodo.caseNumber ?? undefined,
+        caseName: sourceTodo.caseName ?? undefined,
+        client: sourceTodo.client ?? undefined,
+        opponent: sourceTodo.opponent ?? undefined,
+        partyNames: sourceTodo.partyNames ?? undefined,
+        dueDate: due ? setTodoDate(null, due) : undefined,
+        ...(capabilities?.createFields.includes('reviewAt') && review ? { reviewAt: setTodoDate(null, review) } : {}),
+        ...(capabilities?.createFields.includes('priority') ? { priority } : {}),
+        notes: combinedNotes
+      })
+      if (!result.ok || !result.todo) throw new Error(result.error || '다음 할일을 추가하지 못했습니다.')
+      if (completeSource && sourceOpen && !hasOpenChildren) {
+        const comp = await window.lt.todo.complete(sourceTodo.id, `다음 할일 등록: ${cleanTitle}`, undefined, { version: sourceTodo.version })
+        if (!comp.ok) {
+          onSaved(result.todo, { selectAsNext })
+          throw new Error(`다음 할일은 추가했지만 원 할일 완료 처리에 실패했습니다: ${comp.error || '오류'}`)
+        }
+      }
+      onSaved(result.todo, { selectAsNext })
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      saving.current = false
+      setBusy(false)
+    }
+  }
+
+  return (
+    <TodoDialog title="다음 할일 직접 추가" onClose={onClose}>
+      <p className="muted small">
+        원 할일: <strong>{sourceTodo.title}</strong>
+        {sourceTodo.caseNumber || sourceTodo.caseName ? ` · ${[sourceTodo.caseNumber, sourceTodo.caseName].filter(Boolean).join(' ')}` : ''}
+      </p>
+      <form
+        className="todo-edit-form"
+        onSubmit={(e) => {
+          e.preventDefault()
+          void submit()
+        }}
+      >
+        <label>
+          다음 할일
+          <input
+            autoFocus
+            required
+            maxLength={200}
+            value={title}
+            disabled={busy}
+            placeholder="예: 의뢰인 추가 자료 수령 후 준비서면 2차 초안 작성"
+            onChange={(e) => setTitle(e.target.value)}
+          />
+        </label>
+        <div className="todo-edit-row">
+          <label>
+            기한
+            <input type="date" value={due} disabled={busy} onChange={(e) => setDue(e.target.value)} />
+          </label>
+          {capabilities?.createFields.includes('reviewAt') && (
+            <label>
+              재확인일
+              <input type="date" value={review} disabled={busy} onChange={(e) => setReview(e.target.value)} />
+            </label>
+          )}
+          {capabilities?.createFields.includes('priority') && (
+            <label>
+              중요도
+              <select value={priority} disabled={busy} onChange={(e) => setPriority(e.target.value)}>
+                <option value="low">낮음</option>
+                <option value="medium">보통</option>
+                <option value="high">높음</option>
+              </select>
+            </label>
+          )}
+        </div>
+        <QuickDateChips value={due} onChange={setDue} disabled={busy} />
+        <label>
+          메모 (선택)
+          <textarea
+            rows={3}
+            maxLength={4000}
+            value={notes}
+            disabled={busy}
+            placeholder="참고할 쟁점, 제출 방법, 확인할 자료 등"
+            onChange={(e) => setNotes(e.target.value)}
+          />
+        </label>
+        <div className="todo-edit-checks">
+          {sourceOpen && !hasOpenChildren && (
+            <label className="todo-check-label">
+              <input type="checkbox" checked={completeSource} disabled={busy} onChange={(e) => setCompleteSource(e.target.checked)} />
+              원 할일도 완료로 함께 처리
+            </label>
+          )}
+          {canSelectAsNext && sourceTodo.caseId && (
+            <label className="todo-check-label">
+              <input type="checkbox" checked={selectAsNext} disabled={busy} onChange={(e) => setSelectAsNext(e.target.checked)} />
+              이 사건의 대표 다음 할일로 바로 선택
+            </label>
+          )}
+        </div>
+        {error && <p className="dash-err" role="alert">{error}</p>}
+        <div className="todo-actions">
+          <button type="button" className="todo-small" disabled={busy} onClick={onClose}>취소</button>
+          <button type="submit" className="todo-primary" disabled={busy || !title.trim()}>
+            {busy ? '저장 중…' : '다음 할일 추가'}
+          </button>
+        </div>
+      </form>
+    </TodoDialog>
+  )
+}
 
 function evidenceFilePath(uri: string): string {
   if (/[\u0000-\u001f\u007f]/.test(uri)) throw new Error('파일 경로에 제어 문자가 있습니다.')
@@ -51,14 +242,21 @@ export function TodoResolution({ todo, action, progressText, onClose, onSaved }:
   </TodoDialog>
 }
 
-export default function TodoDetails({ todo, parentTitle, capabilities, onChanged, onComplete, onOpenEvidenceFile }: { onOpenEvidenceFile?: (path: string, label?: string) => void | Promise<void>; parentTitle?: string; todo: JsTodo; capabilities: TodoCapabilities | null; onChanged: () => void; onComplete: () => void }): JSX.Element {
+export default function TodoDetails({ todo, parentTitle, cases = [], capabilities, onChanged, onComplete, onOpenEvidenceFile }: { onOpenEvidenceFile?: (path: string, label?: string) => void | Promise<void>; parentTitle?: string; cases?: JsCase[]; todo: JsTodo; capabilities: TodoCapabilities | null; onChanged: () => void; onComplete: () => void }): JSX.Element {
   const [editing, setEditing] = useState(false)
+  const [contentEditing, setContentEditing] = useState(false)
+  const [editTitle, setEditTitle] = useState('')
+  const [editNotes, setEditNotes] = useState('')
+  const [editPriority, setEditPriority] = useState('')
+  const [editCaseId, setEditCaseId] = useState('')
   const [due, setDue] = useState('')
   const [review, setReview] = useState('')
   const [waitingEditing, setWaitingEditing] = useState(false)
   const [waitingFor, setWaitingFor] = useState('')
   const [waitingReview, setWaitingReview] = useState('')
   const waitingSupported = !!capabilities?.updateFields.includes('waitingFor') && !!capabilities?.updateFields.includes('reviewAt')
+  const priorityEditable = !!capabilities?.updateFields.includes('priority')
+  const caseEditable = !!capabilities?.updateFields.includes('caseId') && cases.length > 0
   const [candidates, setCandidates] = useState<TodoEvidence[] | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -70,6 +268,30 @@ export default function TodoDetails({ todo, parentTitle, capabilities, onChanged
   const [assigneeId, setAssigneeId] = useState(todo.assigneeId || '')
   const saving = useRef(false)
   const run = async (fn: () => Promise<void>): Promise<void> => { if (saving.current) return; saving.current = true; setBusy(true); setError(''); try { await fn() } catch (e) { setError(String(e)) } finally { saving.current = false; setBusy(false) } }
+  const openContentEdit = (): void => {
+    setEditTitle(todo.title || '')
+    setEditNotes(todo.notes || '')
+    setEditPriority(todo.priority === 'normal' ? 'medium' : todo.priority || 'medium')
+    setEditCaseId(todo.caseId || '')
+    setContentEditing(!contentEditing)
+  }
+  const saveContent = (): void => {
+    void run(async () => {
+      const cleanTitle = editTitle.trim()
+      if (!cleanTitle) throw new Error('할일 제목을 입력하세요.')
+      const patch: Record<string, unknown> = {
+        version: todo.version,
+        title: cleanTitle,
+        notes: editNotes.trim()
+      }
+      if (priorityEditable && editPriority) patch.priority = editPriority
+      if (caseEditable && editCaseId && editCaseId !== todo.caseId) patch.caseId = editCaseId
+      const r = await window.lt.todo.update(todo.id, patch)
+      if (!r.ok) throw new Error(r.error || '할일 수정 실패')
+      setContentEditing(false)
+      onChanged()
+    })
+  }
   const saveWaiting = (resume = false): void => { void run(async () => {
     if (!waitingSupported) throw new Error('현재 연결은 대기 저장을 지원하지 않습니다.')
     if (!resume && (!waitingFor.trim() || waitingFor.trim().length > 500 || !kstDateKey(waitingReview))) throw new Error('대기 사유(500자 이내)와 재확인일을 입력하세요.')
@@ -102,11 +324,58 @@ export default function TodoDetails({ todo, parentTitle, capabilities, onChanged
     setFollowup(''); setFollowupDue(''); onChanged()
   }) }
   return <div className="todo-details" onClick={(e) => e.stopPropagation()}>
-    <div className="todo-actions"><button className="todo-small" disabled={busy} onClick={() => { setDue(kstDateKey(todo.dueDate) || ''); setReview(kstDateKey(todo.reviewAt) || ''); setEditing(!editing) }}>기한·재확인 변경</button>{capabilities?.evidenceSuggestions && <button className="todo-small" disabled={busy} onClick={loadEvidence}>완료 근거 확인</button>}</div>
+    {todo.notes?.trim() && <div className="todo-notes-box">{todo.notes}</div>}
+    <div className="todo-actions">
+      <button className="todo-small" disabled={busy} onClick={openContentEdit}>내용 편집</button>
+      <button className="todo-small" disabled={busy} onClick={() => { setDue(kstDateKey(todo.dueDate) || ''); setReview(kstDateKey(todo.reviewAt) || ''); setEditing(!editing) }}>기한·재확인 변경</button>
+      {capabilities?.evidenceSuggestions && <button className="todo-small" disabled={busy} onClick={loadEvidence}>완료 근거 확인</button>}
+    </div>
+    {contentEditing && (
+      <fieldset className="todo-inline-editor" disabled={busy}>
+        <legend>할일 내용 편집</legend>
+        <label>
+          제목
+          <input value={editTitle} maxLength={200} onChange={(e) => setEditTitle(e.target.value)} />
+        </label>
+        <label>
+          메모
+          <textarea rows={3} maxLength={4000} value={editNotes} placeholder="메모·참고 사항" onChange={(e) => setEditNotes(e.target.value)} />
+        </label>
+        <div className="todo-edit-row">
+          {priorityEditable && (
+            <label>
+              중요도
+              <select value={editPriority} onChange={(e) => setEditPriority(e.target.value)}>
+                <option value="low">낮음</option>
+                <option value="medium">보통</option>
+                <option value="high">높음</option>
+              </select>
+            </label>
+          )}
+          {caseEditable && (
+            <label>
+              사건 연결
+              <select value={editCaseId} onChange={(e) => setEditCaseId(e.target.value)}>
+                <option value="">변경 안 함</option>
+                {cases.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {[c.caseNumber, c.caseName].filter(Boolean).join(' · ') || c.id}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+        </div>
+        <div className="todo-actions">
+          <button type="button" className="todo-primary" disabled={!editTitle.trim()} onClick={saveContent}>내용 저장</button>
+          <button type="button" className="todo-small" onClick={() => setContentEditing(false)}>취소</button>
+        </div>
+      </fieldset>
+    )}
     {todo.waitingFor?.trim() && <p className="todo-warning">기다리는 중 · {todo.waitingFor} · {todo.reviewAt ? `재확인 ${kstDateKey(todo.reviewAt) || '날짜 확인 필요'}` : '재확인일 확인 필요'}</p>}
     <div className="todo-actions"><button className="todo-small" disabled={busy || !waitingSupported} onClick={() => { setWaitingFor(todo.waitingFor || ''); setWaitingReview(kstDateKey(todo.reviewAt) || ''); setWaitingEditing(!waitingEditing) }}>기다리는 중</button>{todo.waitingFor?.trim() && <button className="todo-small" disabled={busy || !waitingSupported} onClick={() => saveWaiting(true)}>다시 시작</button>}{!waitingSupported && <span className="muted small">현재 연결은 대기 저장을 지원하지 않습니다.</span>}</div>
-    {waitingEditing && <fieldset disabled={busy}><legend>기다리는 중 · 실제 기한은 유지됩니다</legend><label>대기 대상·사유 <input value={waitingFor} maxLength={500} onChange={(e) => setWaitingFor(e.target.value)} placeholder="의뢰인 계좌내역 회신" /></label><label>재확인일 <input type="date" value={waitingReview} onChange={(e) => setWaitingReview(e.target.value)} /></label><button className="todo-primary" disabled={!waitingFor.trim() || !waitingReview} onClick={() => saveWaiting()}>대기 저장</button> <button className="todo-small" onClick={() => setWaitingEditing(false)}>취소</button></fieldset>}
-    {editing && <fieldset disabled={busy}><legend>날짜 변경 · 한국 시간</legend><label>기한 <input type="date" value={due} onChange={(e) => setDue(e.target.value)} /></label><label>재확인 <input type="date" value={review} disabled={!capabilities?.updateFields.includes('reviewAt')} onChange={(e) => setReview(e.target.value)} /></label><p className="muted small">기존 시각은 유지됩니다. {todo.dueDate && `기한: ${new Date(todo.dueDate).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })}`}</p>{!capabilities?.updateFields.includes('reviewAt') && <p className="muted small">현재 연결은 재확인일 저장을 지원하지 않습니다.</p>}{!due && !review && <p className="todo-warning">기한·재확인일 없이 저장됩니다.</p>}<button className="todo-primary" onClick={saveDates}>저장</button> <button className="todo-small" onClick={() => setEditing(false)}>취소</button></fieldset>}
+    {waitingEditing && <fieldset disabled={busy}><legend>기다리는 중 · 실제 기한은 유지됩니다</legend><label>대기 대상·사유 <input value={waitingFor} maxLength={500} onChange={(e) => setWaitingFor(e.target.value)} placeholder="의뢰인 계좌내역 회신" /></label><label>재확인일 <input type="date" value={waitingReview} onChange={(e) => setWaitingReview(e.target.value)} /></label><QuickDateChips value={waitingReview} onChange={setWaitingReview} disabled={busy} /><button className="todo-primary" disabled={!waitingFor.trim() || !waitingReview} onClick={() => saveWaiting()}>대기 저장</button> <button className="todo-small" onClick={() => setWaitingEditing(false)}>취소</button></fieldset>}
+    {editing && <fieldset disabled={busy}><legend>날짜 변경 · 한국 시간</legend><label>기한 <input type="date" value={due} onChange={(e) => setDue(e.target.value)} /></label><QuickDateChips value={due} onChange={setDue} disabled={busy} /><label>재확인 <input type="date" value={review} disabled={!capabilities?.updateFields.includes('reviewAt')} onChange={(e) => setReview(e.target.value)} /></label><p className="muted small">기존 시각은 유지됩니다. {todo.dueDate && `기한: ${new Date(todo.dueDate).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })}`}</p>{!capabilities?.updateFields.includes('reviewAt') && <p className="muted small">현재 연결은 재확인일 저장을 지원하지 않습니다.</p>}{!due && !review && <p className="todo-warning">기한·재확인일 없이 저장됩니다.</p>}<button className="todo-primary" onClick={saveDates}>저장</button> <button className="todo-small" onClick={() => setEditing(false)}>취소</button></fieldset>}
     <div className="todo-actions">{todo.assigneeName && <span className="muted small">담당 {todo.assigneeName}</span>}{capabilities?.taskAssignees && capabilities.updateFields.includes('assigneeId') && <button className="todo-small" disabled={busy} onClick={() => void run(async () => { const result = await window.lt.todo.assignees({ taskId: todo.id }); if (!result.ok || !result.assignees) throw new Error(result.error || '담당 후보 조회 실패'); setAssignees(result.assignees); setAssigneeId(todo.assigneeId || '') })}>담당 조정</button>}</div>
     {assignees && <fieldset disabled={busy}><legend>허용된 담당자로 변경</legend><label>담당자 <select value={assigneeId} onChange={(e) => setAssigneeId(e.target.value)}><option value="" disabled>담당자 선택</option>{todo.assigneeId && !assignees.some((person) => person.id === todo.assigneeId) && <option value={todo.assigneeId} disabled>{todo.assigneeName || '현재 담당자'}</option>}{assignees.map((person) => <option key={person.id} value={person.id}>{person.name}</option>)}</select></label>{!assignees.length && <p className="muted small">변경 가능한 담당자가 없습니다.</p>}<button className="todo-primary" disabled={!assignees.some((person) => person.id === assigneeId) || assigneeId === todo.assigneeId} onClick={() => void run(async () => { const result = await window.lt.todo.update(todo.id, { assigneeId, version: todo.version }); if (!result.ok) throw new Error(result.error || '담당 변경 실패'); setAssignees(null); onChanged() })}>담당 저장</button> <button className="todo-small" onClick={() => setAssignees(null)}>취소</button></fieldset>}
     {todo.parentId && <p className="muted small">상위 할일: {parentTitle || '연결된 상위 할일'}</p>}

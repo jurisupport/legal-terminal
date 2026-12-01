@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import type { JsCase, JsTodo, TodoCapabilities } from '../env'
 import { kstDateKey, setTodoDate } from '../../../shared/todoSummary'
 import { taskReasons } from '../../../shared/caseManagement'
-import TodoDetails, { TodoResolution } from './TodoDetails'
+import TodoDetails, { ManualNextTodoDialog, QuickDateChips, TodoResolution } from './TodoDetails'
 import CaseTaskReview from './CaseTaskReview'
 import type { CaseManagementUiController } from './useCaseManagementUi'
 
@@ -24,6 +24,7 @@ export default function CaseTaskPanel({ c, todos, caseUi, capabilities, onChange
   const saving = useRef(false)
   const [error, setError] = useState('')
   const [resolution, setResolution] = useState<JsTodo | null>(null)
+  const [manualNext, setManualNext] = useState<JsTodo | null>(null)
   const [review, setReview] = useState(false)
   const create = async (): Promise<void> => {
     if (!title.trim() || saving.current) return
@@ -36,7 +37,7 @@ export default function CaseTaskPanel({ c, todos, caseUi, capabilities, onChange
     finally { saving.current = false; setBusy(false) }
   }
   return <div className="case-task-panel">
-    <fieldset className="todo-create" disabled={busy}><legend>이 사건의 새 할일</legend><label>할일 <input value={title} placeholder="다음에 할 구체적인 일" onChange={(e) => setTitle(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void create() } }} /></label><label>기한 <input type="date" value={due} onChange={(e) => setDue(e.target.value)} /></label><button className="todo-primary" disabled={!title.trim()} onClick={() => void create()}>이 사건에 추가</button>{!due && <span className="muted small">기한 없이 추가됩니다.</span>}</fieldset>
+    <fieldset className="todo-create" disabled={busy}><legend>이 사건의 새 할일</legend><label>할일 <input value={title} placeholder="다음에 할 구체적인 일" onChange={(e) => setTitle(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void create() } }} /></label><label>기한 <input type="date" value={due} onChange={(e) => setDue(e.target.value)} /></label><QuickDateChips value={due} onChange={setDue} disabled={busy} /><button className="todo-primary" disabled={!title.trim()} onClick={() => void create()}>이 사건에 추가</button>{!due && <span className="muted small">기한 없이 추가됩니다.</span>}</fieldset>
     {error && <p className="dash-err" role="alert">{error}</p>}
     {todos.length === 0 && <p className="muted">조회 가능한 다음 할일 없음</p>}
     {todos.map((todo) => <section className="case-task-item" key={todo.id}>
@@ -46,12 +47,28 @@ export default function CaseTaskPanel({ c, todos, caseUi, capabilities, onChange
         {onStartTask && <button className="todo-primary" onClick={() => { setError(''); void Promise.resolve().then(() => onStartTask(todo)).catch((e) => setError(String(e))) }}>지금 시작</button>}
         {caseUi && <button className="todo-small" aria-pressed={caseUi.state?.ui.selectedTaskByCase[c.id] === todo.id} disabled={caseUi.busy || !caseUi.state} onClick={() => { const selectedTaskByCase = { ...caseUi.state!.ui.selectedTaskByCase }; if (selectedTaskByCase[c.id] === todo.id) delete selectedTaskByCase[c.id]; else selectedTaskByCase[c.id] = todo.id; void caseUi.update({ selectedTaskByCase }) }}>{caseUi.state?.ui.selectedTaskByCase[c.id] === todo.id ? '대표 선택 해제' : '다음 할일로 선택'}</button>}
         <button className="todo-small" onClick={() => setResolution(todo)}>이미 처리함·완료 확인</button>
+        <button className="todo-small" onClick={() => setManualNext(todo)}>＋ 다음 할일 추가</button>
         {onAskNextAction && <button className="todo-small" onClick={() => onAskNextAction(todo)}>AI에게 다음 행동 제안받기</button>}
       </div>
       <TodoDetails todo={todo} capabilities={capabilities} onChanged={onChanged} onComplete={() => setResolution(todo)} />
     </section>)}
     {(capabilities?.caseClosure || capabilities?.createFields.includes('type')) && <button className="todo-small" onClick={() => setReview(true)}>사건 관리·메모</button>}
     {resolution && <TodoResolution todo={resolution} action="complete" onClose={() => setResolution(null)} onSaved={() => { setResolution(null); onChanged() }} />}
+    {manualNext && (
+      <ManualNextTodoDialog
+        sourceTodo={manualNext}
+        capabilities={capabilities}
+        canSelectAsNext={!!caseUi?.state}
+        onClose={() => setManualNext(null)}
+        onSaved={(created, opts) => {
+          if (opts.selectAsNext && created.caseId && caseUi?.state) {
+            void caseUi.update({ selectedTaskByCase: { ...caseUi.state.ui.selectedTaskByCase, [created.caseId]: created.id } })
+          }
+          setManualNext(null)
+          onChanged()
+        }}
+      />
+    )}
     {review && <CaseTaskReview caseId={c.id} title={c.caseName || c.caseNumber || '사건'} closureSupported={capabilities?.caseClosure ?? false} onClose={() => setReview(false)} onChanged={onChanged} />}
   </div>
 }

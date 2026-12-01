@@ -2,19 +2,41 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import type { JsCase, JsParty, JsTodo, SshProfile, TodoCapabilities } from '../env'
 import CaseContextMenu, { type CaseContextMenuState } from './CaseContextMenu'
 
-import { compareTodos, filterTodos, kstDateKey, setTodoDate, todoTags, type TodoFilter } from '../../../shared/todoSummary'
+import {
+  addDaysKst,
+  compareTodosBy,
+  filterTodos,
+  kstDateKey,
+  setTodoDate,
+  todoDDay,
+  todoTags,
+  todoTimelineBucket,
+  type TodoFilter,
+  type TodoGroupMode,
+  type TodoSortMode,
+  type TodoTimelineBucket
+} from '../../../shared/todoSummary'
+import { buildCaseManagement, emptyCaseManagementUi } from '../../../shared/caseManagement'
 import type { TodoSnapshot as SharedTodoSnapshot } from './useTodoSnapshot'
+import type { CaseManagementUiController } from './useCaseManagementUi'
 import { TodoSnapshotState } from './TodoSummary'
 import TodoStatusButtons, { changeTodoStatus, type TodoButtonStatus } from './TodoStatusButtons'
-import TodoDetails, { TodoResolution } from './TodoDetails'
+import TodoDetails, { ManualNextTodoDialog, QuickDateChips, TodoResolution } from './TodoDetails'
 import CaseTaskReview from './CaseTaskReview'
 import BulkTodoClosure from './BulkTodoClosure'
 
 const FILTERS: { value: TodoFilter; label: string }[] = [
-  { value: 'open', label: '전체 열린 할일' }, { value: 'overdue', label: '기한 도과' },
-  { value: 'overdue30', label: '30일 이상 도과' }, { value: 'undated', label: '기한 없음' },
-  { value: 'undated60', label: '기한 없음·60일 이상' }, { value: 'stale30', label: '진행중·30일 이상 미갱신' },
-  { value: 'review', label: '재확인 필요' }
+  { value: 'open', label: '전체 열린 할일' },
+  { value: 'today', label: '오늘 마감' },
+  { value: 'week', label: '이번 주' },
+  { value: 'overdue', label: '기한 도과' },
+  { value: 'review', label: '재확인 필요' },
+  { value: 'waiting', label: '대기중' },
+  { value: 'high', label: '중요도 높음' },
+  { value: 'undated', label: '기한 없음' },
+  { value: 'overdue30', label: '30일 이상 도과' },
+  { value: 'undated60', label: '기한 없음·60일 이상' },
+  { value: 'stale30', label: '진행중·30일 이상 미갱신' }
 ]
 
 const STATUS_OPTIONS = [
@@ -24,6 +46,14 @@ const STATUS_OPTIONS = [
   { value: 'completed', label: '완료' },
   { value: 'closed', label: '종료' },
   { value: 'all', label: '전체' }
+]
+
+const TIMELINE_BUCKETS: { key: TodoTimelineBucket; label: string }[] = [
+  { key: 'overdue', label: '기한 도과' },
+  { key: 'today', label: '오늘 마감' },
+  { key: 'week', label: '이번 주 (7일 이내)' },
+  { key: 'later', label: '추후 예정' },
+  { key: 'undated', label: '기한 없음' }
 ]
 
 function isImeComposing(e: KeyboardEvent<HTMLInputElement>): boolean {
@@ -124,14 +154,29 @@ function TodosDashboardContent({
   onPickRecords,
   onBrief,
   onOpenEvidenceFile,
-  snapshot, initialCaseId, onStartTask, onAskNextAction, initialFilter = 'open', filterNonce = 0
+  onSendToWorkBoard,
+  caseUi,
+  hideSnapshotState = false,
+  snapshot,
+  initialCaseId,
+  onStartTask,
+  onAskNextAction,
+  initialFilter = 'open',
+  filterNonce = 0,
+  onFilterChange,
+  onCaseFilterChange
 }: {
   initialCaseId?: string
   onStartTask?: (todo: JsTodo) => void | Promise<void>
   onAskNextAction?: (todo: JsTodo) => void
+  onSendToWorkBoard?: (todo: JsTodo) => void
+  caseUi?: CaseManagementUiController
+  hideSnapshotState?: boolean
   snapshot: SharedTodoSnapshot
   initialFilter?: TodoFilter
   filterNonce?: number
+  onFilterChange?: (filter: TodoFilter) => void
+  onCaseFilterChange?: (caseId: string) => void
   nonce?: number
   onChanged?: () => void
   onOpenWorkspace?: (c: JsCase) => void
@@ -146,6 +191,7 @@ function TodosDashboardContent({
   const tokenReady = snapshot.hasToken
   const [history, setHistory] = useState<{ status: string; todos: JsTodo[] } | null>(null)
   const [err, setErr] = useState('')
+  const [notice, setNotice] = useState('')
   const [loading, setLoading] = useState(false)
   const [search, setSearch] = useState('')
   const [caseFilter, setCaseFilter] = useState(initialCaseId || '')
@@ -153,19 +199,29 @@ function TodosDashboardContent({
   const [status, setStatus] = useState('open')
   const [todayCompleted, setTodayCompleted] = useState(false)
   const [filter, setFilter] = useState<TodoFilter>(initialFilter)
+  const [sortMode, setSortMode] = useState<TodoSortMode>('due')
+  const [groupMode, setGroupMode] = useState<TodoGroupMode>('case')
+  const [assigneeFilter, setAssigneeFilter] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [capabilities, setCapabilities] = useState<TodoCapabilities | null>(null)
+  const [availableCases, setAvailableCases] = useState<JsCase[]>([])
+  const [newTitle, setNewTitle] = useState('')
+  const [newCaseId, setNewCaseId] = useState(initialCaseId || '')
   const [newDue, setNewDue] = useState('')
   const [newReview, setNewReview] = useState('')
   const [newPriority, setNewPriority] = useState('medium')
+  const [newNotes, setNewNotes] = useState('')
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [bulkDate, setBulkDate] = useState('')
   const [resolution, setResolution] = useState<{ todo: JsTodo; action: 'complete' | 'close' } | null>(null)
+  const [manualNext, setManualNext] = useState<JsTodo | null>(null)
   const [bulkTodos, setBulkTodos] = useState<JsTodo[] | null>(null)
   const [caseReview, setCaseReview] = useState<{ id: string; title: string } | null>(null)
   const [busyId, setBusyId] = useState('')
   const busyRef = useRef(false)
   const requestId = useRef(0)
-  const todos = status === 'open' || status === 'pending' || status === 'in_progress' ? snapshot.todos : history?.status === status ? history.todos : null
-  const [newTitle, setNewTitle] = useState('')
+  const isOpenView = status === 'open' || status === 'pending' || status === 'in_progress'
+  const todos = isOpenView ? snapshot.todos : history?.status === status ? history.todos : null
   const [progressDrafts, setProgressDrafts] = useState<Record<string, string>>({})
   const [relatedInputs, setRelatedInputs] = useState<Record<string, string>>({})
   const [menu, setMenu] = useState<CaseContextMenuState | null>(null)
@@ -173,22 +229,133 @@ function TodosDashboardContent({
     ? sshProfiles.find((p) => p.id === defaultOpenProfileId)
     : undefined
 
+  useEffect(() => {
+    setNewCaseId(caseFilter)
+  }, [caseFilter])
+
+  useEffect(() => {
+    if (!tokenReady) {
+      setAvailableCases([])
+      return
+    }
+    let alive = true
+    void window.lt.js?.listCases?.().then((r) => {
+      if (alive && r?.ok && Array.isArray(r.cases)) setAvailableCases(r.cases)
+    }).catch(() => {})
+    return () => { alive = false }
+  }, [tokenReady])
+
+  const caseOptions = useMemo(() => {
+    const map = new Map<string, JsCase>()
+    for (const c of availableCases) if (c.id) map.set(c.id, c)
+    for (const todo of snapshot.todos ?? []) {
+      if (!todo.caseId || map.has(todo.caseId)) continue
+      const c = todoToCase(todo)
+      if (c && c.id) map.set(c.id, c)
+    }
+    return [...map.values()].sort((a, b) =>
+      ([a.caseNumber, a.caseName].filter(Boolean).join(' ') || a.id).localeCompare(
+        [b.caseNumber, b.caseName].filter(Boolean).join(' ') || b.id,
+        'ko'
+      )
+    )
+  }, [availableCases, snapshot.todos])
+
+  const assignees = useMemo(() => {
+    const names = new Set<string>()
+    for (const todo of todos ?? []) {
+      if (todo.assigneeName?.trim()) names.add(todo.assigneeName.trim())
+    }
+    return [...names].sort((a, b) => a.localeCompare(b, 'ko'))
+  }, [todos])
+
+  const focusModel = useMemo(
+    () => buildCaseManagement([], snapshot.todos ?? [], caseUi?.state?.ui ?? emptyCaseManagementUi()),
+    [snapshot.todos, caseUi?.state?.ui]
+  )
+  const focusIds = focusModel.ui.focus?.taskIds ?? []
+
   const todayKey = kstDateKey(new Date())
   const filteredTodos = useMemo(() => {
-    const source = ['open', 'pending', 'in_progress'].includes(status) ? filterTodos(todos ?? [], filter).filter((todo) => status === 'open' || todo.status === status) : todos ?? []
+    const source = isOpenView
+      ? filterTodos(todos ?? [], filter).filter((todo) => status === 'open' || todo.status === status)
+      : todos ?? []
     const q = search.trim().toLocaleLowerCase()
-    return source.filter((todo) => (!caseFilter || todo.caseId === caseFilter) && (!todo.type || todo.type === 'todo') &&
-      (status !== 'completed' || (['completed', 'done'].includes(todo.status) && (!todayCompleted || kstDateKey(todo.completedAt) === todayKey))) &&
-      (status !== 'closed' || ['closed', 'archived'].includes(todo.status)) &&
-      (!q || [todo.title, todo.caseNumber, todo.caseName, todo.client, todo.opponent, todo.partyNames].filter(Boolean).join(' ').toLocaleLowerCase().includes(q))).slice().sort(compareTodos)
-  }, [todos, filter, status, search, caseFilter, todayCompleted, todayKey])
-  const groups = useMemo(() => {
-    const result = new Map<string, JsTodo[]>()
-    for (const todo of filteredTodos) { const key = todo.caseId || ''; result.set(key, [...(result.get(key) ?? []), todo]) }
-    return [...result.entries()]
+    return source
+      .filter(
+        (todo) =>
+          (!caseFilter || todo.caseId === caseFilter) &&
+          (!todo.type || todo.type === 'todo') &&
+          (!assigneeFilter ||
+            (assigneeFilter === '__unassigned__' ? !todo.assigneeName?.trim() : todo.assigneeName?.trim() === assigneeFilter)) &&
+          (status !== 'completed' ||
+            (['completed', 'done'].includes(todo.status) && (!todayCompleted || kstDateKey(todo.completedAt) === todayKey))) &&
+          (status !== 'closed' || ['closed', 'archived'].includes(todo.status)) &&
+          (!q ||
+            [
+              todo.title,
+              todo.notes,
+              todo.waitingFor,
+              todo.assigneeName,
+              todo.caseNumber,
+              todo.caseName,
+              todo.client,
+              todo.opponent,
+              todo.partyNames,
+              ...(todo.progress ?? []).map((p) => p.text)
+            ]
+              .filter(Boolean)
+              .join(' ')
+              .toLocaleLowerCase()
+              .includes(q))
+      )
+      .slice()
+      .sort((a, b) => compareTodosBy(a, b, sortMode))
+  }, [todos, isOpenView, filter, status, search, caseFilter, assigneeFilter, todayCompleted, todayKey, sortMode])
+
+  useEffect(() => {
+    const visible = new Set(filteredTodos.map((t) => t.id))
+    setSelectedIds((prev) => {
+      if (!prev.size) return prev
+      const next = new Set([...prev].filter((id) => visible.has(id)))
+      return next.size === prev.size ? prev : next
+    })
   }, [filteredTodos])
+
+  const groups = useMemo(() => {
+    if (groupMode === 'timeline' && isOpenView) {
+      const byBucket = new Map<TodoTimelineBucket, JsTodo[]>()
+      for (const todo of filteredTodos) {
+        const bucket = todoTimelineBucket(todo.dueDate)
+        byBucket.set(bucket, [...(byBucket.get(bucket) ?? []), todo])
+      }
+      return TIMELINE_BUCKETS.filter((b) => byBucket.has(b.key)).map((b) => ({
+        key: `timeline:${b.key}`,
+        caseId: '',
+        label: b.label,
+        tone: b.key,
+        items: byBucket.get(b.key)!
+      }))
+    }
+    const result = new Map<string, JsTodo[]>()
+    for (const todo of filteredTodos) {
+      const key = todo.caseId || ''
+      result.set(key, [...(result.get(key) ?? []), todo])
+    }
+    return [...result.entries()].map(([caseId, items]) => ({
+      key: caseId || 'unlinked',
+      caseId,
+      label: caseId ? todoCaseTitle(items[0]) || '사건' : '사건 미연결',
+      tone: '' as const,
+      items
+    }))
+  }, [filteredTodos, groupMode, isOpenView])
+
   const openDefault = (todo: JsTodo): void => {
-    if (onStartTask) { void Promise.resolve().then(() => onStartTask(todo)).catch((e) => setErr(String(e))); return }
+    if (onStartTask) {
+      void Promise.resolve().then(() => onStartTask(todo)).catch((e) => setErr(String(e)))
+      return
+    }
     const c = todoToCase(todo)
     if (!c) return
     if (onOpenDefault) {
@@ -202,22 +369,64 @@ function TodosDashboardContent({
 
   const load = (opts?: { nextSearch?: string; nextStatus?: string }): void => {
     const s = opts?.nextStatus ?? status
-    if (['open', 'pending', 'in_progress'].includes(s)) { snapshot.refresh(); return }
+    if (['open', 'pending', 'in_progress'].includes(s)) {
+      snapshot.refresh()
+      return
+    }
     const id = ++requestId.current
-    setLoading(true); setErr('')
-    void window.lt.todo.list({ status: s === 'all' ? undefined : s, includeArchived: s === 'all' || s === 'closed' }).then((r) => {
-      if (id !== requestId.current) return
-      if (!r.ok) throw new Error(r.error || '불러오기 실패')
-      setHistory({ status: s, todos: r.todos ?? [] })
-    }).catch((e) => { if (id === requestId.current) setErr(String(e)) }).finally(() => { if (id === requestId.current) setLoading(false) })
+    setLoading(true)
+    setErr('')
+    void window.lt.todo
+      .list({ status: s === 'all' ? undefined : s, includeArchived: s === 'all' || s === 'closed' })
+      .then((r) => {
+        if (id !== requestId.current) return
+        if (!r.ok) throw new Error(r.error || '불러오기 실패')
+        setHistory({ status: s, todos: r.todos ?? [] })
+      })
+      .catch((e) => {
+        if (id === requestId.current) setErr(String(e))
+      })
+      .finally(() => {
+        if (id === requestId.current) setLoading(false)
+      })
   }
-  useEffect(() => { requestId.current++; setHistory(null); setLoading(false); setStatus('open'); setFilter(initialFilter) }, [initialFilter, filterNonce])
-  useEffect(() => { if (!['open', 'pending', 'in_progress'].includes(status) && tokenReady) load() }, [status, nonce, tokenReady])
-  useEffect(() => { if (tokenReady === false) { requestId.current++; setHistory(null); setCapabilities(null) } else if (tokenReady) void window.lt.todo.capabilities().then((r) => setCapabilities(r.ok ? r.capabilities ?? null : null)).catch(() => setCapabilities(null)) }, [tokenReady])
+  useEffect(() => {
+    requestId.current++
+    setHistory(null)
+    setLoading(false)
+    setStatus('open')
+    setFilter(initialFilter)
+  }, [initialFilter, filterNonce])
+  useEffect(() => {
+    if (!isOpenView && tokenReady) load()
+  }, [status, nonce, tokenReady])
+  useEffect(() => {
+    if (tokenReady === false) {
+      requestId.current++
+      setHistory(null)
+      setCapabilities(null)
+    } else if (tokenReady) {
+      void window.lt.todo
+        .capabilities()
+        .then((r) => setCapabilities(r.ok ? r.capabilities ?? null : null))
+        .catch(() => setCapabilities(null))
+    }
+  }, [tokenReady])
+
   const runMutation = async (id: string, fn: () => Promise<void>): Promise<void> => {
     if (busyRef.current) return
-    busyRef.current = true; setBusyId(id); setErr('')
-    try { await fn() } catch (e) { setErr(String(e)) } finally { busyRef.current = false; setBusyId('') }
+    busyRef.current = true
+    setBusyId(id)
+    setErr('')
+    setNotice('')
+    try {
+      await fn()
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      busyRef.current = false
+      setBusyId('')
+    }
   }
 
   useEffect(() => {
@@ -233,32 +442,156 @@ function TodosDashboardContent({
   const changed = (): void => {
     onChanged?.()
     snapshot.refresh()
-    if (!['open', 'pending', 'in_progress'].includes(status)) load()
+    if (!isOpenView) load()
   }
 
   const addTodo = (): void => {
     const title = newTitle.trim()
     if (!title) return
     setErr('')
-    void runMutation('create', async () => { const r = await window.lt.todo.create({ title, ...(caseFilter ? { caseId: caseFilter } : {}), dueDate: newDue ? setTodoDate(null, newDue) : undefined, ...(capabilities?.createFields.includes('reviewAt') && newReview ? { reviewAt: setTodoDate(null, newReview) } : {}), ...(capabilities?.createFields.includes('priority') ? { priority: newPriority } : {}) })
+    const chosenCaseId = newCaseId || caseFilter || undefined
+    const chosenCase = chosenCaseId ? caseOptions.find((c) => c.id === chosenCaseId) : undefined
+    void runMutation('create', async () => {
+      const r = await window.lt.todo.create({
+        title,
+        ...(chosenCaseId ? { caseId: chosenCaseId } : {}),
+        ...(chosenCase
+          ? {
+              court: chosenCase.court ?? undefined,
+              caseNumber: chosenCase.caseNumber ?? undefined,
+              caseName: chosenCase.caseName ?? undefined
+            }
+          : {}),
+        dueDate: newDue ? setTodoDate(null, newDue) : undefined,
+        ...(capabilities?.createFields.includes('reviewAt') && newReview ? { reviewAt: setTodoDate(null, newReview) } : {}),
+        ...(capabilities?.createFields.includes('priority') ? { priority: newPriority } : {}),
+        ...(newNotes.trim() ? { notes: newNotes.trim() } : {})
+      })
       if (!r.ok) {
         setErr(r.error ?? '추가 실패')
         return
       }
-      setNewTitle(''); setNewDue(''); setNewReview('')
+      setNewTitle('')
+      setNewDue('')
+      setNewReview('')
+      setNewNotes('')
       changed()
     })
   }
 
   const completeTodo = (todo: JsTodo): void => setResolution({ todo, action: 'complete' })
 
-  const selectStatus = (todo: JsTodo, status: TodoButtonStatus): void => {
+  const selectStatus = (todo: JsTodo, nextStatus: TodoButtonStatus): void => {
     void runMutation(todo.id, async () => {
-      if (await changeTodoStatus(todo, status, () => completeTodo(todo), progressDrafts[todo.id]?.trim() || undefined)) {
-        if (status === 'completed') setProgressDrafts(drafts => ({ ...drafts, [todo.id]: '' }))
+      if (await changeTodoStatus(todo, nextStatus, () => completeTodo(todo), progressDrafts[todo.id]?.trim() || undefined)) {
+        if (nextStatus === 'completed') setProgressDrafts((drafts) => ({ ...drafts, [todo.id]: '' }))
         changed()
       }
     })
+  }
+
+  const quickReschedule = (todo: JsTodo, dateKey: string): void => {
+    void runMutation(todo.id, async () => {
+      const r = await window.lt.todo.update(todo.id, {
+        dueDate: setTodoDate(todo.dueDate, dateKey),
+        version: todo.version
+      })
+      if (!r.ok) throw new Error(r.error || '기한 변경 실패')
+      setNotice(`「${todo.title}」 기한을 ${dateKey}로 변경했습니다.`)
+      changed()
+    })
+  }
+
+  const toggleFocus = (id: string): void => {
+    if (!caseUi?.state) return
+    void caseUi.update({
+      focus: {
+        date: focusModel.today,
+        taskIds: focusIds.includes(id) ? focusIds.filter((value) => value !== id) : [...focusIds, id]
+      },
+      previousFocus: focusModel.ui.previousFocus
+    })
+  }
+
+  const toggleSelect = (id: string): void => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const selectedTodos = useMemo(
+    () => filteredTodos.filter((t) => selectedIds.has(t.id)),
+    [filteredTodos, selectedIds]
+  )
+
+  const runBulkReschedule = (dateKey: string): void => {
+    if (!selectedTodos.length || !dateKey) return
+    void runMutation('bulk', async () => {
+      let okCount = 0
+      const failed: string[] = []
+      for (const todo of selectedTodos) {
+        const r = await window.lt.todo.update(todo.id, {
+          dueDate: setTodoDate(todo.dueDate, dateKey),
+          version: todo.version
+        })
+        if (r.ok) okCount++
+        else failed.push(`${todo.title}: ${r.error || '실패'}`)
+      }
+      setSelectedIds(new Set())
+      setBulkDate('')
+      if (failed.length) setErr(`${okCount}건 변경 완료, ${failed.length}건 실패 (${failed[0]})`)
+      else setNotice(`${okCount}건의 기한을 ${dateKey}로 일괄 변경했습니다.`)
+      changed()
+    })
+  }
+
+  const runBulkStatus = (nextStatus: 'pending' | 'in_progress' | 'completed'): void => {
+    if (!selectedTodos.length) return
+    if (nextStatus === 'completed' && !window.confirm(`선택한 할일 ${selectedTodos.length}건을 일괄 완료 처리할까요? (열린 자식 할일이 있는 항목은 건너뜁니다.)`)) {
+      return
+    }
+    void runMutation('bulk', async () => {
+      let okCount = 0
+      let skippedChildren = 0
+      const failed: string[] = []
+      for (const todo of selectedTodos) {
+        if (nextStatus === 'completed') {
+          const detail = await window.lt.todo.get(todo.id)
+          const openChildren = (detail.todo?.children ?? []).filter((c) => ['pending', 'in_progress', 'open'].includes(c.status))
+          if (openChildren.length > 0) {
+            skippedChildren++
+            continue
+          }
+          const r = await window.lt.todo.complete(todo.id, undefined, undefined, { version: detail.todo?.version ?? todo.version })
+          if (r.ok) okCount++
+          else failed.push(`${todo.title}: ${r.error || '실패'}`)
+        } else {
+          const r = await window.lt.todo.update(todo.id, { status: nextStatus, version: todo.version })
+          if (r.ok) okCount++
+          else failed.push(`${todo.title}: ${r.error || '실패'}`)
+        }
+      }
+      setSelectedIds(new Set())
+      const parts = [`${okCount}건 처리 완료`]
+      if (skippedChildren) parts.push(`열린 자식 할일 ${skippedChildren}건 건너뜀`)
+      if (failed.length) setErr(`${parts.join(' · ')}, ${failed.length}건 실패 (${failed[0]})`)
+      else setNotice(parts.join(' · '))
+      changed()
+    })
+  }
+
+  const runBulkFocus = (): void => {
+    if (!caseUi?.state || !selectedTodos.length) return
+    const merged = [...new Set([...focusIds, ...selectedTodos.map((t) => t.id)])]
+    void caseUi.update({
+      focus: { date: focusModel.today, taskIds: merged },
+      previousFocus: focusModel.ui.previousFocus
+    })
+    setNotice(`${selectedTodos.length}건을 오늘 선택에 추가했습니다.`)
+    setSelectedIds(new Set())
   }
 
   const archiveTodo = (todo: JsTodo): void => setResolution({ todo, action: 'close' })
@@ -266,7 +599,8 @@ function TodosDashboardContent({
   const appendProgress = (todo: JsTodo): void => {
     const text = progressDrafts[todo.id]?.trim()
     if (!text) return
-    void runMutation(todo.id, async () => { const r = await window.lt.todo.appendProgress(todo.id, text)
+    void runMutation(todo.id, async () => {
+      const r = await window.lt.todo.appendProgress(todo.id, text)
       if (!r.ok) {
         setErr(r.error ?? '진행 기록 실패')
         return
@@ -279,18 +613,19 @@ function TodosDashboardContent({
   const addRelatedTodo = (todo: JsTodo): void => {
     const text = relatedInputs[todo.id]?.trim()
     if (!text) return
-    void runMutation(todo.id, async () => { const r = await window.lt.todo.create({
-      title: text,
-      caseId: todo.caseId || undefined,
-      ...(capabilities?.createFields.includes('parentId') ? { parentId: todo.id } : {}),
-      court: todo.court ?? undefined,
-      caseNumber: todo.caseNumber ?? undefined,
-      caseName: todo.caseName ?? undefined,
-      client: todo.client ?? undefined,
-      opponent: todo.opponent ?? undefined,
-      partyNames: todo.partyNames ?? undefined,
-      notes: `[관련 할일]\n원 할일: ${todo.title || '(제목 없음)'}`
-    })
+    void runMutation(todo.id, async () => {
+      const r = await window.lt.todo.create({
+        title: text,
+        caseId: todo.caseId || undefined,
+        ...(capabilities?.createFields.includes('parentId') ? { parentId: todo.id } : {}),
+        court: todo.court ?? undefined,
+        caseNumber: todo.caseNumber ?? undefined,
+        caseName: todo.caseName ?? undefined,
+        client: todo.client ?? undefined,
+        opponent: todo.opponent ?? undefined,
+        partyNames: todo.partyNames ?? undefined,
+        notes: `[관련 할일]\n원 할일: ${todo.title || '(제목 없음)'}`
+      })
       if (!r.ok || !r.todo) {
         setErr(r.error ?? '관련 할일 생성 실패')
         return
@@ -305,19 +640,27 @@ function TodosDashboardContent({
       <div className="dash-bar todo-bar">
         <input
           className="dash-search"
-          placeholder="할일·사건·의뢰인 검색"
+          placeholder="할일·메모·진행기록·사건·의뢰인 검색"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           onKeyDown={(e) => {
             if (shouldSubmitInput(e)) load()
           }}
         />
-        <button className="dash-btn todo-refresh" title="검색" onClick={() => load()}>
+        <button className="dash-btn todo-refresh" title="검색·새로고침" onClick={() => load()}>
           검색
         </button>
       </div>
 
-      {caseFilter && <p className="todo-filter-count">선택한 사건의 업무 <button className="todo-small" onClick={() => setCaseFilter('')}>모든 사건 보기</button></p>}
+      {caseFilter && (
+        <p className="todo-filter-count">
+          선택한 사건의 업무{' '}
+          <button className="todo-small" onClick={() => { setCaseFilter(''); onCaseFilterChange?.('') }}>
+            모든 사건 보기
+          </button>
+        </p>
+      )}
+
       <fieldset className="todo-create" disabled={!!busyId}>
         <input
           className="todo-create-input"
@@ -331,148 +674,464 @@ function TodosDashboardContent({
         <button className="todo-primary" onClick={addTodo} disabled={!newTitle.trim() || !!busyId}>
           추가
         </button>
-        <label>기한 <input type="date" value={newDue} onChange={(e) => setNewDue(e.target.value)} /></label>
-        {capabilities?.createFields.includes('reviewAt') && <label>재확인 <input type="date" value={newReview} onChange={(e) => setNewReview(e.target.value)} /></label>}
-        {capabilities?.createFields.includes('priority') && <label>중요도 <select value={newPriority} onChange={(e) => setNewPriority(e.target.value)}><option value="low">낮음</option><option value="medium">보통</option><option value="high">높음</option></select></label>}
+        {caseOptions.length > 0 && (
+          <label>
+            사건
+            <select aria-label="새 할일 사건" value={newCaseId} onChange={(e) => setNewCaseId(e.target.value)}>
+              <option value="">사건 미연결</option>
+              {caseOptions.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {[c.caseNumber, c.caseName].filter(Boolean).join(' · ') || c.id}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <label>
+          기한 <input type="date" value={newDue} onChange={(e) => setNewDue(e.target.value)} />
+        </label>
+        <QuickDateChips value={newDue} onChange={setNewDue} disabled={!!busyId} />
+        {capabilities?.createFields.includes('reviewAt') && (
+          <label>
+            재확인 <input type="date" value={newReview} onChange={(e) => setNewReview(e.target.value)} />
+          </label>
+        )}
+        {capabilities?.createFields.includes('priority') && (
+          <label>
+            중요도
+            <select value={newPriority} onChange={(e) => setNewPriority(e.target.value)}>
+              <option value="low">낮음</option>
+              <option value="medium">보통</option>
+              <option value="high">높음</option>
+            </select>
+          </label>
+        )}
+        <input
+          className="todo-create-notes"
+          placeholder="메모 (선택)"
+          value={newNotes}
+          onChange={(e) => setNewNotes(e.target.value)}
+          onKeyDown={(e) => {
+            if (shouldSubmitInput(e)) addTodo()
+          }}
+        />
         {!newDue && !newReview && <span className="todo-warning">기한·재확인일 없이 추가됩니다.</span>}
       </fieldset>
 
-      <div className="todo-tabs" aria-label="할일 상태">
-        {STATUS_OPTIONS.map((option) => (
-          <button
-            key={option.value}
-            aria-pressed={status === option.value}
-            className={`todo-tab ${status === option.value ? 'on' : ''}`}
-            onClick={() => {
-              if (option.value === status) return
-              requestId.current++
-              setHistory(null)
-              setLoading(false)
-              setStatus(option.value)
-              setErr('')
-            }}
-          >
-            {option.label}
-          </button>
-        ))}
+      <div className="todo-toolbar-row">
+        <div className="todo-tabs" aria-label="할일 상태">
+          {STATUS_OPTIONS.map((option) => (
+            <button
+              key={option.value}
+              aria-pressed={status === option.value}
+              className={`todo-tab ${status === option.value ? 'on' : ''}`}
+              onClick={() => {
+                if (option.value === status) return
+                requestId.current++
+                setHistory(null)
+                setLoading(false)
+                setSelectedIds(new Set())
+                setStatus(option.value)
+                setErr('')
+              }}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+        <div className="todo-view-controls">
+          {isOpenView && (
+            <div className="todo-segmented" role="group" aria-label="묶기 기준">
+              <button
+                type="button"
+                className={`todo-tab ${groupMode === 'case' ? 'on' : ''}`}
+                aria-pressed={groupMode === 'case'}
+                onClick={() => setGroupMode('case')}
+              >
+                사건별
+              </button>
+              <button
+                type="button"
+                className={`todo-tab ${groupMode === 'timeline' ? 'on' : ''}`}
+                aria-pressed={groupMode === 'timeline'}
+                onClick={() => setGroupMode('timeline')}
+              >
+                마감순 타임라인
+              </button>
+            </div>
+          )}
+          <label className="todo-inline-select">
+            정렬
+            <select aria-label="할일 정렬" value={sortMode} onChange={(e) => setSortMode(e.target.value as TodoSortMode)}>
+              <option value="due">마감일순</option>
+              <option value="priority">중요도순</option>
+              <option value="updated">최근 수정순</option>
+              <option value="created">최근 생성순</option>
+            </select>
+          </label>
+          {assignees.length > 0 && (
+            <label className="todo-inline-select">
+              담당자
+              <select aria-label="담당자 필터" value={assigneeFilter} onChange={(e) => setAssigneeFilter(e.target.value)}>
+                <option value="">전체</option>
+                <option value="__unassigned__">미지정</option>
+                {assignees.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+        </div>
       </div>
 
-      {status === 'completed' && <div className="todo-filters">
-        <button className="todo-tab" aria-pressed={!todayCompleted} onClick={() => setTodayCompleted(false)}>전체 완료 기록</button>
-        <button className="todo-tab" aria-pressed={todayCompleted} onClick={() => setTodayCompleted(true)}>오늘 완료 기록</button>
-        <button className="todo-primary" disabled={!tokenReady || !todos || loading || !!err || !!busyId || !filteredTodos.length} onClick={() => setBulkTodos(filteredTodos)}>완료된 할일 일괄 종료</button>
-        <span className="muted small">현재 표시된 완료 할일 {filteredTodos.length}건</span>
-      </div>}
-
-      {['open', 'pending', 'in_progress'].includes(status) && <div className="todo-filters" aria-label="열린 할일 필터">{FILTERS.map((option) => <button key={option.value} className={`todo-tab ${filter === option.value ? 'on' : ''}`} aria-pressed={filter === option.value} onClick={() => setFilter(option.value)}>{option.label}</button>)}</div>}
-      <div className="todo-filter-count">표시 {filteredTodos.length}건</div>
-      <TodoSnapshotState snapshot={snapshot} />
-      {tokenReady === false && (
-        <p className="dash-err pad">오류: {err || 'JuriSupport 연결이 필요합니다.'}</p>
+      {status === 'completed' && (
+        <div className="todo-filters">
+          <button className="todo-tab" aria-pressed={!todayCompleted} onClick={() => setTodayCompleted(false)}>
+            전체 완료 기록
+          </button>
+          <button className="todo-tab" aria-pressed={todayCompleted} onClick={() => setTodayCompleted(true)}>
+            오늘 완료 기록
+          </button>
+          <button
+            className="todo-primary"
+            disabled={!tokenReady || !todos || loading || !!err || !!busyId || !filteredTodos.length}
+            onClick={() => setBulkTodos(filteredTodos)}
+          >
+            완료된 할일 일괄 종료
+          </button>
+          <span className="muted small">현재 표시된 완료 할일 {filteredTodos.length}건</span>
+        </div>
       )}
+
+      {isOpenView && (
+        <div className="todo-filters" aria-label="열린 할일 필터">
+          {FILTERS.map((option) => (
+            <button
+              key={option.value}
+              className={`todo-tab ${filter === option.value ? 'on' : ''}`}
+              aria-pressed={filter === option.value}
+              onClick={() => {
+                setFilter(option.value)
+                onFilterChange?.(option.value)
+              }}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="todo-filter-count todo-filter-summary-bar">
+        <span>표시 {filteredTodos.length}건</span>
+        {isOpenView && filteredTodos.length > 0 && (
+          <button
+            type="button"
+            className="todo-small"
+            onClick={() => {
+              if (selectedIds.size === filteredTodos.length) setSelectedIds(new Set())
+              else setSelectedIds(new Set(filteredTodos.map((t) => t.id)))
+            }}
+          >
+            {selectedIds.size === filteredTodos.length ? '전체 선택 해제' : '현재 목록 전체 선택'}
+          </button>
+        )}
+      </div>
+
+      {isOpenView && selectedIds.size > 0 && (
+        <div className="todo-bulk-bar" role="region" aria-label="선택한 할일 일괄 처리">
+          <strong>{selectedIds.size}건 선택됨</strong>
+          <button type="button" className="todo-small" disabled={!!busyId} onClick={() => runBulkReschedule(addDaysKst(0))}>
+            오늘로 미루기
+          </button>
+          <button type="button" className="todo-small" disabled={!!busyId} onClick={() => runBulkReschedule(addDaysKst(1))}>
+            내일로
+          </button>
+          <button type="button" className="todo-small" disabled={!!busyId} onClick={() => runBulkReschedule(addDaysKst(7))}>
+            +7일
+          </button>
+          <span className="todo-bulk-date">
+            <input type="date" aria-label="일괄 기한 날짜" value={bulkDate} disabled={!!busyId} onChange={(e) => setBulkDate(e.target.value)} />
+            <button type="button" className="todo-small" disabled={!!busyId || !bulkDate} onClick={() => runBulkReschedule(bulkDate)}>
+              기한 적용
+            </button>
+          </span>
+          {caseUi?.state && (
+            <button type="button" className="todo-small" disabled={!!busyId || caseUi.busy} onClick={runBulkFocus}>
+              오늘 선택 추가
+            </button>
+          )}
+          <button type="button" className="todo-small" disabled={!!busyId} onClick={() => runBulkStatus('in_progress')}>
+            일괄 진행중
+          </button>
+          <button type="button" className="todo-small good" disabled={!!busyId} onClick={() => runBulkStatus('completed')}>
+            일괄 완료
+          </button>
+          <button type="button" className="todo-small" disabled={!!busyId} onClick={() => setBulkTodos(selectedTodos)}>
+            일괄 종료
+          </button>
+          <button type="button" className="todo-small" disabled={!!busyId} onClick={() => setSelectedIds(new Set())}>
+            선택 해제
+          </button>
+        </div>
+      )}
+
+      {!hideSnapshotState && <TodoSnapshotState snapshot={snapshot} />}
+      {tokenReady === false && <p className="dash-err pad">오류: {err || 'JuriSupport 연결이 필요합니다.'}</p>}
       {loading && !todos && <p className="muted pad">불러오는 중...</p>}
+      {notice && (
+        <p className="todo-notice pad" role="status">
+          {notice}
+        </p>
+      )}
       {err && tokenReady !== false && <p className="dash-err pad">오류: {err}</p>}
       {todos && filteredTodos.length === 0 && !loading && !snapshot.loading && !snapshot.error && !err && (
         <p className="muted pad">표시할 할일이 없습니다.</p>
       )}
 
       <div className="dash-list todo-list">
-        {groups.map(([caseId, groupTodos]) => <section className="todo-group" key={caseId || 'unlinked'}>
-          <div className="todo-group-heading"><button className="todo-group-toggle" aria-expanded={!collapsed[caseId]} onClick={() => setCollapsed({ ...collapsed, [caseId]: !collapsed[caseId] })}>{collapsed[caseId] ? '▸' : '▾'} {caseId ? todoCaseTitle(groupTodos[0]) || '사건' : '사건 미연결'} · {groupTodos.length}건</button>{caseId && (capabilities?.caseClosure || capabilities?.createFields.includes('type')) && <button className="todo-small" onClick={() => setCaseReview({ id: caseId, title: todoCaseTitle(groupTodos[0]) || '사건' })}>사건 관리·메모</button>}</div>
-          {!collapsed[caseId] && <div className="todo-group-cards">{groupTodos.map((todo) => {
-          const recent = todo.progress?.[todo.progress.length - 1]
-          const progressDraft = progressDrafts[todo.id] ?? ''
-          const relatedInput = relatedInputs[todo.id] ?? ''
-          const caseContext = todoToCase(todo)
-          const caseTitle = todoCaseTitle(todo)
-          return (
-            <fieldset
-              key={todo.id}
-              disabled={!!busyId}
-              className={`todo-card todo-${todo.status} ${caseContext ? 'has-case' : ''}`}
-              onClick={() => openDefault(todo)}
-              onContextMenu={(e) => {
-                if (!caseContext) return
-                e.preventDefault()
-                setMenu({ x: e.clientX, y: e.clientY, c: caseContext })
-              }}
-              title={caseContext ? '클릭 → 작업환경 열기 · 우클릭 → 메뉴' : todo.title}
-            >
-              <div className="todo-top">
-                <span className={`todo-status st-${todo.status}`}>{['completed', 'done'].includes(todo.status) && todo.title.startsWith('[기일기록]') ? '기일기록 저장' : statusKo(todo.status)}</span>
-                {caseTitle && <span className="todo-case-context">{caseTitle}</span>}
-              </div>
-              <div className="todo-title">{todo.title || '(제목 없음)'}</div>
-              {!['archived', 'closed'].includes(todo.status) && <TodoStatusButtons todo={todo}
-                disabled={!!busyId || loading || snapshot.loading} onChange={status => selectStatus(todo, status)} />}
-              <div className="todo-tags">{todoTags(todo).map((tag) => <span key={tag}>{tag}</span>)}</div>
-              {caseContext && <button className="todo-small" onClick={(e) => { e.stopPropagation(); openDefault(todo) }}>사건 작업환경 열기</button>}
-              <div className="todo-meta">
-                {todo.dueDate && <span>기한 {fmtDate(todo.dueDate)}</span>}
-                {todo.reviewAt && <span>재확인 {fmtDate(todo.reviewAt)}</span>}
-                {todo.priority && <span>중요도 {priorityKo(todo.priority)}</span>}
-                {todo.court && <span>{todo.court}</span>}
-                {todo.caseNumber && <span>{todo.caseNumber}</span>}
-                {todo.caseName && <span>{todo.caseName}</span>}
-                {todo.client && <span>의뢰인 {todo.client}</span>}
-                {todo.opponent && <span>상대 {todo.opponent}</span>}
-                {!todo.client && !todo.opponent && todo.partyNames && <span>당사자 {todo.partyNames}</span>}
-              </div>
-              {recent && <div className="todo-recent">진행 기록 · {recent.text}</div>}
-              {['completed', 'done'].includes(todo.status) && <p className="muted small">{todo.title.startsWith('[기일기록]') ? '기일기록 저장 · 후속 업무의 완료는 별도로 확인하세요.' : '할일 완료 기록 · 제출 여부는 원본 근거로 확인하세요.'} · {kstDateKey(todo.completedAt) ? fmtDate(todo.completedAt) : '완료일 확인 필요'}</p>}
-              <div className="todo-progress-row" onClick={(e) => e.stopPropagation()}>
-                <input
-                  className="todo-progress-input"
-                  placeholder="오늘 진행 내용"
-                  value={progressDraft}
-                  onChange={(e) =>
-                    setProgressDrafts((drafts) => ({ ...drafts, [todo.id]: e.target.value }))
-                  }
-                  onKeyDown={(e) => {
-                    if (shouldSubmitInput(e)) appendProgress(todo)
-                  }}
-                />
-                <button className="todo-small" onClick={() => appendProgress(todo)} disabled={!progressDraft.trim()}>
-                  기록
+        {groups.map((group) => (
+          <section className={`todo-group${group.tone ? ` tone-${group.tone}` : ''}`} key={group.key}>
+            <div className="todo-group-heading">
+              <button
+                className="todo-group-toggle"
+                aria-expanded={!collapsed[group.key]}
+                onClick={() => setCollapsed({ ...collapsed, [group.key]: !collapsed[group.key] })}
+              >
+                {collapsed[group.key] ? '▸' : '▾'} {group.label} · {group.items.length}건
+              </button>
+              {group.caseId && (capabilities?.caseClosure || capabilities?.createFields.includes('type')) && (
+                <button className="todo-small" onClick={() => setCaseReview({ id: group.caseId, title: group.label })}>
+                  사건 관리·메모
                 </button>
+              )}
+            </div>
+            {!collapsed[group.key] && (
+              <div className="todo-group-cards">
+                {group.items.map((todo) => {
+                  const recent = todo.progress?.[todo.progress.length - 1]
+                  const progressDraft = progressDrafts[todo.id] ?? ''
+                  const relatedInput = relatedInputs[todo.id] ?? ''
+                  const caseContext = todoToCase(todo)
+                  const caseTitle = todoCaseTitle(todo)
+                  const dday = ['pending', 'in_progress', 'open'].includes(todo.status) ? todoDDay(todo.dueDate) : { text: '', tone: 'none' as const }
+                  const isFocused = focusIds.includes(todo.id)
+                  const isSelected = selectedIds.has(todo.id)
+                  return (
+                    <fieldset
+                      key={todo.id}
+                      disabled={!!busyId}
+                      className={`todo-card todo-${todo.status} ${caseContext ? 'has-case' : ''} ${isSelected ? 'selected' : ''}`}
+                      onClick={() => openDefault(todo)}
+                      onContextMenu={(e) => {
+                        if (!caseContext) return
+                        e.preventDefault()
+                        setMenu({ x: e.clientX, y: e.clientY, c: caseContext })
+                      }}
+                      title={caseContext ? '클릭 → 작업환경 열기 · 우클릭 → 메뉴' : todo.title}
+                    >
+                      <div className="todo-top">
+                        {isOpenView && (
+                          <input
+                            type="checkbox"
+                            className="todo-select-check"
+                            aria-label={`${todo.title} 선택`}
+                            checked={isSelected}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={() => toggleSelect(todo.id)}
+                          />
+                        )}
+                        <span className={`todo-status st-${todo.status}`}>
+                          {['completed', 'done'].includes(todo.status) && todo.title.startsWith('[기일기록]')
+                            ? '기일기록 저장'
+                            : statusKo(todo.status)}
+                        </span>
+                        {dday.text && <span className={`todo-dday tone-${dday.tone}`}>{dday.text}</span>}
+                        {todo.priority === 'high' && <span className="todo-priority-high">중요</span>}
+                        {caseTitle && <span className="todo-case-context">{caseTitle}</span>}
+                      </div>
+                      <div className="todo-title">{todo.title || '(제목 없음)'}</div>
+                      <div className="todo-quick-row" onClick={(e) => e.stopPropagation()}>
+                        {!['archived', 'closed'].includes(todo.status) && (
+                          <TodoStatusButtons
+                            todo={todo}
+                            disabled={!!busyId || loading || snapshot.loading}
+                            onChange={(next) => selectStatus(todo, next)}
+                          />
+                        )}
+                        {['pending', 'in_progress', 'open'].includes(todo.status) && (
+                          <span className="todo-reschedule-strip" role="group" aria-label="빠른 기한 미루기">
+                            <span className="muted small">미루기</span>
+                            <button type="button" className="todo-chip" onClick={() => quickReschedule(todo, addDaysKst(0))}>
+                              오늘
+                            </button>
+                            <button type="button" className="todo-chip" onClick={() => quickReschedule(todo, addDaysKst(1))}>
+                              내일
+                            </button>
+                            <button type="button" className="todo-chip" onClick={() => quickReschedule(todo, addDaysKst(7))}>
+                              +7일
+                            </button>
+                          </span>
+                        )}
+                        {caseUi && ['pending', 'in_progress', 'open'].includes(todo.status) && (
+                          <button
+                            type="button"
+                            className="todo-small"
+                            aria-pressed={isFocused}
+                            disabled={caseUi.busy || !caseUi.state}
+                            onClick={() => toggleFocus(todo.id)}
+                          >
+                            {isFocused ? '오늘 선택 해제' : '오늘 선택'}
+                          </button>
+                        )}
+                      </div>
+                      <div className="todo-tags">
+                        {todoTags(todo).map((tag) => (
+                          <span key={tag}>{tag}</span>
+                        ))}
+                      </div>
+                      <div className="todo-meta">
+                        {todo.dueDate && <span>기한 {fmtDate(todo.dueDate)}</span>}
+                        {todo.reviewAt && <span>재확인 {fmtDate(todo.reviewAt)}</span>}
+                        {todo.priority && <span>중요도 {priorityKo(todo.priority)}</span>}
+                        {todo.court && <span>{todo.court}</span>}
+                        {todo.caseNumber && <span>{todo.caseNumber}</span>}
+                        {todo.caseName && <span>{todo.caseName}</span>}
+                        {todo.client && <span>의뢰인 {todo.client}</span>}
+                        {todo.opponent && <span>상대 {todo.opponent}</span>}
+                        {!todo.client && !todo.opponent && todo.partyNames && <span>당사자 {todo.partyNames}</span>}
+                      </div>
+                      {recent && <div className="todo-recent">진행 기록 · {recent.text}</div>}
+                      {['completed', 'done'].includes(todo.status) && (
+                        <p className="muted small">
+                          {todo.title.startsWith('[기일기록]')
+                            ? '기일기록 저장 · 후속 업무의 완료는 별도로 확인하세요.'
+                            : '할일 완료 기록 · 제출 여부는 원본 근거로 확인하세요.'}{' '}
+                          · {kstDateKey(todo.completedAt) ? fmtDate(todo.completedAt) : '완료일 확인 필요'}
+                        </p>
+                      )}
+                      <div className="todo-progress-row" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          className="todo-progress-input"
+                          placeholder="오늘 진행 내용"
+                          value={progressDraft}
+                          onChange={(e) => setProgressDrafts((drafts) => ({ ...drafts, [todo.id]: e.target.value }))}
+                          onKeyDown={(e) => {
+                            if (shouldSubmitInput(e)) appendProgress(todo)
+                          }}
+                        />
+                        <button className="todo-small" onClick={() => appendProgress(todo)} disabled={!progressDraft.trim()}>
+                          기록
+                        </button>
+                      </div>
+                      <div className="todo-progress-row" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          className="todo-progress-input"
+                          placeholder={capabilities?.createFields.includes('parentId') ? '같은 산출물의 자식 할일' : '관련 추가할일'}
+                          value={relatedInput}
+                          onChange={(e) => setRelatedInputs((drafts) => ({ ...drafts, [todo.id]: e.target.value }))}
+                          onKeyDown={(e) => {
+                            if (shouldSubmitInput(e)) addRelatedTodo(todo)
+                          }}
+                        />
+                        <button className="todo-small" onClick={() => addRelatedTodo(todo)} disabled={!relatedInput.trim()}>
+                          {capabilities?.createFields.includes('parentId') ? '자식 추가' : '추가'}
+                        </button>
+                      </div>
+                      {relatedInput && (
+                        <p className="todo-warning">추가할 할일에는 기한이 없습니다. 다른 기한·산출물은 별도 할일로 추가하세요.</p>
+                      )}
+                      <TodoDetails
+                        todo={todo}
+                        cases={caseOptions}
+                        parentTitle={snapshot.todos?.find((parent) => parent.id === todo.parentId)?.title}
+                        capabilities={capabilities}
+                        onOpenEvidenceFile={onOpenEvidenceFile}
+                        onChanged={changed}
+                        onComplete={() => completeTodo(todo)}
+                      />
+                      <div className="todo-actions" onClick={(e) => e.stopPropagation()}>
+                        {caseContext && (
+                          <button
+                            className="todo-small"
+                            onClick={() => openDefault(todo)}
+                          >
+                            사건 작업환경 열기
+                          </button>
+                        )}
+                        <button className="todo-small" onClick={() => setManualNext(todo)}>
+                          ＋ 다음 할일 추가
+                        </button>
+                        {onAskNextAction && (
+                          <button className="todo-small" onClick={() => onAskNextAction(todo)}>
+                            AI에게 다음 행동 제안받기
+                          </button>
+                        )}
+                        {onSendToWorkBoard && ['pending', 'in_progress', 'open'].includes(todo.status) && (
+                          <button className="todo-small" onClick={() => onSendToWorkBoard(todo)}>
+                            업무 보드에 맡기기
+                          </button>
+                        )}
+                        {['archived', 'closed'].includes(todo.status) && (
+                          <button className="todo-small good" onClick={() => completeTodo(todo)}>
+                            완료
+                          </button>
+                        )}
+                        {todo.status !== 'archived' && todo.status !== 'closed' && (
+                          <button className="todo-small" onClick={() => archiveTodo(todo)}>
+                            종료
+                          </button>
+                        )}
+                      </div>
+                    </fieldset>
+                  )
+                })}
               </div>
-              <div className="todo-progress-row" onClick={(e) => e.stopPropagation()}>
-                <input
-                  className="todo-progress-input"
-                  placeholder={capabilities?.createFields.includes('parentId') ? '같은 산출물의 자식 할일' : '관련 추가할일'}
-                  value={relatedInput}
-                  onChange={(e) =>
-                    setRelatedInputs((drafts) => ({ ...drafts, [todo.id]: e.target.value }))
-                  }
-                  onKeyDown={(e) => {
-                    if (shouldSubmitInput(e)) addRelatedTodo(todo)
-                  }}
-                />
-                <button className="todo-small" onClick={() => addRelatedTodo(todo)} disabled={!relatedInput.trim()}>
-                  {capabilities?.createFields.includes('parentId') ? '자식 추가' : '추가'}
-                </button>
-              </div>
-              {relatedInput && <p className="todo-warning">추가할 할일에는 기한이 없습니다. 다른 기한·산출물은 별도 할일로 추가하세요.</p>}
-              <TodoDetails todo={todo} parentTitle={snapshot.todos?.find((parent) => parent.id === todo.parentId)?.title} capabilities={capabilities} onOpenEvidenceFile={onOpenEvidenceFile} onChanged={changed} onComplete={() => completeTodo(todo)} />
-              <div className="todo-actions" onClick={(e) => e.stopPropagation()}>
-                {onAskNextAction && <button className="todo-small" onClick={() => onAskNextAction(todo)}>AI에게 다음 행동 제안받기</button>}
-                {['archived', 'closed'].includes(todo.status) && <button className="todo-small good" onClick={() => completeTodo(todo)}>완료</button>}
-                {todo.status !== 'archived' && todo.status !== 'closed' && (
-                  <button className="todo-small" onClick={() => archiveTodo(todo)}>
-                    종료
-                  </button>
-                )}
-              </div>
-            </fieldset>
-          )
-        })}</div>}</section>)}
+            )}
+          </section>
+        ))}
       </div>
 
-      {resolution && <TodoResolution todo={resolution.todo} action={resolution.action} progressText={progressDrafts[resolution.todo.id]?.trim() || undefined} onClose={() => setResolution(null)} onSaved={() => {
-        setProgressDrafts((drafts) => ({ ...drafts, [resolution.todo.id]: '' })); setResolution(null); changed()
-      }} />}
-      {caseReview && <CaseTaskReview closureSupported={capabilities?.caseClosure ?? false} caseId={caseReview.id} title={caseReview.title} onClose={() => setCaseReview(null)} onChanged={changed} />}
-      {bulkTodos && <BulkTodoClosure todos={bulkTodos} onClose={() => setBulkTodos(null)} onChanged={changed} />}
+      {resolution && (
+        <TodoResolution
+          todo={resolution.todo}
+          action={resolution.action}
+          progressText={progressDrafts[resolution.todo.id]?.trim() || undefined}
+          onClose={() => setResolution(null)}
+          onSaved={() => {
+            setProgressDrafts((drafts) => ({ ...drafts, [resolution.todo.id]: '' }))
+            setResolution(null)
+            changed()
+          }}
+        />
+      )}
+      {manualNext && (
+        <ManualNextTodoDialog
+          sourceTodo={manualNext}
+          capabilities={capabilities}
+          canSelectAsNext={!!caseUi?.state}
+          onClose={() => setManualNext(null)}
+          onSaved={(created, opts) => {
+            if (opts.selectAsNext && created.caseId && caseUi?.state) {
+              void caseUi.update({ selectedTaskByCase: { ...caseUi.state.ui.selectedTaskByCase, [created.caseId]: created.id } })
+            }
+            setNotice(`다음 할일 「${created.title}」을(를) 추가했습니다.`)
+            setManualNext(null)
+            changed()
+          }}
+        />
+      )}
+      {caseReview && (
+        <CaseTaskReview
+          closureSupported={capabilities?.caseClosure ?? false}
+          caseId={caseReview.id}
+          title={caseReview.title}
+          onClose={() => setCaseReview(null)}
+          onChanged={changed}
+        />
+      )}
+      {bulkTodos && <BulkTodoClosure todos={bulkTodos} onClose={() => setBulkTodos(null)} onChanged={() => { setSelectedIds(new Set()); changed() }} />}
       {menu && onOpenWorkspace && (
         <CaseContextMenu
           menu={menu}

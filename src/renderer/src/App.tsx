@@ -92,6 +92,8 @@ import { isActiveHearing } from './dashboard/hearings'
 import TodosDashboard from './dashboard/TodosDashboard'
 import TodayTodos from './dashboard/TodayTodos'
 import TodoSummary, { TodoHeaderBadge } from './dashboard/TodoSummary'
+import TodoSidebar from './dashboard/TodoSidebar'
+import { ManualNextTodoDialog } from './dashboard/TodoDetails'
 import { todoAgentPrompt } from '../../shared/agentTodo'
 import { useTodoSnapshot, type TodoSnapshot } from './dashboard/useTodoSnapshot'
 import { useCaseManagementUi } from './dashboard/useCaseManagementUi'
@@ -7252,22 +7254,58 @@ export default function App(): JSX.Element {
       .finally(() => { if (!cancelled) setSummaryHearingsLoading(false) })
     return () => { cancelled = true }
   }, [jsNonce, todoSnapshot.hasToken, todoSnapshot.fetchedAt])
+  const [manualNextTodo, setManualNextTodo] = useState<JsTodo | null>(null)
+  const [todoSummaryOpen, setTodoSummaryOpen] = useState(false)
+  const [activeTodoFilter, setActiveTodoFilter] = useState<TodoFilter>('open')
   const openTodoSummary = (filter: TodoFilter = 'open'): void => {
     setTodoCaseFilter('')
     setTodoFilter(filter)
+    setActiveTodoFilter(filter)
     setTodoFilterNonce((value) => value + 1)
+    setTodoSummaryOpen(false)
+    setSidebarView('files')
     setMode('todos')
+  }
+  const sendTodoToWorkBoard = (todo: JsTodo): void => {
+    const caseInfo = [todo.court, todo.caseNumber, todo.caseName, todo.client].filter(Boolean).join(' · ')
+    const recentProgress = todo.progress?.at(-1)?.text
+    const lines = [
+      todo.title,
+      '',
+      caseInfo ? `- 사건: ${caseInfo}` : '',
+      todo.dueDate ? `- 기한: ${kstDateKey(todo.dueDate) || todo.dueDate}` : '',
+      todo.waitingFor ? `- 대기 사항: ${todo.waitingFor}` : '',
+      todo.notes?.trim() ? `- 메모:\n${todo.notes.trim()}` : '',
+      recentProgress ? `- 최근 진행 기록: ${recentProgress}` : ''
+    ].filter((line, i) => line || i === 1)
+    const seedText = lines.join('\n').trim()
+    const matchedCaseTab = todo.caseId
+      ? caseTabsRef.current.find((tab) => tab.meta?.jsId === todo.caseId)
+      : undefined
+    const matchedWorkspace = matchedCaseTab
+      ? matchedCaseTab.ssh && matchedCaseTab.profileId && matchedCaseTab.remotePath
+        ? remoteUri(matchedCaseTab.profileId, matchedCaseTab.remotePath)
+        : matchedCaseTab.drafts
+      : undefined
+    if (matchedWorkspace) {
+      selectBoard(matchedWorkspace, 'bulk', boardSource, seedText, true)
+    } else {
+      void openBoard('bulk', undefined, seedText, true)
+    }
   }
   const selectedWorkspaceTask = todoSnapshot.todos?.find((todo) => todo.id ===
     caseUi.state?.ui.selectedTaskByCase[currentCase?.meta?.jsId ?? ''] &&
     todo.caseId === currentCase?.meta?.jsId && todo.type !== 'memo' && ['pending', 'in_progress'].includes(todo.status))
   const todoSummary = <><TodoSummary snapshot={todoSnapshot} onFilter={openTodoSummary}
+    onTodoCreated={() => setTodoNonce((n) => n + 1)}
     hearingSummary={hearingSummary}
     upcomingHearings={upcomingHearings} hearingsComplete={hearingsComplete}
     onOpenCase={(c) => void openCaseDefault(c)}
     hearingsLoading={summaryHearingsLoading} hearingsError={summaryHearingsError} />
-    <TodayTodos snapshot={todoSnapshot} caseUi={caseUi} onChanged={() => setTodoNonce((n) => n + 1)}
-      onStartTask={startCaseTask} onAskNextAction={askNextAction} onOpenTodos={() => openTodoSummary()} />
+    <TodayTodos snapshot={todoSnapshot} caseUi={caseUi} hideSnapshotState
+      onChanged={() => setTodoNonce((n) => n + 1)}
+      onStartTask={startCaseTask} onAskNextAction={askNextAction}
+      onSendToWorkBoard={sendTodoToWorkBoard} onOpenTodos={() => openTodoSummary()} />
   </>
 
   // 설정창에서 JuriSupport 토큰을 바꾸면 기일·할 일 패널도 새로고침한다.
@@ -8959,6 +8997,22 @@ export default function App(): JSX.Element {
       onHearingRecord={(c) => void openHearingRecordForCase(c)}
       jsNonce={jsNonce}
       todoSnapshot={todoSnapshot}
+      todoSidebar={
+        <TodoSidebar
+          snapshot={todoSnapshot}
+          caseUi={caseUi}
+          activeFilter={activeTodoFilter}
+          activeCaseId={todoCaseFilter}
+          onSelectFilter={openTodoSummary}
+          onSelectCase={(caseId) => {
+            setTodoCaseFilter(caseId)
+            setTodoFilter('open')
+            setActiveTodoFilter('open')
+            setTodoFilterNonce((v) => v + 1)
+            setMode('todos')
+          }}
+        />
+      }
       onTodoChanged={() => setTodoNonce((n) => n + 1)}
       pendingCreate={pendingCreate}
       onRequestCreate={(dir, type) => setPendingCreate({ type, dir })}
@@ -9207,15 +9261,33 @@ export default function App(): JSX.Element {
     if (side === 'left' && mode === 'todos') {
       return (
         <div className="work-pane work-left todo-work-pane" key="todos" data-work-side="left">
-          {todoSummary}
+          <details
+            className="todo-summary-fold"
+            open={todoSummaryOpen}
+            onToggle={(e) => setTodoSummaryOpen(e.currentTarget.open)}
+          >
+            <summary className="todo-summary-fold-bar">
+              <span>오늘 요약 · 기일 · 오늘 선택</span>
+              <span className="muted small">
+                {hearingSummary ? `오늘 기일 ${hearingSummary.todayCount} · 7일 기일 ${hearingSummary.weekCount}` : '기일 확인'}
+                {todoSnapshot.todos ? ` · 열린 할일 ${todoSnapshot.todos.filter((t) => (!t.type || t.type === 'todo') && ['pending', 'in_progress', 'open'].includes(t.status)).length}건` : ''}
+              </span>
+            </summary>
+            {todoSummary}
+          </details>
           <TodosDashboard
             snapshot={todoSnapshot}
+            caseUi={caseUi}
+            hideSnapshotState={todoSummaryOpen}
             initialCaseId={todoCaseFilter}
             onStartTask={startCaseTask}
             onAskNextAction={askNextAction}
+            onSendToWorkBoard={sendTodoToWorkBoard}
             onOpenEvidenceFile={(path, label) => { openFile(path, label ?? fileNameFromPath(path)) }}
             initialFilter={todoFilter}
             filterNonce={todoFilterNonce}
+            onFilterChange={setActiveTodoFilter}
+            onCaseFilterChange={setTodoCaseFilter}
             nonce={todoNonce}
             onChanged={() => setTodoNonce((n) => n + 1)}
             onOpenWorkspace={openCaseWorkspace}
@@ -9702,6 +9774,7 @@ export default function App(): JSX.Element {
       return
     }
     setMode(nextMode)
+    if (nextMode === 'todos') setSidebarView('files')
     setExplorerVisible(true)
     if (nextMode === 'viewer' || nextMode === 'explorer') shareSelection(sharedUiCase(activeCaseTabIdRef.current), {
       kind: 'view', id: nextMode === 'viewer' ? 'records' : 'files'
@@ -10190,8 +10263,23 @@ export default function App(): JSX.Element {
             {selectedWorkspaceTask.waitingFor ? `대기 · ${selectedWorkspaceTask.waitingFor}` : ''}
             {selectedWorkspaceTask.reviewAt ? ` · 재확인 ${kstDateKey(selectedWorkspaceTask.reviewAt) || '날짜 확인 필요'}` : ''}</span>
           <button className="todo-small" onClick={() => openCaseTodos(selectedWorkspaceTask.caseId!)}>사건 업무</button>
+          <button className="todo-small" onClick={() => setManualNextTodo(selectedWorkspaceTask)}>＋ 다음 할일</button>
           <button className="todo-small" onClick={() => askNextAction(selectedWorkspaceTask)}>다음 행동 제안</button>
         </div>}
+        {manualNextTodo && (
+          <ManualNextTodoDialog
+            sourceTodo={manualNextTodo}
+            canSelectAsNext={!!caseUi.state}
+            onClose={() => setManualNextTodo(null)}
+            onSaved={(created, opts) => {
+              if (opts.selectAsNext && created.caseId && caseUi.state) {
+                void caseUi.update({ selectedTaskByCase: { ...caseUi.state.ui.selectedTaskByCase, [created.caseId]: created.id } })
+              }
+              setManualNextTodo(null)
+              setTodoNonce((value) => value + 1)
+            }}
+          />
+        )}
         {nextActionRequest && <NextActionProposal key={nextActionRequest.id} request={nextActionRequest}
           activeCaseId={currentCase?.meta?.jsId} onClose={() => setNextActionRequest(null)}
           onSaved={() => setTodoNonce((value) => value + 1)} />}
@@ -11444,6 +11532,7 @@ function DocsPanel({
   onHearingRecord,
   jsNonce,
   todoSnapshot,
+  todoSidebar,
   onTodoChanged,
   pendingCreate,
   onRequestCreate,
@@ -11489,6 +11578,7 @@ function DocsPanel({
   onHearingRecord?: (c: JsCase) => void
   jsNonce: number
   todoSnapshot: TodoSnapshot
+  todoSidebar?: ReactNode
   onTodoChanged: () => void
 	  pendingCreate: PendingCreateRequest | null
   onRequestCreate: (dir: string, type: 'file' | 'folder') => void
@@ -11758,7 +11848,7 @@ function DocsPanel({
             onTodoChanged={onTodoChanged}
           />
         )}
-        {mode === 'todos' && <div className="muted pad small">오늘 요약에서 기한과 선택한 업무를 확인하세요.</div>}
+        {mode === 'todos' && (todoSidebar ?? <div className="muted pad small">오늘 요약에서 기한과 선택한 업무를 확인하세요.</div>)}
       </div>
     </div>
   )

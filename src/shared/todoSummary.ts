@@ -1,9 +1,15 @@
-export type TodoFilter = 'open' | 'overdue' | 'overdue30' | 'undated' | 'undated60' | 'stale30' | 'review'
+export type TodoFilter = 'open' | 'today' | 'week' | 'overdue' | 'overdue30' | 'waiting' | 'high' | 'undated' | 'undated60' | 'stale30' | 'review'
+export type TodoSortMode = 'due' | 'priority' | 'updated' | 'created'
+export type TodoGroupMode = 'case' | 'timeline'
+export type TodoTimelineBucket = 'overdue' | 'today' | 'week' | 'later' | 'undated'
+
 export interface SummaryTodo {
   id: string
   title: string
   status: string
   type?: string
+  priority?: string | null
+  waitingFor?: string | null
   dueDate?: string | null
   reviewAt?: string | null
   createdAt?: string
@@ -28,6 +34,41 @@ export function kstDateKey(value: string | Date | number | null | undefined): st
   return Number.isFinite(time) ? new Date(time + KST).toISOString().slice(0, 10) : null
 }
 
+/** Returns a YYYY-MM-DD calendar date in KST offset by `days` from `base` (default: today). */
+export function addDaysKst(days: number, base: Date | string | number = new Date()): string {
+  const key = kstDateKey(base)
+  if (!key) throw new Error('기준 날짜를 확인해 주세요.')
+  return new Date(Date.parse(`${key}T00:00:00Z`) + days * DAY).toISOString().slice(0, 10)
+}
+
+export function todoDDay(
+  dueDate: string | null | undefined,
+  now: Date | string | number = new Date()
+): { text: string; tone: 'overdue' | 'today' | 'soon' | 'normal' | 'none' } {
+  const today = kstDateKey(now)
+  const due = kstDateKey(dueDate)
+  if (!today || !due) return { text: '', tone: 'none' }
+  const diff = Math.round((Date.parse(`${due}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / DAY)
+  if (diff < 0) return { text: `D+${Math.abs(diff)}`, tone: 'overdue' }
+  if (diff === 0) return { text: '오늘 마감', tone: 'today' }
+  if (diff <= 3) return { text: `D-${diff}`, tone: 'soon' }
+  return { text: `D-${diff}`, tone: 'normal' }
+}
+
+export function todoTimelineBucket(
+  dueDate: string | null | undefined,
+  now: Date | string | number = new Date()
+): TodoTimelineBucket {
+  const today = kstDateKey(now)
+  const due = kstDateKey(dueDate)
+  if (!today || !due) return 'undated'
+  const diff = Math.round((Date.parse(`${due}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / DAY)
+  if (diff < 0) return 'overdue'
+  if (diff === 0) return 'today'
+  if (diff <= 7) return 'week'
+  return 'later'
+}
+
 export function setTodoDate(original: string | null | undefined, dateKey: string): string {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || kstDateKey(dateKey) !== dateKey) throw new Error('날짜를 확인해 주세요.')
   let clock = '23:59:00.000'
@@ -42,11 +83,29 @@ function age(value: string | null | undefined, today: string): number | null {
   const key = kstDateKey(value)
   return key ? (Date.parse(today) - Date.parse(key)) / DAY : null
 }
+function priorityRank(priority?: string | null): number {
+  if (priority === 'high') return 0
+  if (priority === 'medium' || priority === 'normal') return 1
+  if (priority === 'low') return 2
+  return 3
+}
 export function compareTodos(a: SummaryTodo, b: SummaryTodo): number {
   const aDue = kstDateKey(a.dueDate)
   const bDue = kstDateKey(b.dueDate)
   if (!!aDue !== !!bDue) return aDue ? -1 : 1
   return (aDue ?? kstDateKey(a.createdAt) ?? '9999').localeCompare(bDue ?? kstDateKey(b.createdAt) ?? '9999') || a.id.localeCompare(b.id)
+}
+export function compareTodosBy(a: SummaryTodo, b: SummaryTodo, mode: TodoSortMode): number {
+  if (mode === 'priority') {
+    return priorityRank(a.priority) - priorityRank(b.priority) || compareTodos(a, b)
+  }
+  if (mode === 'updated') {
+    return (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || compareTodos(a, b)
+  }
+  if (mode === 'created') {
+    return (b.createdAt ?? '').localeCompare(a.createdAt ?? '') || compareTodos(a, b)
+  }
+  return compareTodos(a, b)
 }
 export function filterTodos<T extends SummaryTodo>(todos: T[], filter: TodoFilter, now: Date | string | number = new Date()): T[] {
   const today = kstDateKey(now)
@@ -55,8 +114,12 @@ export function filterTodos<T extends SummaryTodo>(todos: T[], filter: TodoFilte
     .filter((todo) => {
       const dueAge = age(todo.dueDate, today)
       switch (filter) {
+        case 'today': return dueAge === 0
+        case 'week': return dueAge !== null && dueAge <= 0 && dueAge >= -7
         case 'overdue': return dueAge !== null && dueAge > 0
         case 'overdue30': return dueAge !== null && dueAge >= 30
+        case 'waiting': return !!todo.waitingFor?.trim()
+        case 'high': return todo.priority === 'high'
         case 'undated': return !todo.dueDate
         case 'undated60': return !todo.dueDate && (age(todo.createdAt, today) ?? -1) >= 60
         case 'stale30': return todo.status === 'in_progress' && (age(todo.updatedAt, today) ?? -1) >= 30
@@ -65,10 +128,24 @@ export function filterTodos<T extends SummaryTodo>(todos: T[], filter: TodoFilte
       }
     }).sort(compareTodos)
 }
-export function summarizeTodos(todos: SummaryTodo[], now: Date | string | number = new Date()): { openCount: number; overdueCount: number; undatedCount: number; staleCount: number; reviewCount: number } {
+export function summarizeTodos(todos: SummaryTodo[], now: Date | string | number = new Date()): {
+  openCount: number
+  todayCount: number
+  weekCount: number
+  overdueCount: number
+  waitingCount: number
+  highPriorityCount: number
+  undatedCount: number
+  staleCount: number
+  reviewCount: number
+} {
   return {
     openCount: filterTodos(todos, 'open', now).length,
+    todayCount: filterTodos(todos, 'today', now).length,
+    weekCount: filterTodos(todos, 'week', now).length,
     overdueCount: filterTodos(todos, 'overdue', now).length,
+    waitingCount: filterTodos(todos, 'waiting', now).length,
+    highPriorityCount: filterTodos(todos, 'high', now).length,
     undatedCount: filterTodos(todos, 'undated', now).length,
     staleCount: filterTodos(todos, 'stale30', now).length,
     reviewCount: filterTodos(todos, 'review', now).length

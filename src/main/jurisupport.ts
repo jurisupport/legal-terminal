@@ -950,7 +950,18 @@ async function taskWriteArgs(input: TodoMutationInput, create: boolean): Promise
   if (input.teamId !== undefined && input.teamId !== null && (!Number.isSafeInteger(input.teamId) || input.teamId <= 0)) throw new Error('팀 식별자를 확인해 주세요.')
   const args = compactRecord({ title: input.title, content: mergeCaseInfoWithNotes(input), dueDate: toMcpDateTime(input.dueDate), type: create ? input.type ?? 'todo' : input.type, caseId: create ? input.caseId : undefined })
   if (input.notes !== undefined && !mergeCaseInfoWithNotes(input)) args.content = ''
-  const extras = compactRecord({ waitingFor: input.waitingFor === undefined ? undefined : input.waitingFor?.trim() || null, assigneeId: input.assigneeId, visibility: input.visibility, teamId: input.teamId, reviewAt: toMcpDateTime(input.reviewAt), parentId: input.parentId, evidence: input.evidence, priority: input.priority === undefined ? undefined : normalizePriority(input.priority), version: input.version })
+  const extras = compactRecord({
+    waitingFor: input.waitingFor === undefined ? undefined : input.waitingFor?.trim() || null,
+    assigneeId: input.assigneeId,
+    visibility: input.visibility,
+    teamId: input.teamId,
+    reviewAt: toMcpDateTime(input.reviewAt),
+    parentId: input.parentId,
+    evidence: input.evidence,
+    priority: input.priority === undefined ? undefined : normalizePriority(input.priority),
+    caseId: !create ? input.caseId : undefined,
+    version: input.version
+  })
   if (input.priority !== undefined && !normalizePriority(input.priority)) throw new Error('중요도를 확인해 주세요.')
   if (Object.keys(extras).length || (!create && input.type)) {
     const capabilities = await todoCapabilities()
