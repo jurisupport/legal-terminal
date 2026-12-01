@@ -183,12 +183,18 @@ console.log('todo summary, pagination, legacy capabilities, preservation, and ac
 
 // Minimal hook harness: run actual effect callbacks with controllable IPC promises/events.
 const effects=[]; const listeners=new Map(); const timers=new Map(); const pendingLists=[]
-let state; let timerId=0; let token=true
+const states=[]; let state; let timerId=0; let token=true
 const hookExports={}
 const hookCode=ts.transpileModule(readFileSync(new URL('../src/renderer/src/dashboard/useTodoSnapshot.ts',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText
-const harness={exports:hookExports,Date,Promise,Array,Error,String,
+const harness={exports:hookExports,Date,Promise,Array,Error,String,Object,
   require(name){
-    if(name==='react') return {useState(initial){state=initial; return [initial,(update)=>{state=typeof update==='function'?update(state):update}]},useRef:current=>({current}),useCallback:fn=>fn,useEffect:fn=>{effects.push(fn)}}
+    if(name==='react') return {
+      useState(initial){
+        const slot=states.length; states.push(initial); if(slot===0) state=initial
+        return [initial,(update)=>{states[slot]=typeof update==='function'?update(states[slot]):update; if(slot===0) state=states[slot]}]
+      },
+      useRef:current=>({current}),useCallback:fn=>fn,useMemo:fn=>fn(),useEffect:fn=>{effects.push(fn)}
+    }
     if(name==='../../../shared/todoSummary')return summary
     throw new Error(name)
   },
