@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type MutableRefObject } from 'react'
+import { clearSavedScroll, useScrollMemory } from '../utils/scrollMemory'
 import { IconSettings, IconSync, IconWorkLog } from '../icons/Icons'
 import type {
   CaseActivity,
+  CaseClosurePreview,
   CaseSessionSummary,
   FolderActivity,
   JsCase,
@@ -21,9 +23,11 @@ import { invalidateCaseActivity, loadCaseActivity, loadFolderActivity } from './
 import {
   clearCaseListCache,
   listCasesCached,
+  patchCachedCaseStatus,
   readCachedCaseList,
   type CaseListParams
 } from './caseListCache'
+import { EXIT_ANIMATION_MS, RESTORE_ANIMATION_MS } from './TodoStatusButtons'
 
 import { buildCaseManagement, emptyCaseManagementUi } from '../../../shared/caseManagement'
 import { kstDateKey } from '../../../shared/todoSummary'
@@ -74,6 +78,13 @@ function caseListParams(q?: string, refresh = false, status = 'active'): CaseLis
   }
 }
 
+export interface PersistedCasesViewState {
+  status: string
+  search: string
+  detail: Record<string, JsCase>
+  historyOpen: Record<string, boolean>
+}
+
 /** JuriSupport(본체) 사건 대시보드. 좌클릭=작업환경 열기, 우클릭=컨텍스트 메뉴. */
 function CasesDashboardContent({
   onOpenWorkspace,
@@ -87,7 +98,7 @@ function CasesDashboardContent({
   onResumeSession,
   onResumePath,
   onOpenWorkLog,
-  onChanged, snapshot, caseUi, onStartTask, onAskNextAction, onOpenTodos, hearings
+  onChanged, snapshot, caseUi, onStartTask, onAskNextAction, onOpenTodos, hearings, viewStateRef
 }: {
   snapshot?: TodoSnapshot
   caseUi?: CaseManagementUiController
@@ -96,6 +107,7 @@ function CasesDashboardContent({
   onAskNextAction?: (todo: JsTodo) => void
   onOpenTodos?: (caseId: string) => void
   hearings?: JsUpcomingHearing[]
+  viewStateRef?: MutableRefObject<PersistedCasesViewState | null>
   onOpenWorkspace: (c: JsCase) => void
   onOpenDefault?: (c: JsCase) => void
   onOpenRemote?: (c: JsCase, profile: SshProfile) => void
@@ -116,25 +128,56 @@ function CasesDashboardContent({
   onChanged?: () => void
 }): JSX.Element {
   const [taskCase, setTaskCase] = useState<JsCase | null>(null)
-  const [statusReview, setStatusReview] = useState<{ c: JsCase; target: string } | null>(null)
+  const [statusReview, setStatusReview] = useState<{ c: JsCase; target: string; preview?: CaseClosurePreview } | null>(null)
   const [statusNotice, setStatusNotice] = useState('')
   const [recoveryCases, setRecoveryCases] = useState<JsCase[] | null>(null)
   const [capabilities, setCapabilities] = useState<TodoCapabilities | null>(null)
+  const [optimisticCaseStatus, setOptimisticCaseStatus] = useState<Record<string, CaseStatusValue>>({})
+  const [exitingCaseIds, setExitingCaseIds] = useState<Record<string, CaseStatusValue>>({})
+  const [restoringCaseIds, setRestoringCaseIds] = useState<Record<string, number>>({})
   const loadGeneration = useRef(0)
-  useEffect(() => () => { loadGeneration.current++ }, [])
+  const mountedRef = useRef(true)
+  const caseOpSeqRef = useRef(0)
+  const pendingCaseOpsRef = useRef<Map<string, number>>(new Map())
+  const exitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+  const restoreTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      loadGeneration.current++
+      for (const timer of exitTimersRef.current.values()) clearTimeout(timer)
+      for (const timer of restoreTimersRef.current.values()) clearTimeout(timer)
+      exitTimersRef.current.clear()
+      restoreTimersRef.current.clear()
+    }
+  }, [])
   const changedTasks = (): void => { snapshot?.refresh(); onChanged?.() }
   const [tokenReady, setTokenReady] = useState<boolean | null>(null)
   // 토큰이 저장돼 있는데 복호화가 안 되는 상태(앱 업데이트 후 키체인 접근 거부) — 재입력 안내용
   const [tokenLocked, setTokenLocked] = useState(false)
+  const savedView = viewStateRef?.current ?? null
+  const initialStatus = savedView?.status ?? 'active'
+  const initialSearch = savedView?.search ?? ''
   const [cases, setCases] = useState<JsCase[] | null>(
-    () => readCachedCaseList({ status: 'active' }) ?? null
+    () => readCachedCaseList(caseListParams(initialSearch, false, initialStatus)) ?? null
   )
-  const management = buildCaseManagement(cases ?? [], snapshot?.todos ?? [], caseUi?.state?.ui ?? emptyCaseManagementUi())
+  const displayedCases = cases
+    ? cases.map((c) => {
+        const override = optimisticCaseStatus[c.id]
+        return override ? { ...c, status: override } : c
+      })
+    : null
+  const management = buildCaseManagement(displayedCases ?? [], snapshot?.todos ?? [], caseUi?.state?.ui ?? emptyCaseManagementUi())
   const rowsByCase = new Map(management.cases.map((row) => [row.case.id, row]))
   const [err, setErr] = useState('')
   const [loading, setLoading] = useState(false)
-  const [search, setSearch] = useState('')
-  const [status, setStatus] = useState('active')
+  const [search, setSearch] = useState(initialSearch)
+  const [status, setStatus] = useState(initialStatus)
+  const statusRef = useRef(status)
+  statusRef.current = status
+  const searchRef = useRef(search)
+  searchRef.current = search
   const [view, setViewState] = useState<'cases' | 'log'>(lastDashView)
   const setView = (v: 'cases' | 'log'): void => {
     lastDashView = v
@@ -142,10 +185,20 @@ function CasesDashboardContent({
   }
   const [tokenInput, setTokenInput] = useState('')
   const [menu, setMenu] = useState<CaseContextMenuState | null>(null)
-  const [detail, setDetail] = useState<Record<string, JsCase>>({}) // 펼친 사건 상세
+  const [detail, setDetail] = useState<Record<string, JsCase>>(() => savedView?.detail ?? {}) // 펼친 사건 상세
   const [activity, setActivity] = useState<Record<string, CaseActivity>>({}) // 사건별 최근 작업
   const [folders, setFolders] = useState<FolderActivity[]>([]) // 사건 미연결 폴더 작업
-  const [historyOpen, setHistoryOpen] = useState<Record<string, boolean>>({}) // 펼친 작업 이력
+  const [historyOpen, setHistoryOpen] = useState<Record<string, boolean>>(() => savedView?.historyOpen ?? {}) // 펼친 작업 이력
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const { onScroll: onDashScroll, reset: resetDashScroll } = useScrollMemory(
+    scrollRef,
+    view === 'cases' ? 'cases-dashboard-scroll' : null,
+    { contentSignature: cases && cases.length > 0 ? 1 : 0 }
+  )
+  useEffect(() => {
+    if (!viewStateRef) return
+    viewStateRef.current = { status, search, detail, historyOpen }
+  }, [viewStateRef, status, search, detail, historyOpen])
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const defaultOpenProfile = defaultOpenProfileId
     ? sshProfiles.find((p) => p.id === defaultOpenProfileId)
@@ -201,8 +254,8 @@ function CasesDashboardContent({
       void window.lt.todo.capabilities().then((r) => setCapabilities(r.ok ? r.capabilities ?? null : null)).catch(() => setCapabilities(null))
       if (refresh) {
         clearCaseListCache()
-        load(undefined, true)
-      } else load()
+        load(initialSearch, true, initialStatus)
+      } else load(initialSearch, false, initialStatus)
     }
     window.lt.js.tokenStatus().then((st) => applyTokenStatus(st, false))
     // 설정창에서 토큰을 바꾸면 즉시 반영
@@ -246,15 +299,147 @@ function CasesDashboardContent({
   const refreshCases = (): void => {
     clearCaseListCache()
     setDetail({})
-    load(search.trim(), true)
+    load(searchRef.current.trim(), true, statusRef.current)
     onChanged?.()
   }
 
+  const clearCaseExitTimer = (id: string): void => {
+    const timer = exitTimersRef.current.get(id)
+    if (timer) {
+      clearTimeout(timer)
+      exitTimersRef.current.delete(id)
+    }
+  }
+
+  const clearAllCaseExits = (): void => {
+    for (const timer of exitTimersRef.current.values()) clearTimeout(timer)
+    exitTimersRef.current.clear()
+    setExitingCaseIds({})
+  }
+
+  const triggerCaseRestore = (id: string): void => {
+    const existing = restoreTimersRef.current.get(id)
+    if (existing) clearTimeout(existing)
+    setRestoringCaseIds((prev) => ({ ...prev, [id]: Date.now() }))
+    const timer = setTimeout(() => {
+      restoreTimersRef.current.delete(id)
+      if (!mountedRef.current) return
+      setRestoringCaseIds((prev) => {
+        if (!(id in prev)) return prev
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
+    }, RESTORE_ANIMATION_MS)
+    restoreTimersRef.current.set(id, timer)
+  }
+
+  const ensureCasePresent = (original: JsCase): void => {
+    setCases((prev) => {
+      if (!prev) return prev
+      const idx = prev.findIndex((item) => item.id === original.id)
+      if (idx !== -1) {
+        if (prev[idx].status === original.status) return prev
+        const next = prev.slice()
+        next[idx] = { ...next[idx], status: original.status }
+        return next
+      }
+      return [original, ...prev]
+    })
+  }
+
+  const startCaseExitAnimation = (id: string, nextStatus: CaseStatusValue): { exitPromise: Promise<void>; cancelExit: () => void } => {
+    const willLeave = statusRef.current !== 'all' && nextStatus !== statusRef.current
+    if (!willLeave) {
+      return { exitPromise: Promise.resolve(), cancelExit: () => {} }
+    }
+    clearCaseExitTimer(id)
+    setExitingCaseIds((prev) => ({ ...prev, [id]: nextStatus }))
+    let resolveExit!: () => void
+    const exitPromise = new Promise<void>((resolve) => {
+      resolveExit = resolve
+    })
+    const timer = setTimeout(() => {
+      exitTimersRef.current.delete(id)
+      if (mountedRef.current) {
+        setExitingCaseIds((prev) => {
+          if (!(id in prev)) return prev
+          const next = { ...prev }
+          delete next[id]
+          return next
+        })
+      }
+      resolveExit()
+    }, EXIT_ANIMATION_MS)
+    exitTimersRef.current.set(id, timer)
+    return {
+      exitPromise,
+      cancelExit: () => {
+        clearCaseExitTimer(id)
+        if (mountedRef.current) {
+          setExitingCaseIds((prev) => {
+            if (!(id in prev)) return prev
+            const next = { ...prev }
+            delete next[id]
+            return next
+          })
+        }
+        resolveExit()
+      }
+    }
+  }
+
+  const commitCaseStatusAfterReview = (targetCase: JsCase, nextStatus: CaseStatusValue): void => {
+    setOptimisticCaseStatus((prev) => ({ ...prev, [targetCase.id]: nextStatus }))
+    const { exitPromise } = startCaseExitAnimation(targetCase.id, nextStatus)
+    patchCachedCaseStatus(targetCase.id, nextStatus)
+    void exitPromise.then(() => {
+      if (!mountedRef.current) return
+      setCases((prev) =>
+        prev ? prev.map((item) => (item.id === targetCase.id ? { ...item, status: nextStatus } : item)) : prev
+      )
+      setOptimisticCaseStatus((prev) => {
+        if (!(targetCase.id in prev)) return prev
+        const next = { ...prev }
+        delete next[targetCase.id]
+        return next
+      })
+      clearCaseListCache()
+      load(searchRef.current.trim(), true, statusRef.current)
+      onChanged?.()
+    })
+  }
+
   const changeCaseStatus = async (c: JsCase, nextStatus: CaseStatusValue): Promise<void> => {
-    if (!c.id || c.status === nextStatus) return
+    const currentStatus = optimisticCaseStatus[c.id] ?? c.status
+    if (!c.id || currentStatus === nextStatus) return
+    if (pendingCaseOpsRef.current.has(c.id)) return
     setErr('')
     setStatusNotice('')
     const label = [c.caseNumber, c.caseName].filter(Boolean).join(' · ') || '사건'
+
+    // 로컬 스냅샷에 이미 열린 할일이 있는 경우 불필요한 퇴장/복구 깜빡임 없이 바로 검토 모달을 연다.
+    if (
+      nextStatus !== 'active' &&
+      snapshot?.todos &&
+      !snapshot.error &&
+      management.openTasks.some((todo) => todo.caseId === c.id)
+    ) {
+      setStatusReview({ c, target: nextStatus })
+      return
+    }
+
+    const opId = ++caseOpSeqRef.current
+    pendingCaseOpsRef.current.set(c.id, opId)
+    setRestoringCaseIds((prev) => {
+      if (!(c.id in prev)) return prev
+      const next = { ...prev }
+      delete next[c.id]
+      return next
+    })
+    setOptimisticCaseStatus((prev) => ({ ...prev, [c.id]: nextStatus }))
+    const { exitPromise, cancelExit } = startCaseExitAnimation(c.id, nextStatus)
+
     try {
       const previewRes = await window.lt.js.caseClosurePreview(c.id)
       if (!previewRes.ok || !previewRes.preview) {
@@ -262,7 +447,17 @@ function CasesDashboardContent({
       }
       const { preview } = previewRes
       if (nextStatus !== 'active' && (preview.blocked || preview.tasks.length > 0)) {
-        setStatusReview({ c, target: nextStatus })
+        cancelExit()
+        if (pendingCaseOpsRef.current.get(c.id) === opId) pendingCaseOpsRef.current.delete(c.id)
+        if (!mountedRef.current) return
+        setOptimisticCaseStatus((prev) => {
+          if (!(c.id in prev)) return prev
+          const next = { ...prev }
+          delete next[c.id]
+          return next
+        })
+        ensureCasePresent(c)
+        setStatusReview({ c, target: nextStatus, preview })
         return
       }
       const res = await window.lt.js.updateCaseStatus(
@@ -272,11 +467,50 @@ function CasesDashboardContent({
         preview.version
       )
       if (!res.ok) throw new Error(res.error || '사건 상태 변경에 실패했습니다.')
+
+      await exitPromise
+      patchCachedCaseStatus(c.id, nextStatus)
+      if (!mountedRef.current) {
+        clearCaseListCache()
+        return
+      }
+      if (pendingCaseOpsRef.current.get(c.id) !== opId) return
+      pendingCaseOpsRef.current.delete(c.id)
+      setCases((prev) =>
+        prev ? prev.map((item) => (item.id === c.id ? { ...item, status: nextStatus } : item)) : prev
+      )
+      setOptimisticCaseStatus((prev) => {
+        if (!(c.id in prev)) return prev
+        const next = { ...prev }
+        delete next[c.id]
+        return next
+      })
       setStatusNotice(`「${label}」 상태를 ${statusKo(nextStatus)}(으)로 변경했습니다.`)
-      refreshCases()
       snapshot?.refresh()
+      onChanged?.()
+      if (pendingCaseOpsRef.current.size === 0) {
+        clearCaseListCache()
+        if (statusRef.current === nextStatus || statusRef.current === 'all') {
+          load(searchRef.current.trim(), true, statusRef.current)
+        }
+      }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e))
+      cancelExit()
+      if (!mountedRef.current) {
+        clearCaseListCache()
+        return
+      }
+      if (pendingCaseOpsRef.current.get(c.id) !== opId) return
+      pendingCaseOpsRef.current.delete(c.id)
+      setOptimisticCaseStatus((prev) => {
+        if (!(c.id in prev)) return prev
+        const next = { ...prev }
+        delete next[c.id]
+        return next
+      })
+      ensureCasePresent(c)
+      triggerCaseRestore(c.id)
+      setErr(`「${label}」 ${e instanceof Error ? e.message : String(e)}`)
     }
   }
 
@@ -298,8 +532,11 @@ function CasesDashboardContent({
     })
   }
 
-  // 서버가 status 필터를 무시해도 화면은 선택한 상태만 보이게 한다.
-  const visibleCases = cases && status !== 'all' ? cases.filter((c) => c.status === status) : cases
+  // 서버가 status 필터를 무시해도 화면은 선택한 상태만 보이게 한다. 퇴장 애니메이션 중인 카드는 애니메이션이 끝날 때까지 유지한다.
+  const visibleCases =
+    displayedCases && status !== 'all'
+      ? displayedCases.filter((c) => c.status === status || !!exitingCaseIds[c.id])
+      : displayedCases
 
   // 작업일지 행 클릭 → 사건번호(없으면 사건명)로 사건을 찾아 이어하기, 사건이 없으면 폴더째 이어하기
   const norm = (v?: string | null): string => (v ?? '').normalize('NFKC').toLowerCase().replace(/\s+/g, '')
@@ -412,7 +649,10 @@ function CasesDashboardContent({
             key={option.value}
             className={`todo-tab ${status === option.value ? 'on' : ''}`}
             onClick={() => {
+              if (status === option.value) return
+              clearAllCaseExits()
               setStatus(option.value)
+              resetDashScroll()
               load(search.trim(), false, option.value)
             }}
           >
@@ -421,7 +661,7 @@ function CasesDashboardContent({
         ))}
       </div>
 
-      <div className="dash-scroll">
+      <div className="dash-scroll" ref={scrollRef} onScroll={onDashScroll}>
       {snapshot && <div className="case-management-tools"><button className="todo-small" disabled={loading || snapshot.loading || !!snapshot.error || !caseUi?.state} onClick={() => { const expected = loadGeneration.current; setErr(''); void listCasesCached({ refresh: true }).then((result) => { if (expected !== loadGeneration.current) return; if (!result.ok || !result.cases) throw new Error(result.error || '정리할 사건 조회 실패'); snapshot.refresh(); setRecoveryCases(result.cases) }).catch((e) => setErr(String(e))) }}>한 사건씩 정리{caseUi?.state?.ui.recovery.caseId ? ' 이어가기' : ''}</button>{snapshot.error && <p className="dash-err" role="alert">할일 조회 실패: {snapshot.error} · 이전 자료가 표시될 수 있습니다.</p>}{caseUi?.error && <p className="dash-err" role="alert">{caseUi.error} <button className="todo-small" onClick={() => void caseUi.refresh()}>선택 다시 불러오기</button></p>}</div>}
       {loading && !cases && <p className="muted pad">불러오는 중…</p>}
       {statusNotice && (
@@ -430,7 +670,7 @@ function CasesDashboardContent({
         </p>
       )}
       {err && (
-        <p className="dash-err pad">
+        <p className="dash-err pad" role="alert">
           오류: {err}
           {/session|초기화|토큰/i.test(err) && ' — ⚙에서 토큰을 다시 설정해 보세요.'}
         </p>
@@ -467,12 +707,15 @@ function CasesDashboardContent({
           const activeDetailHearings = det?.hearings.filter(isActiveHearing) ?? []
           const act = activity[c.id]
           const memo = (det?.memo ?? c.memo)?.trim()
+          const isExiting = !!exitingCaseIds[c.id]
+          const isRestoring = !!restoringCaseIds[c.id]
           return (
             <div
               key={c.id}
-              className="case-card"
-              onClick={() => openDefault(c)}
+              className={`case-card${isExiting ? ' is-exiting' : ''}${isRestoring ? ' is-restoring' : ''}`}
+              onClick={() => { if (!isExiting) openDefault(c) }}
               onContextMenu={(e) => {
+                if (isExiting) return
                 e.preventDefault()
                 setMenu({ x: e.clientX, y: e.clientY, c })
               }}
@@ -625,11 +868,17 @@ function CasesDashboardContent({
           caseId={statusReview.c.id}
           title={[statusReview.c.caseNumber, statusReview.c.caseName].filter(Boolean).join(' · ') || '사건'}
           initialTarget={statusReview.target}
+          initialPreview={statusReview.preview}
           onClose={() => setStatusReview(null)}
-          onChanged={() => {
-            setStatusNotice(`「${[statusReview.c.caseNumber, statusReview.c.caseName].filter(Boolean).join(' · ') || '사건'}」 상태를 변경했습니다.`)
+          onChanged={(changedTarget) => {
+            const targetCase = statusReview.c
+            setStatusNotice(`「${[targetCase.caseNumber, targetCase.caseName].filter(Boolean).join(' · ') || '사건'}」 상태를 변경했습니다.`)
             setStatusReview(null)
-            refreshCases()
+            if (changedTarget && ['active', 'closed', 'archived'].includes(changedTarget)) {
+              commitCaseStatusAfterReview(targetCase, changedTarget as CaseStatusValue)
+            } else {
+              refreshCases()
+            }
             snapshot?.refresh()
           }}
         />
@@ -658,6 +907,16 @@ function CasesDashboardContent({
 
 export default function CasesDashboard(props: Parameters<typeof CasesDashboardContent>[0]): JSX.Element {
   const [account, setAccount] = useState(0)
-  useEffect(() => { const reset = (): void => { clearCaseListCache(); invalidateCaseActivity(); setAccount((value) => value + 1) }; window.addEventListener(JS_TOKEN_UPDATED_EVENT, reset); return () => window.removeEventListener(JS_TOKEN_UPDATED_EVENT, reset) }, [])
+  useEffect(() => {
+    const reset = (): void => {
+      clearCaseListCache()
+      invalidateCaseActivity()
+      clearSavedScroll('cases-dashboard-scroll')
+      if (props.viewStateRef) props.viewStateRef.current = null
+      setAccount((value) => value + 1)
+    }
+    window.addEventListener(JS_TOKEN_UPDATED_EVENT, reset)
+    return () => window.removeEventListener(JS_TOKEN_UPDATED_EVENT, reset)
+  }, [props.viewStateRef])
   return <CasesDashboardContent key={account} {...props} />
 }

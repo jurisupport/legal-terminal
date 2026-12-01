@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { getSavedScroll, setSavedScroll, useScrollMemory } from '../utils/scrollMemory'
 import {
   buildSessionBoardItems,
   filterSessionBoardItems,
@@ -64,10 +65,19 @@ const PERIOD_DAYS: Record<SessionBoardPeriod, number> = {
 
 const OVERRIDES_STORAGE_KEY = 'lt:session-board:overrides:v1'
 
-// 보드를 닫았다 다시 열어도 즉시 표시되도록 마지막 조회 결과를 메모리에 유지한다.
+// 보드를 닫았다 다시 열어도 즉시 표시되도록 마지막 조회 결과와 보기 상태를 메모리에 유지한다.
 let cachedWorkLogDays: WorkLogDay[] | null = null
 let cachedWindowDays = 0
 let cachedCaseDirectory: SessionBoardCaseRef[] | null = null
+let cachedBoardUi: {
+  view: SessionBoardView
+  period: SessionBoardPeriod
+  sourceFilter: SessionBoardSourceFilter
+  quickFilter: SessionBoardQuickFilter
+  caseFilter: string
+  query: string
+  collapsedCases: Record<string, boolean>
+} | null = null
 
 function loadOverrides(): SessionBoardOverrides {
   try {
@@ -646,7 +656,7 @@ function NewSessionDialog({
 }
 
 export default function SessionBoard({
-  initialView = 'kanban',
+  initialView,
   liveSessions,
   sshProfiles,
   onClose,
@@ -658,15 +668,17 @@ export default function SessionBoard({
   onOpenCase,
   onOpenFolder
 }: SessionBoardProps): JSX.Element {
-  const [view, setView] = useState<SessionBoardView>(initialView)
+  const [view, setView] = useState<SessionBoardView>(() =>
+    initialView === 'timeline' ? 'timeline' : (cachedBoardUi?.view ?? initialView ?? 'kanban')
+  )
   useEffect(() => {
-    setView(initialView)
+    if (initialView === 'timeline') setView('timeline')
   }, [initialView])
-  const [period, setPeriod] = useState<SessionBoardPeriod>('week')
-  const [sourceFilter, setSourceFilter] = useState<SessionBoardSourceFilter>('all')
-  const [quickFilter, setQuickFilter] = useState<SessionBoardQuickFilter>('all')
-  const [caseFilter, setCaseFilter] = useState('')
-  const [query, setQuery] = useState('')
+  const [period, setPeriod] = useState<SessionBoardPeriod>(() => cachedBoardUi?.period ?? 'week')
+  const [sourceFilter, setSourceFilter] = useState<SessionBoardSourceFilter>(() => cachedBoardUi?.sourceFilter ?? 'all')
+  const [quickFilter, setQuickFilter] = useState<SessionBoardQuickFilter>(() => cachedBoardUi?.quickFilter ?? 'all')
+  const [caseFilter, setCaseFilter] = useState(() => cachedBoardUi?.caseFilter ?? '')
+  const [query, setQuery] = useState(() => cachedBoardUi?.query ?? '')
   const [workLogDays, setWorkLogDays] = useState<WorkLogDay[]>(() => cachedWorkLogDays ?? [])
   const [caseDirectory, setCaseDirectory] = useState<SessionBoardCaseRef[]>(() => cachedCaseDirectory ?? [])
   const [overrides, setOverrides] = useState<SessionBoardOverrides>(() => loadOverrides())
@@ -675,8 +687,30 @@ export default function SessionBoard({
   const [refreshing, setRefreshing] = useState(false)
   const [refreshNonce, setRefreshNonce] = useState(0)
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
-  const [collapsedCases, setCollapsedCases] = useState<Record<string, boolean>>({})
+  const [collapsedCases, setCollapsedCases] = useState<Record<string, boolean>>(() => cachedBoardUi?.collapsedCases ?? {})
   const [newSessionOpen, setNewSessionOpen] = useState(false)
+  const casesViewRef = useRef<HTMLDivElement | null>(null)
+  const timelineWrapRef = useRef<HTMLDivElement | null>(null)
+  const laneScrollRefs = useRef<Partial<Record<SessionBoardLane, HTMLDivElement | null>>>({})
+  const { onScroll: onCasesViewScroll } = useScrollMemory(
+    casesViewRef,
+    view === 'cases' ? 'session-board:cases' : null
+  )
+  const { onScroll: onTimelineScroll } = useScrollMemory(
+    timelineWrapRef,
+    view === 'timeline' ? 'session-board:timeline' : null
+  )
+  useEffect(() => {
+    cachedBoardUi = { view, period, sourceFilter, quickFilter, caseFilter, query, collapsedCases }
+  }, [view, period, sourceFilter, quickFilter, caseFilter, query, collapsedCases])
+  useLayoutEffect(() => {
+    if (view !== 'kanban') return
+    for (const lane of LANES) {
+      const el = laneScrollRefs.current[lane.key]
+      const saved = getSavedScroll(`session-board:lane:${lane.key}`)
+      if (el && saved && saved.top > 0) el.scrollTop = saved.top
+    }
+  }, [view])
 
   const requiredDays = PERIOD_DAYS[period]
 
@@ -874,7 +908,7 @@ export default function SessionBoard({
       </header>
 
       {view === 'timeline' ? (
-        <div className="sb-timeline-wrap">
+        <div className="sb-timeline-wrap" ref={timelineWrapRef} onScroll={onTimelineScroll}>
           <WorkLogView
             full
             sshProfiles={sshProfiles}
@@ -1048,7 +1082,18 @@ export default function SessionBoard({
                       </div>
                       <span className="sb-lane-count">{laneItems.length}</span>
                     </header>
-                    <div className="sb-lane-scroll">
+                    <div
+                      className="sb-lane-scroll"
+                      ref={(el) => {
+                        laneScrollRefs.current[lane.key] = el
+                      }}
+                      onScroll={(e) => {
+                        setSavedScroll(`session-board:lane:${lane.key}`, {
+                          top: e.currentTarget.scrollTop,
+                          left: e.currentTarget.scrollLeft
+                        })
+                      }}
+                    >
                       {laneItems.length === 0 ? (
                         <div className="sb-lane-empty">{lane.empty}</div>
                       ) : (
@@ -1073,7 +1118,7 @@ export default function SessionBoard({
               })}
             </div>
           ) : (
-            <div className="sb-cases-view">
+            <div className="sb-cases-view" ref={casesViewRef} onScroll={onCasesViewScroll}>
               {caseGroups.length === 0 ? (
                 <div className="sb-empty-state">
                   <p>조건에 맞는 세션 작업이 없습니다.</p>

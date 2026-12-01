@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import { useScrollMemory } from './utils/scrollMemory'
 import type { SessionListEntry } from './env'
 import { IconExplorer, IconNewFile, IconSync } from './icons/Icons'
 import {
@@ -58,6 +59,9 @@ interface CaseSidebarProps {
 
 const PERIOD_KEY = 'lt:case-sidebar-days'
 const DAY_MS = 24 * 60 * 60 * 1000
+let savedSidebarSearch = ''
+let savedVisibleCases = 6
+let savedVisibleSessions = 8
 
 function readPeriod(): number {
   try {
@@ -341,9 +345,35 @@ function CaseGroup({
 
 export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onAddCase, attentionOnly, onAttentionOnlyChange, noticeCount, onNextAttention, onAcknowledgeAllAttention, ...callbacks }: CaseSidebarProps): JSX.Element {
   const [days, setDays] = useState(readPeriod)
-  const [visibleCases, setVisibleCases] = useState(6)
-  const [search, setSearch] = useState('')
-  const [visibleSessions, setVisibleSessions] = useState(8)
+  const [visibleCases, setVisibleCasesState] = useState(() => savedVisibleCases)
+  const setVisibleCases = (next: number | ((prev: number) => number)): void => {
+    setVisibleCasesState((prev) => {
+      const value = typeof next === 'function' ? next(prev) : next
+      savedVisibleCases = value
+      return value
+    })
+  }
+  const [search, setSearchState] = useState(() => savedSidebarSearch)
+  const setSearch = (next: string): void => {
+    savedSidebarSearch = next
+    setSearchState(next)
+  }
+  const [visibleSessions, setVisibleSessionsState] = useState(() => savedVisibleSessions)
+  const setVisibleSessions = (next: number | ((prev: number) => number)): void => {
+    setVisibleSessionsState((prev) => {
+      const value = typeof next === 'function' ? next(prev) : next
+      savedVisibleSessions = value
+      return value
+    })
+  }
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const recentListRef = useRef<HTMLDivElement | null>(null)
+  const { onScroll: onListScroll } = useScrollMemory(listRef, 'case-sidebar:list', {
+    contentSignature: cases.length > 0 ? 1 : 0
+  })
+  const { onScroll: onRecentListScroll } = useScrollMemory(recentListRef, 'case-sidebar:recent', {
+    contentSignature: sessionVisits.length > 0 ? 1 : 0
+  })
   const orderedCases = cases
     .filter((item) => !attentionOnly || item.noticeCount > 0)
     .filter((item) => matchesSearch([item.title, item.participants, item.court, item.division, item.subtitle], search))
@@ -408,7 +438,7 @@ export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onAd
           </button>
         </div>
       </div>
-      <div className="case-sidebar-list">
+      <div className="case-sidebar-list" ref={listRef} onScroll={onListScroll}>
         {orderedCases.slice(0, count).map((item, index) => <CaseGroup key={`${item.id}:${item.historyKey ?? ''}`} item={item} days={days}
           previousCaseId={orderedCases[index - 1]?.open ? orderedCases[index - 1].id : undefined}
           nextCaseId={orderedCases[index + 1]?.open ? orderedCases[index + 1].id : undefined} {...callbacks} />)}
@@ -421,7 +451,7 @@ export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onAd
       </div>
       <section className="case-sidebar-recent" aria-label="최근 세션">
         <div className="case-sidebar-heading" title="마지막으로 열어본 순서">최근 세션</div>
-        <div className="case-sidebar-recent-list">
+        <div className="case-sidebar-recent-list" ref={recentListRef} onScroll={onRecentListScroll}>
           {recentTasks.slice(0, visibleSessions).map(({ item, task }) => (
             <div className="case-sidebar-recent-row" key={`${item.id}:${task.id}`}>
               <button type="button"

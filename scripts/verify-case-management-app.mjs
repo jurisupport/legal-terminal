@@ -54,7 +54,7 @@ function runApp({ root, temp, chosenDir, screenshot }) {
       return { ok: true, entries: [], cwd: `/home/${profile.id}${requestedPath === '~' ? '' : '/drafts'}` }
     }
     if (channel === 'js:hasToken') return true
-    if (channel === 'js:tokenStatus') return { hasToken: true, error: null }
+    if (channel === 'js:tokenStatus') return 'ok'
     if (channel === 'js:listCases') return { ok: true, cases }
     if (channel === 'js:getCase') return { ok:true, case: cases.find(c=>c.id===args[0]) }
     if (channel === 'todo:get') { const todo=rows.find(t=>t.id===args[0]);return {ok:true,todo:{...todo,...(freshTitle&&todo?.caseId==='a'?{title:freshTitle,version:2}:{})}} }
@@ -209,6 +209,14 @@ function runApp({ root, temp, chosenDir, screenshot }) {
       assert.equal(createdTask.title,'직접 검토한 후속 업무','Only explicit edited proposal is stored')
       assert.equal(createdTask.parentId,undefined,'Different deliverable is an independent follow-up')
       assert.equal(createdTask.dueDate,undefined,'AI does not invent deadlines')
+      await evaluate(`smoke.click('.activity-item[title="사건"]')`)
+      await wait(()=>evaluate(`document.querySelectorAll('.dash-scroll .case-card').length>=5`),'Cases tab rendered with multiple cards')
+      const savedCaseScroll=await evaluate(`(() => { const el=document.querySelector('.dash-scroll'); const target=Math.min(260,Math.max(0,el.scrollHeight-el.clientHeight)); el.scrollTop=target; el.dispatchEvent(new Event('scroll')); return el.scrollTop })()`)
+      assert.ok(savedCaseScroll>40,`Expected scrollable cases dashboard, got scrollTop=${savedCaseScroll}`)
+      await evaluate(`smoke.click('.activity-item[title="할일"]')`)
+      await wait(()=>evaluate(`!document.querySelector('.dash-scroll')`),'Switch away from cases unmounts dashboard')
+      await evaluate(`smoke.click('.activity-item[title="사건"]')`)
+      await wait(()=>evaluate(`document.querySelectorAll('.dash-scroll .case-card').length>=5 && Math.abs((document.querySelector('.dash-scroll')?.scrollTop??0)-${savedCaseScroll})<=2`),'Cases dashboard restores scroll position after returning from another tab')
       assert.deepEqual([...new Set(unexpected)],[])
       assert.deepEqual(rendererErrors,[])
       console.log('CASE_APP_RESULT '+JSON.stringify({checks:31,ipcCalls:calls.length,rendererErrors,screenshot,isolatedAutomaticPersistence:true}))

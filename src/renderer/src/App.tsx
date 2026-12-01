@@ -81,7 +81,8 @@ import MarkdownEditor, {
 } from './editor/MarkdownEditor'
 import { markdownToPlainText, writeMarkdownClipboard } from './markdownClipboard'
 import FindBar from './search/FindBar'
-import CasesDashboard, { JS_TOKEN_UPDATED_EVENT } from './dashboard/CasesDashboard'
+import CasesDashboard, { JS_TOKEN_UPDATED_EVENT, type PersistedCasesViewState } from './dashboard/CasesDashboard'
+import { clearSavedScroll, useScrollMemory } from './utils/scrollMemory'
 import type { ClaudeAskOptions, ClaudeSelectionSource, SendClaudeOptions } from '../../shared/claudeAsk'
 import SetupChecklist from './welcome/SetupChecklist'
 import ShortcutCheatsheetModal from './command/ShortcutCheatsheetModal'
@@ -7160,6 +7161,7 @@ export default function App(): JSX.Element {
   const todoPaneScrollTopRef = useRef(0)
   const restoringTodoScrollRef = useRef(false)
   const todoViewStateRef = useRef<PersistedTodoViewState | null>(null)
+  const casesViewStateRef = useRef<PersistedCasesViewState | null>(null)
   const resetTodoPaneScroll = (): void => {
     todoPaneScrollTopRef.current = 0
     if (todoWorkPaneRef.current) todoWorkPaneRef.current.scrollTop = 0
@@ -7167,6 +7169,9 @@ export default function App(): JSX.Element {
   useEffect(() => {
     const onTokenUpdated = (): void => {
       todoViewStateRef.current = null
+      casesViewStateRef.current = null
+      clearSavedScroll('cases-dashboard-scroll')
+      clearSavedScroll('docs-sidebar:cases')
       resetTodoPaneScroll()
     }
     window.addEventListener('lt-js-token-updated', onTokenUpdated)
@@ -9237,6 +9242,7 @@ export default function App(): JSX.Element {
               void resumePathSession(sessionId, cwd, title, profileId, newTab, originDevice)
             }
             onOpenWorkLog={() => openSessionBoard('timeline')}
+            viewStateRef={casesViewStateRef}
             onChanged={() => setJsNonce((n) => n + 1)}
           />
         </div>
@@ -11563,6 +11569,18 @@ function DocsPanel({
   const [sortMode, setSortMode] = useState<SortMode>(DEFAULT_SORT_MODE)
   const [fileFindOpen, setFileFindOpen] = useState(false)
   const [fileFindQuery, setFileFindQuery] = useState('')
+  const sidebarBodyRef = useRef<HTMLDivElement | null>(null)
+  const sidebarScrollKey =
+    mode === 'explorer'
+      ? `docs-sidebar:explorer:${draftsFolder ?? ''}`
+      : mode === 'viewer'
+        ? `docs-sidebar:viewer:${recordsFolder ?? ''}`
+        : mode === 'cases'
+          ? 'docs-sidebar:cases'
+          : null
+  const { onScroll: onSidebarBodyScroll } = useScrollMemory(sidebarBodyRef, sidebarScrollKey, {
+    contentSignature: mode === 'viewer' ? (record?.documents.length ? 1 : 0) : undefined
+  })
   const canDrop = mode === 'explorer' && !!draftsFolder
   const canDropFiles = (e: React.DragEvent): boolean =>
     canDrop && e.dataTransfer.types.includes('Files')
@@ -11761,7 +11779,7 @@ function DocsPanel({
           </>
         )}
       </div>
-      <div className="sidebar-body">
+      <div className="sidebar-body" ref={sidebarBodyRef} onScroll={onSidebarBodyScroll}>
         {mode === 'explorer' &&
           (draftsFolder ? (
             <FileTree
@@ -11835,10 +11853,15 @@ function EvidencePanel({
   record: ParsedRecord | null
   onOpenItem: (it: OutlineItem) => void
 }): JSX.Element {
+  const evidBodyRef = useRef<HTMLDivElement | null>(null)
+  const evidScrollKey = record ? `evidence-panel:${record.caseNo || record.court || 'default'}` : null
+  const { onScroll: onEvidBodyScroll } = useScrollMemory(evidBodyRef, evidScrollKey, {
+    contentSignature: record ? (record.evidences.length + record.attachments.length > 0 ? 1 : 0) : 0
+  })
   return (
     <div className="evid-panel">
       <div className="sidebar-header">서증 · 첨부서류</div>
-      <div className="sidebar-body">
+      <div className="sidebar-body" ref={evidBodyRef} onScroll={onEvidBodyScroll}>
         {record ? (
           <>
             <SectionLabel text={`서증 (${record.evidences.length})`} />

@@ -2432,6 +2432,7 @@ export default function AgentPanel({
   const updateTimelineFollowState = useCallback((): void => {
     const timeline = scrollRef.current
     if (!timeline) return
+    if (timeline.clientHeight > 0) savedTimelineScrollTopRef.current = timeline.scrollTop
     const atBottom = isTimelineNearBottom(timeline)
     if (!timelineUserScrollRef.current && shouldFollowTimelineRef.current !== atBottom) return
     shouldFollowTimelineRef.current = atBottom
@@ -2732,13 +2733,33 @@ export default function AgentPanel({
     }
   }, [])
 
+  const savedTimelineScrollTopRef = useRef<number | null>(null)
+  const wasVisibleRef = useRef(visible)
+  const prevItemsRef = useRef(items)
+
   useLayoutEffect(() => {
+    const becameVisible = visible && !wasVisibleRef.current
+    wasVisibleRef.current = visible
+    const itemsChanged = prevItemsRef.current !== items
+    prevItemsRef.current = items
     if (!visible) return
     if (shouldFollowTimelineRef.current) {
       scrollTimelineToBottom()
       return
     }
-    setNewOutputNotice(items.length > 0)
+    if (becameVisible) {
+      const savedTop = savedTimelineScrollTopRef.current
+      if (savedTop !== null && savedTop > 0 && scrollRef.current) {
+        scrollRef.current.scrollTop = savedTop
+        window.requestAnimationFrame(() => {
+          if (scrollRef.current && !shouldFollowTimelineRef.current && !timelineUserScrollRef.current) {
+            scrollRef.current.scrollTop = savedTop
+          }
+        })
+      }
+      return
+    }
+    if (itemsChanged) setNewOutputNotice(items.length > 0)
   }, [items, scrollTimelineToBottom, setNewOutputNotice, visible])
 
   useEffect(
@@ -5354,9 +5375,10 @@ export default function AgentPanel({
             <span>
               사용량 <strong>{tokenCount(tokensKnown ? usage.tokens.totalTokens : undefined)}</strong>
             </span>
-            {limitLabels.filter(({ tone }) => tone === 'warn' || tone === 'error').map(({ label, tone }) => (
+            {limitLabels.map(({ label, tone }) => (
               <span key={label} className={tone}>{label}</span>
             ))}
+            {isAntigravity && limitLabels.length === 0 && <span>잔여 한도 확인 불가</span>}
             {provider === 'codex' && usage.tokens.totalCostUsd !== undefined && (
               <span>{costFormatter.format(usage.tokens.totalCostUsd)}</span>
             )}
@@ -5369,8 +5391,6 @@ export default function AgentPanel({
             {tokensKnown && usage.tokens.lastTurnTokens !== undefined && (
               <span>마지막 턴 {tokenCount(usage.tokens.lastTurnTokens)}</span>
             )}
-            {limitLabels.map(({ label, tone }) => <span key={label} className={tone}>{label}</span>)}
-            {isAntigravity && limitLabels.length === 0 && <span>잔여 한도 확인 불가</span>}
           </div>
         </details>
       </footer>
