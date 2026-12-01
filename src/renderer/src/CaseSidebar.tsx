@@ -9,12 +9,31 @@ import {
   SESSION_SEARCH_RECENT_LIMIT
 } from './search/sessionSearch'
 import './CaseSidebar.css'
-import { recentSidebarTasks, type SessionVisit } from './sidebarNavigation'
+import {
+  CASE_SORT_KEY,
+  readClosedCaseOrder,
+  readSidebarSortMode,
+  readTaskOrders,
+  recentSidebarTasks,
+  reorderSidebarTasks,
+  SIDEBAR_SORT_OPTIONS,
+  sidebarTaskKey,
+  sortSidebarCases,
+  sortSidebarTasks,
+  TASK_SORT_KEY,
+  writeClosedCaseOrder,
+  writeSidebarSortMode,
+  writeTaskOrders,
+  type SessionVisit,
+  type SidebarSortMode
+} from './sidebarNavigation'
 
 export interface SidebarTask {
   id: string
   title: string
   mtime: number
+  updatedAt?: number
+  lastPromptAt?: number
   sessionId?: string
   originDevice?: 'android' | 'desktop'
   status?: string
@@ -34,6 +53,7 @@ export interface SidebarCase {
   noticeCount: number
   active: boolean
   updatedAt: number
+  lastPromptAt?: number
   historyKey?: string
   tasks: SidebarTask[]
   unavailable?: boolean
@@ -43,7 +63,7 @@ interface CaseSidebarProps {
   cases: SidebarCase[]
   sessionVisits: SessionVisit[]
   onRemoveRecent: (item: SidebarCase, task: SidebarTask) => void
-  onReorderCase: (from: string, to: string) => void
+  onReorderCase: (from: string, to: string, baseOrder?: string[]) => void
   onOpenCase: (id: string) => void
   onOpenTask: (caseId: string, task: SidebarTask) => void
   onNewTask: (caseId: string) => void
@@ -59,6 +79,10 @@ interface CaseSidebarProps {
 
 const PERIOD_KEY = 'lt:case-sidebar-days'
 const DAY_MS = 24 * 60 * 60 * 1000
+const OPEN_CASE_DND_TYPE = 'application/x-lt-case-tab'
+const CLOSED_CASE_DND_TYPE = 'application/x-lt-closed-case'
+const TASK_DND_TYPE = 'application/x-lt-case-task'
+let draggingTaskPayload: { scope: string; key: string } | null = null
 let savedSidebarSearch = ''
 let savedVisibleCases = 6
 let savedVisibleSessions = 8
@@ -75,17 +99,24 @@ function readPeriod(): number {
 function CaseGroup({
   item,
   days,
+  taskSort,
+  customTaskOrder,
   onOpenCase,
   onOpenTask,
   onNewTask,
   onManageCase,
   loadSessions,
   onReorderCase,
+  onReorderTask,
   previousCaseId,
   nextCaseId
-}: Pick<CaseSidebarProps, 'onOpenCase' | 'onOpenTask' | 'onNewTask' | 'onManageCase' | 'loadSessions' | 'onReorderCase'> & {
+}: Pick<CaseSidebarProps, 'onOpenCase' | 'onOpenTask' | 'onNewTask' | 'onManageCase' | 'loadSessions'> & {
   item: SidebarCase
   days: number
+  taskSort: SidebarSortMode
+  customTaskOrder: readonly string[]
+  onReorderCase: (from: string, to: string, open: boolean) => void
+  onReorderTask: (scope: string, visibleKeys: string[], fromKey: string, toKey: string) => void
   previousCaseId?: string
   nextCaseId?: string
 }): JSX.Element {
@@ -101,6 +132,7 @@ function CaseGroup({
   const [showOlder, setShowOlder] = useState(false)
   const [now, setNow] = useState(Date.now)
   const [dragOver, setDragOver] = useState(false)
+  const [dragOverTaskKey, setDragOverTaskKey] = useState<string | null>(null)
   const wasActive = useRef(item.active)
   const handledRefresh = useRef(0)
   const loader = useRef(loadSessions)
@@ -156,6 +188,8 @@ function CaseGroup({
     }
   }, [expanded, item.id, item.unavailable, limit, refreshVersion])
 
+  const caseScope = item.historyKey ?? item.id
+  const caseDndType = item.open ? OPEN_CASE_DND_TYPE : CLOSED_CASE_DND_TYPE
   const openSessionIds = new Set(item.tasks.map((task) => task.sessionId).filter(Boolean))
   const seen = new Set<string>()
   const history: SidebarTask[] = sessions
@@ -169,18 +203,38 @@ function CaseGroup({
       sessionId: session.sessionId,
       originDevice: session.originDevice,
       title: session.transcriptTitle || session.title || '이름 없는 작업',
-      mtime: session.mtime
+      mtime: session.mtime,
+      updatedAt: session.mtime,
+      lastPromptAt: session.lastPromptAt
     }))
-  const filteredHistory = history
-    .filter((task) => showOlder || task.mtime >= now - days * DAY_MS)
-    .sort((a, b) => b.mtime - a.mtime)
-  const visibleTasks = [
-    ...item.tasks.map((task) => ({
+  const filteredHistory = sortSidebarTasks(
+    history.filter((task) => showOlder || task.mtime >= now - days * DAY_MS),
+    taskSort,
+    customTaskOrder
+  )
+  const enrichedOpenTasks: SidebarTask[] = item.tasks.map((task) => {
+    const matched = task.sessionId ? sessions.find((session) => session.sessionId === task.sessionId) : undefined
+    const updatedAt = task.updatedAt
+      ? Math.max(task.updatedAt, matched?.mtime ?? 0)
+      : matched?.mtime
+    const lastPromptAt = Math.max(task.lastPromptAt ?? 0, matched?.lastPromptAt ?? 0) || undefined
+    return {
       ...task,
-      originDevice: task.originDevice ?? sessions.find((session) => session.sessionId === task.sessionId)?.originDevice
-    })),
-    ...filteredHistory.slice(0, Math.max(0, visibleCount - item.tasks.length))
-  ].sort((a, b) => b.mtime - a.mtime)
+      mtime: updatedAt ?? task.mtime,
+      ...(updatedAt ? { updatedAt } : {}),
+      ...(lastPromptAt ? { lastPromptAt } : {}),
+      originDevice: task.originDevice ?? matched?.originDevice
+    }
+  })
+  const visibleTasks = sortSidebarTasks(
+    [
+      ...enrichedOpenTasks,
+      ...filteredHistory.slice(0, Math.max(0, visibleCount - enrichedOpenTasks.length))
+    ],
+    taskSort,
+    customTaskOrder
+  )
+  const visibleTaskKeys = visibleTasks.map((task) => sidebarTaskKey(task))
   const canLoadMore = sessions.length >= limit && limit < SESSION_SEARCH_MAX_LIMIT
   const hasMore = item.tasks.length + filteredHistory.length > visibleTasks.length || (!showOlder && history.some((task) => task.mtime < now - days * DAY_MS)) || canLoadMore
 
@@ -209,18 +263,17 @@ function CaseGroup({
         <button
           type="button"
           className={`case-sidebar-case${item.active ? ' active' : ''}`}
-          title={[item.title, item.participants, item.court, item.division, item.status, item.subtitle, item.open ? '드래그 또는 Alt+↑/↓로 순서 변경' : undefined].filter(Boolean).join('\n')}
+          title={[item.title, item.participants, item.court, item.division, item.status, item.subtitle, '드래그 또는 Alt+↑/↓로 순서 변경'].filter(Boolean).join('\n')}
           aria-current={item.active ? 'page' : undefined}
-          draggable={item.open}
-          aria-keyshortcuts={item.open ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}
+          draggable
+          aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
           onDragStart={(event) => {
-            if (!item.open) return
             event.stopPropagation()
-            event.dataTransfer.setData('application/x-lt-case-tab', item.id)
+            event.dataTransfer.setData(caseDndType, item.id)
             event.dataTransfer.effectAllowed = 'move'
           }}
           onDragOver={(event) => {
-            if (!item.open || !event.dataTransfer.types.includes('application/x-lt-case-tab')) return
+            if (!event.dataTransfer.types.includes(caseDndType)) return
             event.preventDefault()
             event.stopPropagation()
             event.dataTransfer.dropEffect = 'move'
@@ -230,17 +283,18 @@ function CaseGroup({
           onDragEnd={() => setDragOver(false)}
           onDrop={(event) => {
             setDragOver(false)
-            if (!item.open || !event.dataTransfer.types.includes('application/x-lt-case-tab')) return
+            if (!event.dataTransfer.types.includes(caseDndType)) return
             event.preventDefault()
             event.stopPropagation()
-            onReorderCase(event.dataTransfer.getData('application/x-lt-case-tab'), item.id)
+            const fromId = event.dataTransfer.getData(caseDndType)
+            if (fromId) onReorderCase(fromId, item.id, item.open)
           }}
           onKeyDown={(event) => {
-            if (!item.open || !event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return
+            if (!event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return
             event.preventDefault()
             event.stopPropagation()
             const target = event.key === 'ArrowUp' ? previousCaseId : nextCaseId
-            if (target) onReorderCase(item.id, target)
+            if (target) onReorderCase(item.id, target, item.open)
           }}
           onClick={() => { setExpanded(true); onOpenCase(item.id) }}
           onContextMenu={item.open ? (event) => {
@@ -287,20 +341,73 @@ function CaseGroup({
       </div>
       {expanded && (
         <div id={listId} className="case-sidebar-tasks" aria-label={`${item.title} 작업`}>
-          {visibleTasks.map((task) => (
-            <button
-              key={task.id}
-              type="button"
-              className={`case-sidebar-task${task.active ? ' active' : ''}`}
-              title={`${task.title}${task.status ? ` · ${task.status}` : ''}`}
-              aria-current={task.active ? 'page' : undefined}
-              onClick={() => onOpenTask(item.id, task)}
-            >
-              <span className="case-sidebar-task-title">{task.title}</span>
-              {task.originDevice === 'android' && <span className="case-sidebar-task-origin" title="폰에서 시작한 작업">폰</span>}
-              {task.status && <span className="case-sidebar-task-status">{task.status}</span>}
-            </button>
-          ))}
+          {visibleTasks.map((task, index) => {
+            const taskKey = visibleTaskKeys[index]
+            const previousTaskKey = visibleTaskKeys[index - 1]
+            const nextTaskKey = visibleTaskKeys[index + 1]
+            return (
+              <button
+                key={task.id}
+                type="button"
+                className={`case-sidebar-task${task.active ? ' active' : ''}${dragOverTaskKey === taskKey ? ' drag-over' : ''}`}
+                data-task-key={taskKey}
+                title={[task.title, task.status, '드래그 또는 Alt+↑/↓로 순서 변경'].filter(Boolean).join(' · ')}
+                aria-current={task.active ? 'page' : undefined}
+                draggable
+                aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+                onDragStart={(event) => {
+                  event.stopPropagation()
+                  draggingTaskPayload = { scope: caseScope, key: taskKey }
+                  event.dataTransfer.setData(TASK_DND_TYPE, JSON.stringify({ scope: caseScope, key: taskKey }))
+                  event.dataTransfer.effectAllowed = 'move'
+                }}
+                onDragOver={(event) => {
+                  if (!event.dataTransfer.types.includes(TASK_DND_TYPE)) return
+                  if (draggingTaskPayload && draggingTaskPayload.scope !== caseScope) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  event.dataTransfer.dropEffect = 'move'
+                  setDragOverTaskKey(taskKey)
+                }}
+                onDragLeave={() => setDragOverTaskKey((current) => current === taskKey ? null : current)}
+                onDragEnd={() => {
+                  draggingTaskPayload = null
+                  setDragOverTaskKey(null)
+                }}
+                onDrop={(event) => {
+                  setDragOverTaskKey(null)
+                  if (!event.dataTransfer.types.includes(TASK_DND_TYPE)) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  let payload = draggingTaskPayload
+                  const raw = event.dataTransfer.getData(TASK_DND_TYPE)
+                  if (raw) {
+                    try {
+                      const parsed = JSON.parse(raw) as { scope?: unknown; key?: unknown }
+                      if (typeof parsed.scope === 'string' && typeof parsed.key === 'string') {
+                        payload = { scope: parsed.scope, key: parsed.key }
+                      }
+                    } catch { /* ignore malformed drag payload */ }
+                  }
+                  draggingTaskPayload = null
+                  if (!payload || payload.scope !== caseScope || payload.key === taskKey) return
+                  onReorderTask(caseScope, visibleTaskKeys, payload.key, taskKey)
+                }}
+                onKeyDown={(event) => {
+                  if (!event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  const targetKey = event.key === 'ArrowUp' ? previousTaskKey : nextTaskKey
+                  if (targetKey) onReorderTask(caseScope, visibleTaskKeys, taskKey, targetKey)
+                }}
+                onClick={() => onOpenTask(item.id, task)}
+              >
+                <span className="case-sidebar-task-title">{task.title}</span>
+                {task.originDevice === 'android' && <span className="case-sidebar-task-origin" title="폰에서 시작한 작업">폰</span>}
+                {task.status && <span className="case-sidebar-task-status">{task.status}</span>}
+              </button>
+            )
+          })}
           {item.unavailable ? (
             <p className="case-sidebar-message">SSH에 연결하면 이전 작업을 볼 수 있습니다.</p>
           ) : error ? (
@@ -343,8 +450,12 @@ function CaseGroup({
   )
 }
 
-export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onAddCase, attentionOnly, onAttentionOnlyChange, noticeCount, onNextAttention, onAcknowledgeAllAttention, ...callbacks }: CaseSidebarProps): JSX.Element {
+export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onReorderCase, onAddCase, attentionOnly, onAttentionOnlyChange, noticeCount, onNextAttention, onAcknowledgeAllAttention, ...callbacks }: CaseSidebarProps): JSX.Element {
   const [days, setDays] = useState(readPeriod)
+  const [caseSort, setCaseSort] = useState<SidebarSortMode>(() => readSidebarSortMode(CASE_SORT_KEY, 'custom'))
+  const [taskSort, setTaskSort] = useState<SidebarSortMode>(() => readSidebarSortMode(TASK_SORT_KEY, 'updated'))
+  const [closedCaseOrder, setClosedCaseOrder] = useState<string[]>(readClosedCaseOrder)
+  const [taskOrders, setTaskOrders] = useState<Record<string, string[]>>(readTaskOrders)
   const [visibleCases, setVisibleCasesState] = useState(() => savedVisibleCases)
   const setVisibleCases = (next: number | ((prev: number) => number)): void => {
     setVisibleCasesState((prev) => {
@@ -374,11 +485,49 @@ export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onAd
   const { onScroll: onRecentListScroll } = useScrollMemory(recentListRef, 'case-sidebar:recent', {
     contentSignature: sessionVisits.length > 0 ? 1 : 0
   })
-  const orderedCases = cases
-    .filter((item) => !attentionOnly || item.noticeCount > 0)
-    .filter((item) => matchesSearch([item.title, item.participants, item.court, item.division, item.subtitle], search))
-    .sort((a, b) => Number(b.open) - Number(a.open) ||
-      (a.open && b.open ? (a.openOrder ?? 0) - (b.openOrder ?? 0) : b.updatedAt - a.updatedAt))
+
+  const updateCaseSort = (mode: SidebarSortMode): void => {
+    setCaseSort(mode)
+    writeSidebarSortMode(CASE_SORT_KEY, mode)
+  }
+  const updateTaskSort = (mode: SidebarSortMode): void => {
+    setTaskSort(mode)
+    writeSidebarSortMode(TASK_SORT_KEY, mode)
+  }
+
+  const orderedCases = sortSidebarCases(
+    cases
+      .filter((item) => !attentionOnly || item.noticeCount > 0)
+      .filter((item) => matchesSearch([item.title, item.participants, item.court, item.division, item.subtitle], search)),
+    caseSort,
+    closedCaseOrder
+  )
+  const openCaseIds = orderedCases.filter((item) => item.open).map((item) => item.id)
+  const closedCaseIds = orderedCases.filter((item) => !item.open).map((item) => item.id)
+  const handleReorderCase = (from: string, to: string, open: boolean): void => {
+    if (from === to) return
+    if (open) {
+      onReorderCase(from, to, caseSort === 'custom' ? undefined : openCaseIds)
+    } else {
+      setClosedCaseOrder((prev) => {
+        const next = reorderSidebarTasks(prev, closedCaseIds, from, to, caseSort !== 'custom')
+        writeClosedCaseOrder(next)
+        return next
+      })
+    }
+    if (caseSort !== 'custom') updateCaseSort('custom')
+  }
+  const handleReorderTask = (scope: string, visibleKeys: string[], fromKey: string, toKey: string): void => {
+    if (fromKey === toKey) return
+    setTaskOrders((prev) => {
+      const nextList = reorderSidebarTasks(prev[scope] ?? [], visibleKeys, fromKey, toKey, taskSort !== 'custom')
+      const next = { ...prev, [scope]: nextList }
+      writeTaskOrders(next)
+      return next
+    })
+    if (taskSort !== 'custom') updateTaskSort('custom')
+  }
+
   const count = Math.max(visibleCases, orderedCases.filter((item) => item.open).length)
   const recentTasks = recentSidebarTasks(cases, sessionVisits)
     .filter(({ item, task }) => (!attentionOnly || task.status === '새 답변' || task.status === '확인 대기' || task.status === '확인 필요') &&
@@ -418,6 +567,32 @@ export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onAd
           }
         }}
       />
+      <div className="case-sidebar-sort" role="group" aria-label="정렬 기준">
+        <label className="case-sidebar-sort-field">
+          <span>사건</span>
+          <select
+            aria-label="사건 정렬 기준"
+            value={caseSort}
+            onChange={(event) => updateCaseSort(event.target.value as SidebarSortMode)}
+          >
+            {SIDEBAR_SORT_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>{option.label}</option>
+            ))}
+          </select>
+        </label>
+        <label className="case-sidebar-sort-field">
+          <span>대화</span>
+          <select
+            aria-label="대화 정렬 기준"
+            value={taskSort}
+            onChange={(event) => updateTaskSort(event.target.value as SidebarSortMode)}
+          >
+            {SIDEBAR_SORT_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>{option.label}</option>
+            ))}
+          </select>
+        </label>
+      </div>
       <div className="case-sidebar-filter">
         <label>
           <input type="checkbox" checked={attentionOnly} onChange={(event) => onAttentionOnlyChange(event.target.checked)} />
@@ -439,9 +614,20 @@ export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onAd
         </div>
       </div>
       <div className="case-sidebar-list" ref={listRef} onScroll={onListScroll}>
-        {orderedCases.slice(0, count).map((item, index) => <CaseGroup key={`${item.id}:${item.historyKey ?? ''}`} item={item} days={days}
-          previousCaseId={orderedCases[index - 1]?.open ? orderedCases[index - 1].id : undefined}
-          nextCaseId={orderedCases[index + 1]?.open ? orderedCases[index + 1].id : undefined} {...callbacks} />)}
+        {orderedCases.slice(0, count).map((item, index) => (
+          <CaseGroup
+            key={`${item.id}:${item.historyKey ?? ''}`}
+            item={item}
+            days={days}
+            taskSort={taskSort}
+            customTaskOrder={taskOrders[item.historyKey ?? item.id] ?? []}
+            onReorderCase={handleReorderCase}
+            onReorderTask={handleReorderTask}
+            previousCaseId={orderedCases[index - 1]?.open === item.open ? orderedCases[index - 1].id : undefined}
+            nextCaseId={orderedCases[index + 1]?.open === item.open ? orderedCases[index + 1].id : undefined}
+            {...callbacks}
+          />
+        ))}
         {orderedCases.length === 0 && <p className="case-sidebar-empty" role="status">{search.trim() ? (attentionOnly ? '확인이 필요한 사건 중 검색 결과가 없습니다.' : '검색 결과가 없습니다.') : attentionOnly ? '확인이 필요한 작업 없음' : '사건을 열면 최근 작업이 여기에 표시됩니다.'}</p>}
         {orderedCases.length > count && (
           <button type="button" className="case-sidebar-more-cases" onClick={() => setVisibleCases(count + 6)}>

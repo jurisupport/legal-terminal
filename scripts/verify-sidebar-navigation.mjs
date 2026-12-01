@@ -1,9 +1,40 @@
 import assert from 'node:assert/strict'
-import { CASE_ORDER_KEY, SESSION_VISITS_KEY, readCaseOrder, orderCaseTabs, moveCaseTab,
-  readSessionVisits, recordSessionVisit, removeSessionVisit, recentSidebarTasks } from '../src/renderer/src/sidebarNavigation.ts'
+import {
+  CASE_ORDER_KEY,
+  CASE_SORT_KEY,
+  CLOSED_CASE_ORDER_KEY,
+  SESSION_VISITS_KEY,
+  SIDEBAR_ACTIVITY_KEY,
+  TASK_ORDER_KEY,
+  TASK_SORT_KEY,
+  mergeSidebarActivity,
+  moveCaseTab,
+  orderCaseTabs,
+  readCaseOrder,
+  readClosedCaseOrder,
+  readSessionVisits,
+  readSidebarActivity,
+  readSidebarSortMode,
+  readTaskOrders,
+  recentSidebarTasks,
+  recordSessionVisit,
+  removeSessionVisit,
+  reorderSidebarTasks,
+  sidebarTaskKey,
+  sortSidebarCases,
+  sortSidebarTasks,
+  writeClosedCaseOrder,
+  writeSidebarActivity,
+  writeSidebarSortMode,
+  writeTaskOrders
+} from '../src/renderer/src/sidebarNavigation.ts'
+import { lastPromptAtFromTranscript } from '../src/main/workLogData.ts'
 
 const storage = new Map()
-globalThis.localStorage = { getItem: (key) => storage.get(key) ?? null }
+globalThis.localStorage = {
+  getItem: (key) => storage.get(key) ?? null,
+  setItem: (key, value) => storage.set(key, String(value))
+}
 const tabs = [{ id: 'a', updatedAt: 1 }, { id: 'b', updatedAt: 2 }, { id: 'c', updatedAt: 3 }]
 const order = moveCaseTab(tabs.map((tab) => tab.id), 'c', 'a')
 assert.deepEqual(order, ['c', 'a', 'b'])
@@ -57,11 +88,81 @@ assert.deepEqual(rowKeys([closed, remote], removeSessionVisit(visits, closed, ta
 
 for (const malformed of ['{', '{}', 'null', '[null, 12, {}]']) {
   storage.set(CASE_ORDER_KEY, malformed)
+  storage.set(CLOSED_CASE_ORDER_KEY, malformed)
   storage.set(SESSION_VISITS_KEY, malformed)
+  storage.set(TASK_ORDER_KEY, malformed)
+  storage.set(SIDEBAR_ACTIVITY_KEY, malformed)
+  storage.set(CASE_SORT_KEY, malformed)
+  storage.set(TASK_SORT_KEY, malformed)
   assert.deepEqual(readCaseOrder(), [])
+  assert.deepEqual(readClosedCaseOrder(), [])
   assert.deepEqual(readSessionVisits(), [])
+  assert.deepEqual(readTaskOrders(), {})
+  assert.deepEqual(readSidebarActivity(), { cases: {}, tasks: {} })
+  assert.equal(readSidebarSortMode(CASE_SORT_KEY, 'custom'), 'custom')
+  assert.equal(readSidebarSortMode(TASK_SORT_KEY, 'updated'), 'updated')
 }
+
+// Sort modes: updated, prompt, custom for both cases and conversations
+writeSidebarSortMode(CASE_SORT_KEY, 'prompt')
+writeSidebarSortMode(TASK_SORT_KEY, 'custom')
+assert.equal(readSidebarSortMode(CASE_SORT_KEY, 'custom'), 'prompt')
+assert.equal(readSidebarSortMode(TASK_SORT_KEY, 'updated'), 'custom')
+
+const sortCases = [
+  { ...item('open-a', []), open: true, openOrder: 0, updatedAt: 300, lastPromptAt: 100 },
+  { ...item('open-b', []), open: true, openOrder: 1, updatedAt: 200, lastPromptAt: 250 },
+  { ...item('open-c', []), open: true, openOrder: 2, updatedAt: 100, lastPromptAt: 0 },
+  { ...item('closed-a', []), open: false, updatedAt: 900, lastPromptAt: 50 },
+  { ...item('closed-b', []), open: false, updatedAt: 800, lastPromptAt: 400 }
+]
+assert.deepEqual(sortSidebarCases(sortCases, 'custom').map((c) => c.id),
+  ['open-a', 'open-b', 'open-c', 'closed-a', 'closed-b'], 'custom keeps open order and closed fallback')
+assert.deepEqual(sortSidebarCases(sortCases, 'updated').map((c) => c.id),
+  ['open-a', 'open-b', 'open-c', 'closed-a', 'closed-b'], 'updated sorts within open and closed by updatedAt')
+assert.deepEqual(sortSidebarCases(sortCases, 'prompt').map((c) => c.id),
+  ['open-b', 'open-a', 'open-c', 'closed-b', 'closed-a'], 'prompt sorts within open and closed by lastPromptAt')
+writeClosedCaseOrder(['closed-b', 'closed-a'])
+assert.deepEqual(sortSidebarCases(sortCases, 'custom', readClosedCaseOrder()).map((c) => c.id),
+  ['open-a', 'open-b', 'open-c', 'closed-b', 'closed-a'], 'custom honors saved closed case order')
+
+const tasksToSort = [
+  task('t1', { sessionId: 's1', mtime: 500, updatedAt: 500, lastPromptAt: 100 }),
+  task('t2', { sessionId: 's2', mtime: 300, updatedAt: 300, lastPromptAt: 400 }),
+  task('t3', { sessionId: undefined, mtime: 200, updatedAt: 200, lastPromptAt: 0 })
+]
+assert.deepEqual(sortSidebarTasks(tasksToSort, 'updated').map((t) => t.id), ['t1', 't2', 't3'])
+assert.deepEqual(sortSidebarTasks(tasksToSort, 'prompt').map((t) => t.id), ['t2', 't1', 't3'])
+const seededTaskOrder = reorderSidebarTasks([], ['session:s2', 'session:s1', 't3'], 't3', 'session:s2', true)
+assert.deepEqual(seededTaskOrder, ['t3', 'session:s2', 'session:s1'])
+writeTaskOrders({ local: seededTaskOrder })
+assert.deepEqual(readTaskOrders(), { local: seededTaskOrder })
+assert.deepEqual(sortSidebarTasks(tasksToSort, 'custom', readTaskOrders().local).map((t) => t.id), ['t3', 't2', 't1'])
+assert.equal(sidebarTaskKey(task('reopened', { sessionId: 's2' })), 'session:s2', 'session keys survive open/closed transitions')
+
+let activity = readSidebarActivity()
+activity = mergeSidebarActivity(activity, { cases: { c1: { updatedAt: 100, lastPromptAt: 80 } }, tasks: { 'session:s1': { updatedAt: 100 } } })
+activity = mergeSidebarActivity(activity, { cases: { c1: { updatedAt: 50, lastPromptAt: 90 } } })
+writeSidebarActivity(activity)
+assert.deepEqual(readSidebarActivity().cases.c1, { updatedAt: 100, lastPromptAt: 90 }, 'activity timestamps merge monotonically')
+
+const transcript = [
+  JSON.stringify({ type: 'user', timestamp: '2026-12-01T01:00:00.000Z', message: { role: 'user', content: '첫 질문입니다' } }),
+  JSON.stringify({ type: 'assistant', timestamp: '2026-12-01T01:05:00.000Z', message: { role: 'assistant', content: [{ type: 'text', text: '답변' }] } }),
+  JSON.stringify({ type: 'user', isSidechain: true, timestamp: '2026-12-01T02:00:00.000Z', message: { role: 'user', content: '서브에이전트' } }),
+  JSON.stringify({ type: 'user', timestamp: '2026-12-01T02:30:00.000Z', message: { role: 'user', content: [{ type: 'tool_result', content: 'ok' }] } }),
+  JSON.stringify({ type: 'user', timestamp: '2026-12-01T02:40:00.000Z', message: { role: 'user', content: '/usage' } }),
+  JSON.stringify({ type: 'user', timestamp: '2026-12-01T01:30:00.000Z', message: { role: 'user', content: '두 번째 질문' } }),
+  JSON.stringify({ type: 'assistant', timestamp: '2026-12-01T03:00:00.000Z', message: { role: 'assistant', content: [{ type: 'text', text: '최종 답변' }] } })
+].join('\n')
+assert.equal(lastPromptAtFromTranscript(transcript), Date.parse('2026-12-01T01:30:00.000Z'),
+  'lastPromptAtFromTranscript extracts latest real user prompt and ignores assistant, sidechain, tool_result, and noise')
+
 globalThis.localStorage.getItem = () => { throw Error('Storage unavailable') }
 assert.deepEqual(readCaseOrder(), [])
+assert.deepEqual(readClosedCaseOrder(), [])
 assert.deepEqual(readSessionVisits(), [])
-console.log('sidebar navigation: fixed/reordered tabs, persisted visits, scope isolation and background stability OK')
+assert.deepEqual(readTaskOrders(), {})
+assert.deepEqual(readSidebarActivity(), { cases: {}, tasks: {} })
+assert.equal(readSidebarSortMode(CASE_SORT_KEY, 'custom'), 'custom')
+console.log('sidebar navigation: fixed/reordered tabs, sort modes (updated/prompt/custom), task ordering, transcript prompt extraction, persisted visits, scope isolation and background stability OK')

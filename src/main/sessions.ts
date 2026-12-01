@@ -27,6 +27,7 @@ import {
 import {
   cleanUserInstruction,
   daysFromTranscriptContent,
+  lastPromptAtFromTranscript,
   mergeDepartment,
   mergeWorkLog,
   type DepartmentSource,
@@ -74,6 +75,7 @@ export interface SessionListEntry {
   title?: string
   transcriptTitle?: string
   mtime: number
+  lastPromptAt?: number
   cwd?: string
   displayTitle?: string
   caseNumber?: string
@@ -126,6 +128,7 @@ export interface SessionMetaInput extends SessionSearchContext {
   departmentSource?: DepartmentSource
   departmentReason?: string
   mtime?: number
+  lastPromptAt?: number
   ssh?: SshConn
 }
 
@@ -388,7 +391,8 @@ export async function rememberSessionMeta(raw: SessionMetaInput): Promise<{ ok: 
             costByDay: addCost(previous.costByDay, input.costDelta),
             costDelta: undefined,
             ...mergeDepartment(previous, input),
-            mtime: input.mtime ?? previous.mtime,
+            mtime: Math.max(input.mtime ?? 0, previous.mtime ?? 0) || undefined,
+            lastPromptAt: Math.max(input.lastPromptAt ?? 0, previous.lastPromptAt ?? 0) || undefined,
             folderName: input.folderName || previous.folderName,
             ssh: input.ssh || previous.ssh
           })
@@ -431,7 +435,7 @@ function matchIndexedSession(
 }
 
 function decorateSession(
-  session: { sessionId: string; title?: string; aiTitle?: string; mtime: number; cwd?: string },
+  session: { sessionId: string; title?: string; aiTitle?: string; mtime: number; lastPromptAt?: number; cwd?: string },
   meta?: SessionMeta,
   context?: SessionSearchContext
 ): SessionListEntry {
@@ -440,12 +444,14 @@ function decorateSession(
   const transcriptTitle =
     session.aiTitle || meta?.generatedTitle || session.title || meta?.transcriptTitle || meta?.title
   const title = displayTitle || meta?.title || transcriptTitle
+  const lastPromptAt = Math.max(session.lastPromptAt ?? 0, meta?.lastPromptAt ?? 0) || undefined
   return {
     sessionId: session.sessionId,
     originDevice: meta?.originDevice === 'android' || meta?.originDevice === 'desktop' ? meta.originDevice : undefined,
     title,
     transcriptTitle,
     mtime: session.mtime || meta?.mtime || 0,
+    ...(lastPromptAt ? { lastPromptAt } : {}),
     cwd: session.cwd || meta?.cwd,
     displayTitle,
     caseNumber: meta?.caseNumber || context?.caseNumber,
@@ -1121,6 +1127,28 @@ function parseHead(content: string): ParsedHead {
 }
 
 // 주어진 cwd의 모든 과거 claude 세션 목록 (최신순). 제목·시각 포함.
+const LOCAL_LAST_PROMPT_TAIL_BYTES = 131_072
+const localLastPromptCache = new Map<string, { mtime: number; lastPromptAt?: number }>()
+
+async function readLocalLastPromptAt(file: string, mtime: number, head: string): Promise<number | undefined> {
+  const cached = localLastPromptCache.get(file)
+  if (cached && cached.mtime === mtime) return cached.lastPromptAt
+  let lastPromptAt: number | undefined
+  try {
+    const tail = await readTail(file, LOCAL_LAST_PROMPT_TAIL_BYTES)
+    lastPromptAt = lastPromptAtFromTranscript(tail.content)
+  } catch {
+    lastPromptAt = undefined
+  }
+  if (!lastPromptAt) lastPromptAt = lastPromptAtFromTranscript(head)
+  localLastPromptCache.set(file, { mtime, lastPromptAt })
+  if (localLastPromptCache.size > 1500) {
+    const oldest = localLastPromptCache.keys().next().value
+    if (oldest) localLastPromptCache.delete(oldest)
+  }
+  return lastPromptAt
+}
+
 export async function listSessions(
   cwd: string,
   limit = 40,
@@ -1130,7 +1158,7 @@ export async function listSessions(
   // 목록을 열 때 원격 인덱스와 동기화해, 다른 기기가 기록한 제목·사건 연결·요약을 먼저 당겨온다.
   // transcript 헤더 스캔과 병렬이라 추가 대기는 거의 없다. 인덱스는 동기화 후에 읽는다.
   const remoteHeads = ssh
-    ? await Promise.all([listRemoteTranscriptHeads(ssh), syncRemoteSessionIndex(ssh)]).then(
+    ? await Promise.all([listRemoteTranscriptHeads(ssh), syncRemoteSessionIndex(ssh), loadRemoteWorkLogCache()]).then(
         ([heads]) => heads
       )
     : []
@@ -1149,6 +1177,12 @@ export async function listSessions(
   }
 
   if (ssh) {
+    const cachedScanPromptBySession = new Map<string, number>()
+    for (const scan of remoteWorkLogCache.get(remoteSourceKey(ssh))?.sessions ?? []) {
+      const promptDays = scan.days.filter((day) => day.count > 0)
+      const latest = promptDays.length ? promptDays[promptDays.length - 1].lastTs : 0
+      if (latest > 0) cachedScanPromptBySession.set(scan.sessionId, latest)
+    }
     for (const t of remoteHeads) {
       if (out.length >= limit) break
       const p = parseHead(t.head)
@@ -1157,9 +1191,12 @@ export async function listSessions(
           hidden.add(t.sessionId)
           continue
         }
+        const headPromptAt = lastPromptAtFromTranscript(t.head) ?? 0
+        const cachedPromptAt = cachedScanPromptBySession.get(t.sessionId) ?? 0
+        const lastPromptAt = Math.max(headPromptAt, cachedPromptAt) || undefined
         push(
           decorateSession(
-            { sessionId: t.sessionId, title: p.fallbackTitle, aiTitle: p.aiTitle, mtime: t.mtime, cwd: p.cwd },
+            { sessionId: t.sessionId, title: p.fallbackTitle, aiTitle: p.aiTitle, mtime: t.mtime, lastPromptAt, cwd: p.cwd },
             indexedByKey.get(t.sessionId),
             context
           )
@@ -1179,6 +1216,7 @@ export async function listSessions(
             sessionId: meta.sessionId,
             title: meta.generatedTitle || meta.transcriptTitle || meta.title,
             mtime: meta.mtime ?? Date.parse(meta.updatedAt),
+            lastPromptAt: meta.lastPromptAt,
             cwd: meta.cwd
           },
           meta,
@@ -1203,10 +1241,12 @@ export async function listSessions(
         hidden.add(t.sessionId)
         continue
       }
+      const meta = indexedByKey.get(t.sessionId)
+      const lastPromptAt = await readLocalLastPromptAt(t.file, t.mtime, head)
       push(
         decorateSession(
-          { sessionId: t.sessionId, title: p.fallbackTitle, aiTitle: p.aiTitle, mtime: t.mtime, cwd: p.cwd },
-          indexedByKey.get(t.sessionId),
+          { sessionId: t.sessionId, title: p.fallbackTitle, aiTitle: p.aiTitle, mtime: t.mtime, lastPromptAt, cwd: p.cwd },
+          meta,
           context
         )
       )
@@ -1225,6 +1265,7 @@ export async function listSessions(
           sessionId: meta.sessionId,
           title: meta.generatedTitle || meta.transcriptTitle || meta.title,
           mtime: meta.mtime ?? Date.parse(meta.updatedAt),
+          lastPromptAt: meta.lastPromptAt,
           cwd: meta.cwd
         },
         meta,

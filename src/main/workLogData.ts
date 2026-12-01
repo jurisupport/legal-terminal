@@ -353,6 +353,33 @@ export function daysFromTranscriptContent(content: string): { cwd?: string; days
   return { cwd, days: [...days.values()].sort((a, b) => (a.date < b.date ? -1 : 1)), end }
 }
 
+// 트랜스크립트에서 마지막 실제 사용자 프롬프트 시각(ms)을 찾는다.
+export function lastPromptAtFromTranscript(content: string): number | undefined {
+  let latest = 0
+  for (const line of content.split('\n')) {
+    if (!line.includes('"type":"user"') || !line.includes('{')) continue
+    if (line.includes('"isSidechain":true') || line.includes('"isMeta":true')) continue
+    let d: Record<string, unknown>
+    try {
+      d = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (d.type !== 'user' || d.isMeta === true || d.isSidechain === true) continue
+    const ts =
+      typeof d.timestamp === 'number'
+        ? d.timestamp
+        : typeof d.timestamp === 'string'
+          ? Date.parse(d.timestamp)
+          : NaN
+    if (!Number.isFinite(ts) || ts <= latest) continue
+    const raw = entryUserText(d) ?? ''
+    if (!cleanUserInstruction(raw) && !raw.includes('[legal-terminal attachments]')) continue
+    latest = ts
+  }
+  return latest || undefined
+}
+
 type IndexedMeta = CaseActivityMetaLike & SessionDepartment & { sourceKey?: string; costByDay?: Record<string, number> }
 
 function metaTitle(meta?: IndexedMeta): string | undefined {

@@ -46,7 +46,8 @@ function runApp({ root, temp, screenshot }) {
       cwd: '/cases/phone-only', resumeSessionId: 'phone-session', side: 'right', originDevice: 'android' }] }
   const sessions = Array.from({ length: 46 }, (_, i) => ({
     sessionId: `past-session-${i}`, title: `이전 작업 ${i}`, transcriptTitle: i === 0 ? '증거목록 검토' : `이전 작업 ${i}`,
-    cwd: '/cases/kim', mtime: now - (i === 0 ? 2 : 9 + i) * day
+    cwd: '/cases/kim', mtime: now - (i === 0 ? 2 : 9 + i) * day,
+    lastPromptAt: i === 0 ? now - 4 * day : now - (10 + i) * day
   }))
   let failLee = true
   let dashboardReady = false
@@ -92,7 +93,7 @@ function runApp({ root, temp, screenshot }) {
       if (cwd === '/cases/phone-only' && ssh) return [{ sessionId: 'phone-session', title: '폰에서 작성한 초안', cwd, mtime: now, originDevice: 'android' }]
       if (cwd !== '/cases/kim') return []
       if (ssh) return [{ sessionId: 'remote-session', title: '원격 기록 검토', cwd, mtime: now }]
-      return [{ sessionId: 'open-session-0', title: '중복되면 안 되는 작업', mtime: now }, ...sessions].slice(0, limit ?? 40)
+      return [{ sessionId: 'open-session-0', title: '중복되면 안 되는 작업', mtime: now - 3 * day, lastPromptAt: now - 1 * day }, ...sessions].slice(0, limit ?? 40)
     }
     if (channel === 'sessions:transcript') return { sessionId: args[0], messages: [{ role: 'user', text: '사건의 쟁점을 검토해 주세요.' }] }
     if (channel === 'workspace:autoList') {
@@ -561,8 +562,110 @@ function runApp({ root, temp, screenshot }) {
       if (!await evaluate(`!!document.querySelector('.case-sidebar')`)) await evaluate(`document.querySelector('.case-sidebar-trigger').click()`)
       await wait(() => evaluate(`!!${group('김민수')} && !!${group('이서연')}`))
       assert.equal(await evaluate(`!!${recentTask('증거목록 검토')}`), false, 'removed recents stay absent after reload')
+
+      // Verify case and conversation sort controls (updated / prompt / custom) and conversation drag/keyboard reorder.
+      assert.deepEqual(
+        await evaluate(`[...document.querySelectorAll('select[aria-label="사건 정렬 기준"] option')].map(el => [el.value, el.textContent])`),
+        [['updated', '최신 업데이트'], ['prompt', '최신 프롬프트'], ['custom', '임의']]
+      )
+      assert.deepEqual(
+        await evaluate(`[...document.querySelectorAll('select[aria-label="대화 정렬 기준"] option')].map(el => [el.value, el.textContent])`),
+        [['updated', '최신 업데이트'], ['prompt', '최신 프롬프트'], ['custom', '임의']]
+      )
+      const setSelect = (label, value) => evaluate(`{
+        const el = document.querySelector(${JSON.stringify(`select[aria-label="${label}"]`)});
+        el.value = ${JSON.stringify(value)};
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }`)
+      const kimTaskTitles = () => evaluate(`[...${group('김민수')}.querySelectorAll('.case-sidebar-tasks .case-sidebar-task-title')].map(el => el.textContent)`)
+      await evaluate(`${group('김민수')}.querySelector('.case-sidebar-case').click()`)
+      await wait(() => evaluate(`${group('김민수')}?.textContent.includes('증거목록 검토')`))
+      // Add an open agent to 김민수 so both open cases have live agents, and verify conversation sort inside 김민수.
+      await evaluate(`${group('김민수')}.querySelector('.case-sidebar-new-task').click()`)
+      await wait(() => evaluate(`[...document.querySelectorAll('.term-pane')].some(el => el.getClientRects().length)`))
+      const kimLiveAgentId = await evaluate(`[...document.querySelectorAll('.term-pane')].find(el => el.getClientRects().length)?.dataset.termId`)
+      await evaluate(`${group('이서연')}.querySelector('.case-sidebar-case').click()`)
+      await wait(() => evaluate(`document.querySelector('.case-sidebar-group.active')?.dataset.caseId === ${JSON.stringify(leeCaseId)}`))
+      const leeLiveAgentId = await evaluate(`[...document.querySelectorAll('.term-pane')].find(el => el.getClientRects().length)?.dataset.termId`)
+
+      // Case sorting: prompt vs updated vs custom
+      const basePromptTs = Date.now() - 20_000
+      win.webContents.send('agent:event', { type: 'message:user', sessionId: leeLiveAgentId, messageId: 'm-lee', text: '이서연 질문', timestamp: basePromptTs, attachments: [] })
+      win.webContents.send('agent:event', { type: 'message:user', sessionId: kimLiveAgentId, messageId: 'm-kim', text: '김민수 질문', timestamp: basePromptTs + 10_000, attachments: [] })
+      await setSelect('사건 정렬 기준', 'prompt')
+      await wait(async () => (await openCaseOrder())[0] === kimCaseId)
+      assert.equal((await openCaseOrder())[0], kimCaseId, 'prompt sort places the most recently prompted case first')
+      // Background update on 이서연 must not overtake 김민수 in prompt mode, but MUST overtake in updated mode.
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      win.webContents.send('agent:event', { type: 'status', sessionId: leeLiveAgentId, status: 'working' })
+      await wait(() => evaluate(`${group('이서연')}.querySelector('.case-sidebar-case-status')?.textContent.includes('작업 중')`))
+      assert.equal((await openCaseOrder())[0], kimCaseId, 'background update does not reorder cases in prompt sort mode')
+      await setSelect('사건 정렬 기준', 'updated')
+      await wait(async () => (await openCaseOrder())[0] === leeCaseId)
+      assert.equal((await openCaseOrder())[0], leeCaseId, 'updated sort promotes the most recently updated case')
+      // Dragging 김민수 onto 이서연 while in updated mode auto-switches case sort to custom.
+      await evaluate(`{
+        const source = ${group('김민수')}.querySelector('.case-sidebar-case');
+        const target = ${group('이서연')}.querySelector('.case-sidebar-case');
+        const dataTransfer = new DataTransfer();
+        source.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer }));
+        target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer }));
+        target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
+        source.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer }));
+      }`)
+      await wait(() => evaluate(`document.querySelector('select[aria-label="사건 정렬 기준"]').value === 'custom'`))
+      assert.equal((await openCaseOrder())[0], kimCaseId, 'dragging a case from updated mode switches to custom and keeps dropped order')
+
+      // Conversation sorting inside 김민수: updated vs prompt vs custom
+      if (!await evaluate(`!!${group('김민수')}.querySelector('.case-sidebar-tasks')`)) {
+        await evaluate(`${group('김민수')}.querySelector('.case-sidebar-toggle').click()`)
+      }
+      await wait(async () => (await kimTaskTitles()).includes('증거목록 검토'))
+      await evaluate(`${group('김민수')}.querySelector('.case-sidebar-new-task').click()`)
+      await wait(async () => (await kimTaskTitles()).length >= 3)
+      const kimSecondAgentId = await evaluate(`[...document.querySelectorAll('.term-pane')].find(el => el.getClientRects().length)?.dataset.termId`)
+      assert.notEqual(kimSecondAgentId, kimLiveAgentId)
+      win.webContents.send('agent:event', { type: 'message:user', sessionId: kimSecondAgentId, messageId: 'm-kim-2', text: '이전 프롬프트', timestamp: basePromptTs + 5_000, attachments: [] })
+      win.webContents.send('agent:event', { type: 'message:user', sessionId: kimLiveAgentId, messageId: 'm-kim-3', text: '최신 프롬프트', timestamp: basePromptTs + 15_000, attachments: [] })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      win.webContents.send('agent:event', { type: 'message:assistant_done', sessionId: kimSecondAgentId, messageId: 'a-kim-2' })
+      await setSelect('대화 정렬 기준', 'updated')
+      const kimTaskKeys = () => evaluate(`[...${group('김민수')}.querySelectorAll('.case-sidebar-tasks .case-sidebar-task')].map(el => el.dataset.taskKey)`)
+      await wait(async () => (await kimTaskKeys())[0] === kimSecondAgentId)
+      assert.equal((await kimTaskKeys())[0], kimSecondAgentId, 'updated conversation sort puts the latest updated conversation first')
+      await setSelect('대화 정렬 기준', 'prompt')
+      await wait(async () => (await kimTaskKeys())[0] === kimLiveAgentId)
+      assert.equal((await kimTaskKeys())[0], kimLiveAgentId, 'prompt conversation sort puts the latest prompted conversation first')
+      const beforeTaskDrag = await kimTaskKeys()
+      await evaluate(`{
+        const tasks = [...${group('김민수')}.querySelectorAll('.case-sidebar-tasks .case-sidebar-task')];
+        const source = tasks[1];
+        const target = tasks[0];
+        const dataTransfer = new DataTransfer();
+        source.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer }));
+        target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer }));
+        target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
+        source.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer }));
+      }`)
+      await wait(() => evaluate(`document.querySelector('select[aria-label="대화 정렬 기준"]').value === 'custom'`))
+      assert.deepEqual((await kimTaskKeys()).slice(0, 2), [beforeTaskDrag[1], beforeTaskDrag[0]], 'dragging a conversation switches to custom and moves it')
+      await evaluate(`${group('김민수')}.querySelector('.case-sidebar-tasks .case-sidebar-task').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true }))`)
+      assert.deepEqual((await kimTaskKeys()).slice(0, 2), [beforeTaskDrag[0], beforeTaskDrag[1]], 'Alt+ArrowDown reorders conversations')
+
+      // Persist selected sort modes across full reload
+      await setSelect('사건 정렬 기준', 'prompt')
+      await setSelect('대화 정렬 기준', 'custom')
+      const afterSortReload = new Promise((resolve) => win.webContents.once('did-finish-load', resolve))
+      win.webContents.reload()
+      await afterSortReload
+      await wait(() => evaluate(`!!document.querySelector('.case-sidebar-trigger')`))
+      if (!await evaluate(`!!document.querySelector('.case-sidebar')`)) await evaluate(`document.querySelector('.case-sidebar-trigger').click()`)
+      await wait(() => evaluate(`!!document.querySelector('select[aria-label="사건 정렬 기준"]')`))
+      assert.equal(await evaluate(`document.querySelector('select[aria-label="사건 정렬 기준"]').value`), 'prompt', 'case sort mode persists across reload')
+      assert.equal(await evaluate(`document.querySelector('select[aria-label="대화 정렬 기준"]').value`), 'custom', 'conversation sort mode persists across reload')
+
       assert.deepEqual(errors, [])
-      console.log('case sidebar UI: fixed case order, drag/keyboard reorder, reload persistence, recent session resume, background status stability, narrow layout, search, attention filter, IME/Escape, lazy startup, pagination, retry and SSH resume isolation OK')
+      console.log('case sidebar UI: fixed case order, sort modes (updated/prompt/custom), drag/keyboard reorder, reload persistence, recent session resume, background status stability, narrow layout, search, attention filter, IME/Escape, lazy startup, pagination, retry and SSH resume isolation OK')
       console.log(`Screenshot: ${screenshot}`)
       app.exit(0)
     } catch (error) {

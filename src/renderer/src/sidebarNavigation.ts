@@ -1,7 +1,32 @@
 import type { SidebarCase, SidebarTask } from './CaseSidebar'
 
+export type SidebarSortMode = 'updated' | 'prompt' | 'custom'
+
+export const SIDEBAR_SORT_OPTIONS: readonly { value: SidebarSortMode; label: string }[] = [
+  { value: 'updated', label: '최신 업데이트' },
+  { value: 'prompt', label: '최신 프롬프트' },
+  { value: 'custom', label: '임의' }
+]
+
 export const CASE_ORDER_KEY = 'lt:case-tab-order'
+export const CLOSED_CASE_ORDER_KEY = 'lt:case-closed-order'
+export const TASK_ORDER_KEY = 'lt:case-task-order'
+export const CASE_SORT_KEY = 'lt:case-sidebar-case-sort'
+export const TASK_SORT_KEY = 'lt:case-sidebar-task-sort'
+export const SIDEBAR_ACTIVITY_KEY = 'lt:case-sidebar-activity'
 export const SESSION_VISITS_KEY = 'lt:session-visits'
+
+const MAX_ACTIVITY_ENTRIES = 400
+
+export interface SidebarActivityTimestamps {
+  updatedAt?: number
+  lastPromptAt?: number
+}
+
+export interface SidebarActivityStore {
+  cases: Record<string, SidebarActivityTimestamps>
+  tasks: Record<string, SidebarActivityTimestamps>
+}
 
 export interface SessionVisit {
   scope: string
@@ -17,8 +42,121 @@ function readSaved(key: string): unknown[] {
   } catch { return [] }
 }
 
+function readSavedObject(key: string): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(key) ?? '{}')
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+  } catch { return {} }
+}
+
+function isSidebarSortMode(value: unknown): value is SidebarSortMode {
+  return value === 'updated' || value === 'prompt' || value === 'custom'
+}
+
+export function readSidebarSortMode(key: string, fallback: SidebarSortMode): SidebarSortMode {
+  try {
+    const value = localStorage.getItem(key)
+    return isSidebarSortMode(value) ? value : fallback
+  } catch { return fallback }
+}
+
+export function writeSidebarSortMode(key: string, mode: SidebarSortMode): void {
+  try { localStorage.setItem(key, mode) } catch { /* 정렬 기준은 현재 창에서 유지합니다. */ }
+}
+
 export function readCaseOrder(): string[] {
   return [...new Set(readSaved(CASE_ORDER_KEY).filter((id): id is string => typeof id === 'string'))]
+}
+
+export function readClosedCaseOrder(): string[] {
+  return [...new Set(readSaved(CLOSED_CASE_ORDER_KEY).filter((id): id is string => typeof id === 'string'))]
+}
+
+export function writeClosedCaseOrder(order: readonly string[]): void {
+  try { localStorage.setItem(CLOSED_CASE_ORDER_KEY, JSON.stringify([...new Set(order)])) } catch { /* ignore */ }
+}
+
+export function readTaskOrders(): Record<string, string[]> {
+  const raw = readSavedObject(TASK_ORDER_KEY)
+  const out: Record<string, string[]> = {}
+  for (const [scope, list] of Object.entries(raw)) {
+    if (!Array.isArray(list)) continue
+    const ids = [...new Set(list.filter((id): id is string => typeof id === 'string' && id.length > 0))]
+    if (ids.length) out[scope] = ids
+  }
+  return out
+}
+
+export function writeTaskOrders(orders: Record<string, string[]>): void {
+  try { localStorage.setItem(TASK_ORDER_KEY, JSON.stringify(orders)) } catch { /* ignore */ }
+}
+
+function sanitizeActivityMap(raw: unknown): Record<string, SidebarActivityTimestamps> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, SidebarActivityTimestamps> = {}
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key || !value || typeof value !== 'object' || Array.isArray(value)) continue
+    const rec = value as Record<string, unknown>
+    const updatedAt = typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) && rec.updatedAt > 0 ? rec.updatedAt : undefined
+    const lastPromptAt = typeof rec.lastPromptAt === 'number' && Number.isFinite(rec.lastPromptAt) && rec.lastPromptAt > 0 ? rec.lastPromptAt : undefined
+    if (updatedAt || lastPromptAt) out[key] = { ...(updatedAt ? { updatedAt } : {}), ...(lastPromptAt ? { lastPromptAt } : {}) }
+  }
+  return out
+}
+
+export function readSidebarActivity(): SidebarActivityStore {
+  const raw = readSavedObject(SIDEBAR_ACTIVITY_KEY)
+  return {
+    cases: sanitizeActivityMap(raw.cases),
+    tasks: sanitizeActivityMap(raw.tasks)
+  }
+}
+
+export function writeSidebarActivity(store: SidebarActivityStore): void {
+  try { localStorage.setItem(SIDEBAR_ACTIVITY_KEY, JSON.stringify(store)) } catch { /* ignore */ }
+}
+
+function trimActivityMap(map: Record<string, SidebarActivityTimestamps>): Record<string, SidebarActivityTimestamps> {
+  const entries = Object.entries(map)
+  if (entries.length <= MAX_ACTIVITY_ENTRIES) return map
+  entries.sort((a, b) => Math.max(b[1].updatedAt ?? 0, b[1].lastPromptAt ?? 0) - Math.max(a[1].updatedAt ?? 0, a[1].lastPromptAt ?? 0))
+  return Object.fromEntries(entries.slice(0, MAX_ACTIVITY_ENTRIES))
+}
+
+export function mergeSidebarActivity(
+  store: SidebarActivityStore,
+  updates: { cases?: Record<string, SidebarActivityTimestamps>; tasks?: Record<string, SidebarActivityTimestamps> }
+): SidebarActivityStore {
+  const mergeMap = (
+    base: Record<string, SidebarActivityTimestamps>,
+    patch?: Record<string, SidebarActivityTimestamps>
+  ): { next: Record<string, SidebarActivityTimestamps>; changed: boolean } => {
+    if (!patch) return { next: base, changed: false }
+    let next = base
+    let changed = false
+    for (const [key, value] of Object.entries(patch)) {
+      if (!key) continue
+      const prev = next[key]
+      const updatedAt = Math.max(prev?.updatedAt ?? 0, value.updatedAt ?? 0) || undefined
+      const lastPromptAt = Math.max(prev?.lastPromptAt ?? 0, value.lastPromptAt ?? 0) || undefined
+      if (!updatedAt && !lastPromptAt) continue
+      if (prev?.updatedAt === updatedAt && prev?.lastPromptAt === lastPromptAt) continue
+      if (!changed) {
+        next = { ...base }
+        changed = true
+      }
+      next[key] = { ...(updatedAt ? { updatedAt } : {}), ...(lastPromptAt ? { lastPromptAt } : {}) }
+    }
+    return { next: changed ? trimActivityMap(next) : base, changed }
+  }
+  const cases = mergeMap(store.cases, updates.cases)
+  const tasks = mergeMap(store.tasks, updates.tasks)
+  if (!cases.changed && !tasks.changed) return store
+  return { cases: cases.next, tasks: tasks.next }
+}
+
+export function sidebarTaskKey(task: Pick<SidebarTask, 'id' | 'sessionId'>): string {
+  return task.sessionId ? `session:${task.sessionId}` : task.id
 }
 
 export function orderCaseTabs<T extends { id: string }>(tabs: readonly T[], order: readonly string[]): T[] {
@@ -32,6 +170,64 @@ export function moveCaseTab(order: readonly string[], from: string, to: string):
   if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return next
   next.splice(toIndex, 0, ...next.splice(fromIndex, 1))
   return next
+}
+
+export function sortSidebarCases(
+  cases: readonly SidebarCase[],
+  mode: SidebarSortMode,
+  closedOrder: readonly string[] = []
+): SidebarCase[] {
+  const closedRanks = mode === 'custom' ? new Map(closedOrder.map((id, index) => [id, index])) : undefined
+  return [...cases].sort((a, b) => {
+    const openDiff = Number(b.open) - Number(a.open)
+    if (openDiff) return openDiff
+    const updatedA = a.updatedAt || 0
+    const updatedB = b.updatedAt || 0
+    const promptA = a.lastPromptAt || 0
+    const promptB = b.lastPromptAt || 0
+    if (mode === 'updated') {
+      return (updatedB - updatedA) || (promptB - promptA) || ((a.openOrder ?? 0) - (b.openOrder ?? 0))
+    }
+    if (mode === 'prompt') {
+      return (promptB - promptA) || (updatedB - updatedA) || ((a.openOrder ?? 0) - (b.openOrder ?? 0))
+    }
+    if (a.open && b.open) return (a.openOrder ?? 0) - (b.openOrder ?? 0)
+    const rankA = closedRanks?.get(a.id) ?? closedOrder.length
+    const rankB = closedRanks?.get(b.id) ?? closedOrder.length
+    return (rankA - rankB) || (updatedB - updatedA)
+  })
+}
+
+export function sortSidebarTasks(
+  tasks: readonly SidebarTask[],
+  mode: SidebarSortMode,
+  customOrder: readonly string[] = []
+): SidebarTask[] {
+  const ranks = mode === 'custom' ? new Map(customOrder.map((key, index) => [key, index])) : undefined
+  const rankOf = (task: SidebarTask): number =>
+    ranks?.get(sidebarTaskKey(task)) ?? ranks?.get(task.id) ?? customOrder.length
+  return [...tasks].sort((a, b) => {
+    const updatedA = a.updatedAt ?? a.mtime
+    const updatedB = b.updatedAt ?? b.mtime
+    const promptA = a.lastPromptAt ?? 0
+    const promptB = b.lastPromptAt ?? 0
+    if (mode === 'updated') return (updatedB - updatedA) || (promptB - promptA)
+    if (mode === 'prompt') return (promptB - promptA) || (updatedB - updatedA)
+    return (rankOf(a) - rankOf(b)) || (updatedB - updatedA)
+  })
+}
+
+export function reorderSidebarTasks(
+  currentOrder: readonly string[],
+  visibleKeys: readonly string[],
+  fromKey: string,
+  toKey: string,
+  seedFromVisible: boolean
+): string[] {
+  const base = seedFromVisible
+    ? [...new Set([...visibleKeys, ...currentOrder])]
+    : [...new Set([...currentOrder, ...visibleKeys])]
+  return moveCaseTab(base, fromKey, toKey)
 }
 
 export function readSessionVisits(): SessionVisit[] {

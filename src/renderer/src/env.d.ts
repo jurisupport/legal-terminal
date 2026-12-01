@@ -141,6 +141,8 @@ export interface TerminalTabPayload {
   sessionTitle?: string
   renamed?: boolean
   createdAt?: number
+  updatedAt?: number
+  lastPromptAt?: number
   resumeSessionId?: string
   ssh?: SshConn
   sshLabel?: string
@@ -219,6 +221,7 @@ export interface WorkspaceCaseTabPayload {
   activeTermId?: string
   activeWork?: { left?: string; right?: string }
   updatedAt?: number
+  lastPromptAt?: number
   workspaceOpenedAt?: string
 }
 
@@ -392,6 +395,7 @@ export interface SessionListEntry {
   title?: string
   transcriptTitle?: string
   mtime: number
+  lastPromptAt?: number
   cwd?: string
   displayTitle?: string
   caseNumber?: string
@@ -413,6 +417,7 @@ export interface SessionRememberInput extends SessionSearchContext {
   workSummaryAt?: number
   workSummaryAtTurn?: number
   mtime?: number
+  lastPromptAt?: number
   ssh?: SshConn
 }
 

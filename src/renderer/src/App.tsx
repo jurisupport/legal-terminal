@@ -124,7 +124,22 @@ import {
   type FolderMatchSuggestion
 } from './caseFolderMatch'
 import { mergeWorkspaceSessions } from './workspaceSessions'
-import { CASE_ORDER_KEY, SESSION_VISITS_KEY, readCaseOrder, orderCaseTabs, moveCaseTab, readSessionVisits, recordSessionVisit, removeSessionVisit } from './sidebarNavigation'
+import {
+  CASE_ORDER_KEY,
+  SESSION_VISITS_KEY,
+  readCaseOrder,
+  orderCaseTabs,
+  moveCaseTab,
+  readSessionVisits,
+  recordSessionVisit,
+  removeSessionVisit,
+  readSidebarActivity,
+  writeSidebarActivity,
+  mergeSidebarActivity,
+  sidebarTaskKey,
+  type SidebarActivityStore,
+  type SidebarActivityTimestamps
+} from './sidebarNavigation'
 import { agentTabsOnly, isAgentTabClosed } from '../../shared/workspaceAgentTabs'
 import type { SharedUiActivity, SharedUiOperation, SharedUiState, SharedUiTab } from '../../shared/sharedUiState'
 import { isGeneralChatDirectory } from '../../shared/generalChat'
@@ -432,6 +447,8 @@ interface TermTab {
   sessionTitle?: string // claude 세션 제목(ai-title) — transcript에서 자동 반영
   renamed?: boolean // 사용자가 직접 이름 변경 → 자동 반영 중단
   createdAt?: number // 세션 시작 시각 — 이 이후의 transcript만 현재 세션으로 매칭
+  updatedAt?: number // 대화의 최근 활동(업데이트) 시각
+  lastPromptAt?: number // 사용자가 마지막으로 프롬프트를 보낸 시각
   resumeSessionId?: string // 과거 세션 이어서 열기
   forkFromSessionId?: string // 새 세션에 맥락만 주입할 원본 세션
   handoffContext?: AgentProviderHandoff // 프로바이더 전환 시 이어받은 대화 맥락 — 첫 지시에 합쳐 전달
@@ -1149,6 +1166,7 @@ const loadPastSessions = (
               cwd: entry.cwd || source.cwd,
               transcriptTitle: entry.transcriptTitle || entry.title,
               mtime: entry.mtime,
+              lastPromptAt: entry.lastPromptAt,
               folderName: pathLeaf(entry.cwd || source.cwd),
               profileId: source.profileId,
               sshLabel: source.sshLabel,
@@ -1461,7 +1479,8 @@ const upsertCaseTab = (
         activeWork: incoming.activeWork ?? existing.activeWork,
         selectedTaskId: incoming.selectedTaskId ?? existing.selectedTaskId,
         workspaceOpenedAt: existing.workspaceOpenedAt ?? incoming.workspaceOpenedAt,
-        updatedAt: incoming.updatedAt ?? Date.now()
+        updatedAt: Math.max(existing.updatedAt ?? 0, incoming.updatedAt ?? 0) || Date.now(),
+        lastPromptAt: Math.max(existing.lastPromptAt ?? 0, incoming.lastPromptAt ?? 0) || undefined
       }
     : matchingId ? { ...incoming, id: caseTabId(incoming, tabs) } : incoming
   return [merged, ...tabs.filter((tab) => tab.id !== merged.id)]
@@ -1492,7 +1511,8 @@ const sanitizeCaseWorkspaceTab = (value: unknown): CaseWorkspaceTab | null => {
             right: typeof raw.activeWork.right === 'string' ? raw.activeWork.right : undefined
           }
         : undefined,
-    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now()
+    updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now(),
+    lastPromptAt: typeof raw.lastPromptAt === 'number' && Number.isFinite(raw.lastPromptAt) ? raw.lastPromptAt : undefined
   }
 }
 
@@ -1693,6 +1713,7 @@ export default function App(): JSX.Element {
   const [caseTabs, setCaseTabs] = useState<CaseWorkspaceTab[]>([])
   const [caseOrder, setCaseOrder] = useState(readCaseOrder)
   const [sessionVisits, setSessionVisits] = useState(readSessionVisits)
+  const [sidebarActivity, setSidebarActivity] = useState<SidebarActivityStore>(readSidebarActivity)
   const lastViewedSessionRef = useRef({ key: '', openedAt: 0 })
   const [discoveredCaseTabs, setDiscoveredCaseTabs] = useState<CaseWorkspaceTab[]>([])
   const [savedCaseLabels, setSavedCaseLabels] = useState<WorkspaceEntry[]>([])
@@ -1745,6 +1766,9 @@ export default function App(): JSX.Element {
   useEffect(() => {
     try { localStorage.setItem(SESSION_VISITS_KEY, JSON.stringify(sessionVisits)) } catch { /* Keep recent sessions for this window. */ }
   }, [sessionVisits])
+  useEffect(() => {
+    writeSidebarActivity(sidebarActivity)
+  }, [sidebarActivity])
   const termTabsRef = useRef<TermTab[]>([])
   const caseTabsRef = useRef<CaseWorkspaceTab[]>([])
   const autoRestoreWorkspaceRef = useRef<(source: CurrentCase) => Promise<void>>(async () => {})
@@ -3620,7 +3644,8 @@ export default function App(): JSX.Element {
     side: DockSide = termSide(source),
     fallbackCase?: OpenedCase, // 대시보드에서 방금 연 사건 — currentCase state가 아직 갱신 전일 수 있다
     forceNew = false,
-    originDevice?: TermTab['originDevice']
+    originDevice?: TermTab['originDevice'],
+    timestamps?: SidebarActivityTimestamps
   ): void => {
     const matchesCwd = (c?: CurrentCase | null): boolean =>
       !!c && (c.drafts === cwd || c.remotePath === cwd)
@@ -3663,6 +3688,8 @@ export default function App(): JSX.Element {
       autoClaude: false,
       agentProvider: 'claude',
       createdAt: Date.now(),
+      updatedAt: timestamps?.updatedAt,
+      lastPromptAt: timestamps?.lastPromptAt,
       resumeSessionId: sessionId,
       originDevice,
       renamed: !!title, // 과거 세션 제목을 그대로 쓰면 자동 갱신 안 함
@@ -4229,6 +4256,71 @@ export default function App(): JSX.Element {
     })
   }
 
+  const recordTermActivity = (termId: string, patch: SidebarActivityTimestamps): void => {
+    const updatedAt = patch.updatedAt ?? patch.lastPromptAt
+    const lastPromptAt = patch.lastPromptAt
+    if (!updatedAt && !lastPromptAt) return
+    const term = termTabsRef.current.find((item) => item.id === termId)
+    if (!term) return
+    const nextUpdated = Math.max(term.updatedAt ?? 0, updatedAt ?? 0) || undefined
+    const nextPrompt = Math.max(term.lastPromptAt ?? 0, lastPromptAt ?? 0) || undefined
+    if (nextUpdated !== term.updatedAt || nextPrompt !== term.lastPromptAt) {
+      setTermTabs((tabs) => {
+        const next = tabs.map((item) =>
+          item.id === termId
+            ? {
+                ...item,
+                ...(nextUpdated ? { updatedAt: nextUpdated } : {}),
+                ...(nextPrompt ? { lastPromptAt: nextPrompt } : {})
+              }
+            : item
+        )
+        termTabsRef.current = next
+        return next
+      })
+    }
+    const parentCaseId = caseIdForTerm(term)
+    const parentCase = caseTabsRef.current.find((item) => item.id === parentCaseId)
+    if (parentCase) {
+      const nextCaseUpdated = Math.max(parentCase.updatedAt ?? 0, updatedAt ?? 0) || undefined
+      const nextCasePrompt = Math.max(parentCase.lastPromptAt ?? 0, lastPromptAt ?? 0) || undefined
+      if (nextCaseUpdated !== parentCase.updatedAt || nextCasePrompt !== parentCase.lastPromptAt) {
+        setCaseTabs((tabs) => {
+          const next = tabs.map((item) =>
+            item.id === parentCaseId
+              ? {
+                  ...item,
+                  ...(nextCaseUpdated ? { updatedAt: nextCaseUpdated } : {}),
+                  ...(nextCasePrompt ? { lastPromptAt: nextCasePrompt } : {})
+                }
+              : item
+          )
+          caseTabsRef.current = next
+          return next
+        })
+      }
+    }
+    const caseHistoryKey = parentCase
+      ? sessionListKey(parentCase.remotePath ?? parentCase.drafts, parentCase.ssh, sessionContextForTerm(currentCaseSessionSource(parentCase, sshProfiles)))
+      : sessionListKey(term.cwd, term.ssh, sessionContextForTerm(term))
+    const sessionId = (term.agentProvider ?? term.autoAgent ?? 'claude') === 'claude' ? term.resumeSessionId : undefined
+    const taskKey = sidebarTaskKey({ id: term.id, sessionId })
+    setSidebarActivity((store) =>
+      mergeSidebarActivity(store, {
+        cases: {
+          [caseHistoryKey]: patch,
+          ...(parentCaseId ? { [parentCaseId]: patch } : {})
+        },
+        tasks: {
+          [taskKey]: patch,
+          ...(taskKey !== term.id ? { [term.id]: patch } : {})
+        }
+      })
+    )
+  }
+  const recordTermActivityRef = useRef(recordTermActivity)
+  recordTermActivityRef.current = recordTermActivity
+
   // 터미널 작업 상태(진행중/완료/질문대기).
   // 컨벤션: 보고 있는 작업(탭 표시 + 창 포커스)은 조용히 넘어가고, 그 외에는 알린다.
   // 창 포커스 중 → 앱 내 알림음 + 토스트. 비포커스 → OS 네이티브 알림(소리·집중 모드는 OS가 결정) + 독 주목.
@@ -4242,6 +4334,14 @@ export default function App(): JSX.Element {
         ? previousStatus
         : status === 'done' && !hasReply ? 'doneWithoutReply' : status
     const term = termTabsRef.current.find((item) => item.id === id)
+    if (term && !isAgentTab(term)) {
+      if (status === 'working' && previousStatus !== 'working') {
+        const now = Date.now()
+        recordTermActivity(id, { updatedAt: now, lastPromptAt: now })
+      } else if (status === 'done' || status === 'question' || status === 'error') {
+        recordTermActivity(id, { updatedAt: Date.now() })
+      }
+    }
     const urgency: 'done' | 'question' = status === 'done' ? 'done' : 'question'
     const notice = status === 'done' || status === 'question' || status === 'error'
       ? {
@@ -5225,7 +5325,7 @@ export default function App(): JSX.Element {
             activeDocId: activeDocTab && !isSharedDocTab(activeDocTab) ? activeDocTab.id : tab.activeDocId,
             activeTermId: activeTermTab?.id ?? tab.activeTermId,
             activeWork,
-            updatedAt: Date.now()
+            updatedAt: tab.updatedAt ?? Date.now()
           }
         : tab
     )
@@ -5332,6 +5432,8 @@ export default function App(): JSX.Element {
       sessionTitle: typeof t.sessionTitle === 'string' ? t.sessionTitle : undefined,
       renamed: !!t.renamed,
       createdAt: Date.now(),
+      updatedAt: typeof t.updatedAt === 'number' && Number.isFinite(t.updatedAt) ? t.updatedAt : undefined,
+      lastPromptAt: typeof t.lastPromptAt === 'number' && Number.isFinite(t.lastPromptAt) ? t.lastPromptAt : undefined,
       resumeSessionId: typeof t.resumeSessionId === 'string' ? t.resumeSessionId : undefined,
       ssh,
       sshLabel: typeof t.sshLabel === 'string' ? t.sshLabel : undefined,
@@ -6036,8 +6138,24 @@ export default function App(): JSX.Element {
           // Logical case IDs survive folder changes; old workspace records do not own the new location.
           if (existing && !sameWorkspaceLocation(existing, source)) continue
           const workspaceOpenedAt = snapshot.workspaceOpenedAt ?? snapshot.savedAt
-          const discovered = { ...caseTabFromCurrentCase(source), workspaceOpenedAt,
-            updatedAt: Date.parse(snapshot.savedAt) || 0 }
+          const snapshotTerms = Array.isArray(snapshot.terminals) ? snapshot.terminals : []
+          const snapshotCases = Array.isArray(snapshot.caseTabs) ? snapshot.caseTabs : []
+          const snapshotUpdatedAt = Math.max(
+            Date.parse(snapshot.savedAt) || 0,
+            ...snapshotTerms.map((term) => (typeof term.updatedAt === 'number' && Number.isFinite(term.updatedAt) ? term.updatedAt : 0)),
+            ...snapshotCases.map((item) => (typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : 0))
+          )
+          const snapshotPromptAt = Math.max(
+            0,
+            ...snapshotTerms.map((term) => (typeof term.lastPromptAt === 'number' && Number.isFinite(term.lastPromptAt) ? term.lastPromptAt : 0)),
+            ...snapshotCases.map((item) => (typeof item.lastPromptAt === 'number' && Number.isFinite(item.lastPromptAt) ? item.lastPromptAt : 0))
+          )
+          const discovered = {
+            ...caseTabFromCurrentCase(source),
+            workspaceOpenedAt,
+            updatedAt: snapshotUpdatedAt,
+            ...(snapshotPromptAt ? { lastPromptAt: snapshotPromptAt } : {})
+          }
           setDiscoveredCaseTabs((tabs) => upsertCaseTab(tabs, discovered))
           if (snapshot.workspaceOpen === true) closedAutomaticCasesRef.current.delete(key)
           if (snapshot.workspaceOpen === false && !pendingWorkspaceReopensRef.current.has(key)) {
@@ -6151,6 +6269,31 @@ export default function App(): JSX.Element {
   // A blank agent gets its resumable conversation ID only after its first request.
   // Persist that transition even when no tab is opened, selected or closed afterwards.
   useEffect(() => window.lt.agent.onEvent((event) => {
+    if (event.type === 'message:user' && typeof event.sessionId === 'string') {
+      const ts = typeof event.timestamp === 'number' && Number.isFinite(event.timestamp) ? event.timestamp : Date.now()
+      recordTermActivityRef.current(event.sessionId, { updatedAt: ts, lastPromptAt: ts })
+      return
+    }
+    if (event.type === 'permission:request') {
+      const req = event.request as { sessionId?: unknown } | undefined
+      if (typeof req?.sessionId === 'string') recordTermActivityRef.current(req.sessionId, { updatedAt: Date.now() })
+      return
+    }
+    if (event.type === 'diff:proposed') {
+      const proposal = event.proposal as { sessionId?: unknown } | undefined
+      if (typeof proposal?.sessionId === 'string') recordTermActivityRef.current(proposal.sessionId, { updatedAt: Date.now() })
+      return
+    }
+    if (
+      typeof event.sessionId === 'string' &&
+      (event.type === 'message:assistant_done' ||
+        event.type === 'error' ||
+        event.type === 'dialog:request' ||
+        event.type === 'plan:proposed' ||
+        (event.type === 'status' && !event.replay && event.status !== 'idle'))
+    ) {
+      recordTermActivityRef.current(event.sessionId, { updatedAt: Date.now() })
+    }
     if (typeof event.sessionId !== 'string' ||
       (event.type !== 'session:init' && !(event.type === 'status' && event.status === 'done'))) return
     const id = event.sessionId
@@ -7434,9 +7577,14 @@ export default function App(): JSX.Element {
   const docsForCaseTab = (tab: CaseWorkspaceTab): DocTab[] =>
     docTabs.filter((doc) => !isSharedDocTab(doc) && caseIdForDoc(doc) === tab.id)
   const orderedCaseTabs = orderCaseTabs([...caseTabs].sort(compareCaseTabOrder), caseOrder)
-  const reorderCaseTabs = (from: string, to: string): void => {
+  const reorderCaseTabs = (from: string, to: string, baseOrder?: string[]): void => {
     if (!caseTabs.some((tab) => tab.id === from) || !caseTabs.some((tab) => tab.id === to)) return
-    setCaseOrder((order) => moveCaseTab([...new Set([...order, ...orderedCaseTabs.map((tab) => tab.id)])], from, to))
+    setCaseOrder((order) => {
+      const seed = baseOrder?.length
+        ? [...new Set([...baseOrder, ...order, ...orderedCaseTabs.map((tab) => tab.id)])]
+        : [...new Set([...order, ...orderedCaseTabs.map((tab) => tab.id)])]
+      return moveCaseTab(seed, from, to)
+    })
   }
   const caseTabRows = orderedCaseTabs.map((tab) => {
     const terms = termsForCaseTab(tab)
@@ -7526,6 +7674,38 @@ export default function App(): JSX.Element {
       entry.profileId === tab.profileId &&
       normalizedCasePathKey(entry.cwd) === normalizedCasePathKey(tab.remotePath ?? tab.drafts) &&
       (!tab.meta?.caseNumber || entry.caseNumber === tab.meta.caseNumber))
+    const historyKey = sessionListKey(tab.remotePath ?? tab.drafts, tab.ssh, sessionContextForTerm(currentCaseSessionSource(tab, sshProfiles)))
+    const cachedCase = sidebarActivity.cases[historyKey] ?? sidebarActivity.cases[tab.id]
+    const tasks: SidebarTask[] = termsForCaseTab(tab).map((term) => {
+      const sessionId = (term.agentProvider ?? term.autoAgent ?? 'claude') === 'claude' ? term.resumeSessionId : undefined
+      const cachedTask = (sessionId ? sidebarActivity.tasks[`session:${sessionId}`] : undefined) ?? sidebarActivity.tasks[term.id]
+      const updatedAt = Math.max(term.updatedAt ?? 0, cachedTask?.updatedAt ?? 0) || undefined
+      const lastPromptAt = Math.max(term.lastPromptAt ?? 0, cachedTask?.lastPromptAt ?? 0) || undefined
+      return {
+        id: term.id,
+        title: term.sessionTitle || term.title,
+        mtime: updatedAt ?? term.createdAt ?? 0,
+        ...(updatedAt ? { updatedAt } : {}),
+        ...(lastPromptAt ? { lastPromptAt } : {}),
+        originDevice: term.originDevice,
+        sessionId,
+        active: tab.id === activeCaseTabId && isTermVisibleInCurrentWorkspace(term.id),
+        status: termStatus.get(term.id) === 'working' ? '작업 중'
+          : termStatus.get(term.id) === 'question' ? '확인 대기'
+            : termStatus.get(term.id) === 'error' && termAttention.has(term.id) ? '확인 필요'
+              : termStatus.get(term.id) === 'done' && termAttention.has(term.id) ? '새 답변' : undefined
+      }
+    })
+    const caseUpdatedAt = Math.max(
+      tab.updatedAt ?? 0,
+      cachedCase?.updatedAt ?? 0,
+      ...tasks.map((task) => task.updatedAt ?? 0)
+    )
+    const casePromptAt = Math.max(
+      tab.lastPromptAt ?? 0,
+      cachedCase?.lastPromptAt ?? 0,
+      ...tasks.map((task) => task.lastPromptAt ?? 0)
+    )
     return {
       id: tab.id,
       title: [tab.meta?.caseNumber ?? saved?.caseNumber, tab.meta?.caseName ?? saved?.caseName].filter(Boolean).join(' ') || tab.name || '사건',
@@ -7538,21 +7718,11 @@ export default function App(): JSX.Element {
       status: row?.status,
       noticeCount: row?.noticeSessions.length ?? 0,
       active: tab.id === activeCaseTabId,
-      updatedAt: tab.updatedAt ?? 0,
-      historyKey: sessionListKey(tab.remotePath ?? tab.drafts, tab.ssh, sessionContextForTerm(currentCaseSessionSource(tab, sshProfiles))),
+      updatedAt: caseUpdatedAt,
+      ...(casePromptAt ? { lastPromptAt: casePromptAt } : {}),
+      historyKey,
       unavailable: !!tab.profileId && !tab.ssh,
-      tasks: termsForCaseTab(tab).map((term) => ({
-        id: term.id,
-        title: term.sessionTitle || term.title,
-        mtime: term.createdAt ?? 0,
-        originDevice: term.originDevice,
-        sessionId: (term.agentProvider ?? term.autoAgent ?? 'claude') === 'claude' ? term.resumeSessionId : undefined,
-        active: tab.id === activeCaseTabId && isTermVisibleInCurrentWorkspace(term.id),
-        status: termStatus.get(term.id) === 'working' ? '작업 중'
-          : termStatus.get(term.id) === 'question' ? '확인 대기'
-            : termStatus.get(term.id) === 'error' && termAttention.has(term.id) ? '확인 필요'
-              : termStatus.get(term.id) === 'done' && termAttention.has(term.id) ? '새 답변' : undefined
-      }))
+      tasks
     }
   })
   const viewedCase = sidebarCases.find((item) => item.id === activeCaseTabId)
@@ -7590,7 +7760,10 @@ export default function App(): JSX.Element {
     }
     const source = sidebarSessionSource(caseId)
     if (source && task.sessionId) {
-      openPastSession(task.sessionId, source.cwd, task.title, source, undefined, undefined, false, task.originDevice)
+      openPastSession(task.sessionId, source.cwd, task.title, source, undefined, undefined, false, task.originDevice, {
+        updatedAt: task.updatedAt ?? task.mtime,
+        lastPromptAt: task.lastPromptAt
+      })
       setMode('explorer')
     }
   }
@@ -7646,7 +7819,7 @@ export default function App(): JSX.Element {
         ...tab,
         activeDocId: target?.kind === 'doc' ? target.id : preferredDoc?.id ?? tab.activeDocId,
         activeTermId: preferred?.id ?? tab.activeTermId,
-        updatedAt: Date.now()
+        updatedAt: tab.updatedAt
       })
     )
     setMode('explorer')
@@ -10539,7 +10712,40 @@ export default function App(): JSX.Element {
               onAddCase={openNewCaseLauncher}
               loadSessions={(id, limit, refresh) => {
                 const source = sidebarSessionSource(id)
-                return source ? loadPastSessions(source.cwd, source, '', refresh, limit) : Promise.resolve([])
+                if (!source) return Promise.resolve([])
+                return loadPastSessions(source.cwd, source, '', refresh, limit).then((entries) => {
+                  if (entries.length) {
+                    const tab = sidebarCaseTabs.find((item) => item.id === id)
+                    const caseHistoryKey = tab
+                      ? sessionListKey(tab.remotePath ?? tab.drafts, tab.ssh, sessionContextForTerm(currentCaseSessionSource(tab, sshProfiles)))
+                      : undefined
+                    const maxUpdatedAt = Math.max(0, ...entries.map((entry) => entry.mtime || 0))
+                    const maxPromptAt = Math.max(0, ...entries.map((entry) => entry.lastPromptAt || 0))
+                    const taskUpdates: Record<string, SidebarActivityTimestamps> = {}
+                    for (const entry of entries) {
+                      if (entry.mtime || entry.lastPromptAt) {
+                        taskUpdates[`session:${entry.sessionId}`] = {
+                          ...(entry.mtime ? { updatedAt: entry.mtime } : {}),
+                          ...(entry.lastPromptAt ? { lastPromptAt: entry.lastPromptAt } : {})
+                        }
+                      }
+                    }
+                    const casePatch: SidebarActivityTimestamps = {
+                      ...(maxUpdatedAt ? { updatedAt: maxUpdatedAt } : {}),
+                      ...(maxPromptAt ? { lastPromptAt: maxPromptAt } : {})
+                    }
+                    setSidebarActivity((store) =>
+                      mergeSidebarActivity(store, {
+                        cases: {
+                          ...(caseHistoryKey ? { [caseHistoryKey]: casePatch } : {}),
+                          [id]: casePatch
+                        },
+                        tasks: taskUpdates
+                      })
+                    )
+                  }
+                  return entries
+                })
               }}
             />
           ) : docsPanel}
