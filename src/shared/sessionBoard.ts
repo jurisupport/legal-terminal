@@ -1,10 +1,28 @@
 import type { WorkLogDay, WorkLogFile, WorkLogItem, WorkLogStatus } from '../main/workLogData'
 
-export type SessionBoardLane = 'running' | 'attention' | 'open' | 'done'
+export type SessionBoardLane = 'running' | 'review' | 'done'
 export type SessionBoardView = 'kanban' | 'cases' | 'timeline'
 export type SessionBoardPeriod = 'today' | 'week' | 'month'
 export type SessionBoardSourceFilter = 'all' | 'live' | 'local' | 'ssh' | 'android'
-export type SessionBoardQuickFilter = 'all' | 'live' | 'running' | 'attention' | 'done'
+export type SessionBoardQuickFilter = 'all' | 'running' | 'review' | 'done'
+
+/**
+ * 사용자가 보드에서 수동으로 지정한 상태(로컬 영속화).
+ * - doneAt: 이 시각(ms)까지의 활동에 대해 사용자가 '완료 처리'함. 이후 새 활동이 생기면 자동으로 다시 '진행 중/확인 필요'로 복귀.
+ * - reopenedAt: 닫힌 과거 세션을 사용자가 '다시 확인'으로 꺼내 놓은 시각.
+ */
+export interface SessionBoardOverride {
+  state: 'done' | 'review'
+  at: number
+}
+
+export type SessionBoardOverrides = Record<string, SessionBoardOverride>
+
+export interface SessionBoardCaseRef {
+  caseNumber?: string | null
+  caseName?: string | null
+  partyNames?: string
+}
 
 export interface LiveSessionSnapshot {
   tabId: string
@@ -16,6 +34,9 @@ export interface LiveSessionSnapshot {
   cwd: string
   caseNumber?: string
   caseName?: string
+  client?: string
+  opponent?: string
+  partyNames?: string
   folderName?: string
   profileId?: string
   sshLabel?: string
@@ -28,6 +49,7 @@ export interface LiveSessionSnapshot {
 
 export interface SessionBoardItem {
   key: string
+  overrideKey: string
   lane: SessionBoardLane
   isLive: boolean
   tabId?: string
@@ -37,6 +59,7 @@ export interface SessionBoardItem {
   firstText?: string
   caseKey: string
   caseLabel: string
+  partyNames?: string
   cwd?: string
   profileId?: string
   sshLabel?: string
@@ -46,9 +69,10 @@ export interface SessionBoardItem {
   liveStatus?: LiveSessionSnapshot['status']
   workLogStatus?: WorkLogStatus
   statusBadge: string
-  statusTone: 'running' | 'attention' | 'error' | 'open' | 'done'
+  statusTone: 'running' | 'review' | 'attention' | 'error' | 'done'
   statusReason?: string
   attention: boolean
+  manuallyCompleted: boolean
   lastTs: number
   firstTs?: number
   count: number
@@ -62,18 +86,17 @@ export interface SessionBoardCaseGroup {
   caseLabel: string
   items: SessionBoardItem[]
   runningCount: number
-  attentionCount: number
-  liveCount: number
+  reviewCount: number
+  doneCount: number
   lastTs: number
 }
 
 export interface SessionBoardSummary {
   total: number
-  liveCount: number
   runningCount: number
-  attentionCount: number
-  openCount: number
+  reviewCount: number
   doneCount: number
+  liveCount: number
   totalCostUsd: number
 }
 
@@ -87,6 +110,20 @@ function normalizePath(input?: string): string {
   return (input ?? '').replace(/[\\/]+$/, '').toLowerCase()
 }
 
+function normalizeCaseNumber(input?: string | null): string {
+  return (input ?? '').replace(/\s+/g, '').toLowerCase()
+}
+
+export function formatPartyLabel(input: {
+  partyNames?: string
+  client?: string
+  opponent?: string
+}): string {
+  const direct = input.partyNames?.trim()
+  if (direct) return direct
+  return [input.client?.trim(), input.opponent?.trim()].filter(Boolean).join(' / ')
+}
+
 export function periodCutoffMs(period: SessionBoardPeriod, now = Date.now()): number {
   const d = new Date(now)
   const startOfToday = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
@@ -98,52 +135,115 @@ export function periodCutoffMs(period: SessionBoardPeriod, now = Date.now()): nu
 function buildCaseIdentity(input: {
   caseNumber?: string
   caseName?: string
+  partyNames?: string
   folderName?: string
   cwd?: string
   isGeneralChat?: boolean
 }): { caseKey: string; caseLabel: string } {
-  const named = [input.caseNumber, input.caseName].filter(Boolean).join(' · ').trim()
-  if (named) return { caseKey: `case:${named}`, caseLabel: named }
+  const caseBase = [input.caseNumber?.trim(), input.caseName?.trim()].filter(Boolean).join(' · ')
+  const parties = input.partyNames?.trim()
+  if (caseBase) {
+    const label = [caseBase, parties].filter(Boolean).join(' · ')
+    return { caseKey: `case:${caseBase}`, caseLabel: label }
+  }
   if (input.isGeneralChat) return { caseKey: 'general', caseLabel: '일반 질문' }
   const folder = input.folderName?.trim() || pathLeaf(input.cwd)
-  if (folder) return { caseKey: `folder:${folder}`, caseLabel: folder }
+  if (folder) {
+    const label = [folder, parties].filter(Boolean).join(' · ')
+    return { caseKey: `folder:${folder}`, caseLabel: label }
+  }
   return { caseKey: 'unassigned', caseLabel: '기타 세션' }
 }
 
-function liveLaneAndBadge(live: LiveSessionSnapshot): {
+/**
+ * 3단계 직관 분류 규칙:
+ * 1. 진행 중 (running): 지금 AI가 실제로 작업 중인 세션 (수동 완료 여부와 무관하게 최우선)
+ * 2. 확인 필요 (review): 진행 중이던 AI 응답이 끝났거나 / 질문·오류·중단됐거나 / 아직 완료 처리하지 않은 열린 세션
+ * 3. 완료 (done): 사용자가 직접 '완료 처리'했거나, 작업을 마치고 닫아 둔 정상 종료 세션
+ */
+function classifyLiveSession(
+  live: LiveSessionSnapshot,
+  lastTs: number,
+  override?: SessionBoardOverride
+): {
   lane: SessionBoardLane
   badge: string
   tone: SessionBoardItem['statusTone']
+  attention: boolean
+  manuallyCompleted: boolean
 } {
-  if (live.status === 'working') return { lane: 'running', badge: '작업 중', tone: 'running' }
-  if (live.status === 'question') return { lane: 'attention', badge: '답변 대기', tone: 'attention' }
-  if (live.status === 'error') return { lane: 'attention', badge: '오류 확인', tone: 'error' }
+  // AI가 현재 일하는 중이면 무조건 '진행 중'
+  if (live.status === 'working') {
+    return { lane: 'running', badge: 'AI 작업 중', tone: 'running', attention: false, manuallyCompleted: false }
+  }
+
+  // 사용자가 직접 '완료 처리'했고, 그 이후 새 활동이나 질문/오류가 없으면 '완료' 유지
+  const doneOverrideActive =
+    override?.state === 'done' &&
+    lastTs <= override.at + 2000 &&
+    live.status !== 'question' &&
+    live.status !== 'error'
+
+  if (doneOverrideActive) {
+    return { lane: 'done', badge: '완료', tone: 'done', attention: false, manuallyCompleted: true }
+  }
+
+  if (live.status === 'question') {
+    return { lane: 'review', badge: '답변 대기', tone: 'attention', attention: true, manuallyCompleted: false }
+  }
+  if (live.status === 'error') {
+    return { lane: 'review', badge: '오류 확인', tone: 'error', attention: true, manuallyCompleted: false }
+  }
   if (live.status === 'done' || live.status === 'doneWithoutReply') {
     return {
-      lane: 'done',
-      badge: live.attention ? '새 답변' : '완료',
-      tone: 'done'
+      lane: 'review',
+      badge: live.attention ? '새 결과 도착' : '결과 확인',
+      tone: 'review',
+      attention: true,
+      manuallyCompleted: false
     }
   }
-  return { lane: 'open', badge: '열려 있음', tone: 'open' }
+  // 열려 있는 대기 세션(idle)은 아직 완료 처리하지 않았으므로 '확인 필요(작업 중)'에 둔다.
+  return { lane: 'review', badge: '열린 작업', tone: 'review', attention: false, manuallyCompleted: false }
 }
 
-function workLogLaneAndBadge(item: WorkLogItem): {
+function classifyWorkLogSession(
+  item: WorkLogItem,
+  override?: SessionBoardOverride
+): {
   lane: SessionBoardLane
   badge: string
   tone: SessionBoardItem['statusTone']
+  attention: boolean
+  manuallyCompleted: boolean
 } {
-  switch (item.status) {
-    case 'running':
-      return { lane: 'running', badge: '진행 중', tone: 'running' }
-    case 'unfinished':
-      return { lane: 'attention', badge: '하다 만 일', tone: 'attention' }
-    case 'pending':
-      return { lane: 'attention', badge: '확인 대기', tone: 'attention' }
-    case 'continued':
-      return { lane: 'done', badge: '이어서 진행', tone: 'done' }
-    default:
-      return { lane: 'done', badge: '완료', tone: 'done' }
+  if (item.status === 'running') {
+    return { lane: 'running', badge: 'AI 작업 중', tone: 'running', attention: false, manuallyCompleted: false }
+  }
+
+  const doneOverrideActive = override?.state === 'done' && item.lastTs <= override.at + 2000
+  if (doneOverrideActive) {
+    return { lane: 'done', badge: '완료', tone: 'done', attention: false, manuallyCompleted: true }
+  }
+
+  const reviewOverrideActive = override?.state === 'review' && item.lastTs <= override.at + 2000
+  if (reviewOverrideActive) {
+    return { lane: 'review', badge: '다시 확인', tone: 'review', attention: true, manuallyCompleted: false }
+  }
+
+  if (item.status === 'unfinished') {
+    return { lane: 'review', badge: '중단됨', tone: 'attention', attention: true, manuallyCompleted: false }
+  }
+  if (item.status === 'pending') {
+    return { lane: 'review', badge: '확인 대기', tone: 'attention', attention: true, manuallyCompleted: false }
+  }
+  // 닫혀 있고 정상 종료된 과거 세션은 '완료'로 정리
+  return {
+    lane: 'done',
+    badge: item.status === 'continued' ? '이어서 진행' : '완료',
+    tone: 'done',
+    attention: false,
+    manuallyCompleted: false
   }
 }
 
@@ -192,8 +292,27 @@ export function buildSessionBoardItems(
   liveSessions: LiveSessionSnapshot[],
   workLogDays: WorkLogDay[],
   period: SessionBoardPeriod = 'week',
-  now = Date.now()
+  now = Date.now(),
+  caseDirectory: SessionBoardCaseRef[] = [],
+  overrides: SessionBoardOverrides = {}
 ): SessionBoardItem[] {
+  const partyByCaseNumber = new Map<string, string>()
+  for (const ref of caseDirectory) {
+    const num = normalizeCaseNumber(ref.caseNumber)
+    const parties = ref.partyNames?.trim()
+    if (num && parties && !partyByCaseNumber.has(num)) partyByCaseNumber.set(num, parties)
+  }
+  const resolvePartyNames = (input: {
+    caseNumber?: string
+    partyNames?: string
+    client?: string
+    opponent?: string
+  }): string | undefined => {
+    const direct = formatPartyLabel(input)
+    if (direct) return direct
+    const num = normalizeCaseNumber(input.caseNumber)
+    return num ? partyByCaseNumber.get(num) : undefined
+  }
   const cutoff = periodCutoffMs(period, now)
   const mergedLogs = mergeWorkLogDays(workLogDays, cutoff)
   const logsByKey = new Map<string, WorkLogItem>()
@@ -217,14 +336,29 @@ export function buildSessionBoardItems(
     }
 
     const isGeneralChat = live.contextKind === 'global' || live.contextKind === 'general'
+    const caseNumber = live.caseNumber || matchedLog?.caseNumber
+    const caseName = live.caseName || matchedLog?.caseName
+    const partyNames = resolvePartyNames({
+      caseNumber,
+      partyNames: live.partyNames || matchedLog?.partyNames,
+      client: live.client || matchedLog?.client,
+      opponent: live.opponent || matchedLog?.opponent
+    })
     const caseId = buildCaseIdentity({
-      caseNumber: live.caseNumber || matchedLog?.caseNumber,
-      caseName: live.caseName || matchedLog?.caseName,
+      caseNumber,
+      caseName,
+      partyNames,
       folderName: live.folderName || matchedLog?.folderName,
       cwd: live.cwd || matchedLog?.cwd,
       isGeneralChat
     })
-    const { lane, badge, tone } = liveLaneAndBadge(live)
+    const resolvedSessionId = live.sessionId || matchedLog?.sessionId
+    const overrideKey = resolvedSessionId
+      ? `session:${live.profileId || matchedLog?.profileId || 'local'}:${resolvedSessionId}`
+      : `tab:${live.tabId}`
+    const lastTs = Math.max(live.createdAt ?? 0, matchedLog?.lastTs ?? 0) || now
+    const override = overrides[overrideKey] ?? overrides[`tab:${live.tabId}`]
+    const classified = classifyLiveSession(live, lastTs, override)
     const displayTitle =
       live.sessionTitle?.trim() ||
       matchedLog?.title?.trim() ||
@@ -233,15 +367,17 @@ export function buildSessionBoardItems(
 
     items.push({
       key: `live:${live.tabId}`,
-      lane,
+      overrideKey,
+      lane: classified.lane,
       isLive: true,
       tabId: live.tabId,
-      sessionId: live.sessionId || matchedLog?.sessionId,
+      sessionId: resolvedSessionId,
       title: displayTitle,
       summary: matchedLog?.workSummary,
       firstText: matchedLog?.firstText,
       caseKey: caseId.caseKey,
       caseLabel: caseId.caseLabel,
+      partyNames,
       cwd: live.cwd || matchedLog?.cwd,
       profileId: live.profileId || matchedLog?.profileId,
       sshLabel: live.sshLabel || matchedLog?.sshLabel,
@@ -250,11 +386,12 @@ export function buildSessionBoardItems(
       isGeneralChat,
       liveStatus: live.status,
       workLogStatus: matchedLog?.status,
-      statusBadge: badge,
-      statusTone: tone,
+      statusBadge: classified.badge,
+      statusTone: classified.tone,
       statusReason: matchedLog?.statusReason,
-      attention: live.attention || live.status === 'question' || live.status === 'error',
-      lastTs: Math.max(live.createdAt ?? 0, matchedLog?.lastTs ?? 0) || now,
+      attention: classified.attention,
+      manuallyCompleted: classified.manuallyCompleted,
+      lastTs,
       firstTs: matchedLog?.firstTs ?? live.createdAt,
       count: matchedLog?.count ?? 0,
       files: matchedLog?.files ?? [],
@@ -270,17 +407,26 @@ export function buildSessionBoardItems(
       !log.caseNumber &&
       !log.caseName &&
       normalizePath(log.cwd).endsWith('/general-chat')
+    const partyNames = resolvePartyNames({
+      caseNumber: log.caseNumber,
+      partyNames: log.partyNames,
+      client: log.client,
+      opponent: log.opponent
+    })
     const caseId = buildCaseIdentity({
       caseNumber: log.caseNumber,
       caseName: log.caseName,
+      partyNames,
       folderName: log.folderName,
       cwd: log.cwd,
       isGeneralChat
     })
-    const { lane, badge, tone } = workLogLaneAndBadge(log)
+    const overrideKey = `session:${logKey}`
+    const classified = classifyWorkLogSession(log, overrides[overrideKey])
     items.push({
       key: `log:${logKey}`,
-      lane,
+      overrideKey,
+      lane: classified.lane,
       isLive: false,
       sessionId: log.sessionId,
       title: log.title?.trim() || log.firstText?.trim() || caseId.caseLabel,
@@ -288,16 +434,18 @@ export function buildSessionBoardItems(
       firstText: log.firstText,
       caseKey: caseId.caseKey,
       caseLabel: caseId.caseLabel,
+      partyNames,
       cwd: log.cwd,
       profileId: log.profileId,
       sshLabel: log.sshLabel,
       originDevice: log.originDevice,
       isGeneralChat,
       workLogStatus: log.status,
-      statusBadge: badge,
-      statusTone: tone,
+      statusBadge: classified.badge,
+      statusTone: classified.tone,
       statusReason: log.statusReason,
-      attention: lane === 'attention',
+      attention: classified.attention,
+      manuallyCompleted: classified.manuallyCompleted,
       lastTs: log.lastTs,
       firstTs: log.firstTs,
       count: log.count,
@@ -308,8 +456,8 @@ export function buildSessionBoardItems(
   }
 
   return items.sort((a, b) => {
-    if (a.isLive !== b.isLive) return a.isLive ? -1 : 1
     if (a.attention !== b.attention) return a.attention ? -1 : 1
+    if (a.isLive !== b.isLive) return a.isLive ? -1 : 1
     return b.lastTs - a.lastTs || a.title.localeCompare(b.title, 'ko')
   })
 }
@@ -330,14 +478,14 @@ export function filterSessionBoardItems(
     if (opts.source === 'ssh' && !item.profileId) return false
     if (opts.source === 'android' && item.originDevice !== 'android') return false
     if (opts.caseKey && item.caseKey !== opts.caseKey) return false
-    if (opts.quickFilter === 'live' && !item.isLive) return false
     if (opts.quickFilter === 'running' && item.lane !== 'running') return false
-    if (opts.quickFilter === 'attention' && item.lane !== 'attention') return false
+    if (opts.quickFilter === 'review' && item.lane !== 'review') return false
     if (opts.quickFilter === 'done' && item.lane !== 'done') return false
     if (q) {
       const hay = [
         item.title,
         item.caseLabel,
+        item.partyNames,
         item.summary,
         item.firstText,
         item.cwd,
@@ -365,49 +513,45 @@ export function groupSessionBoardByCase(items: SessionBoardItem[]): SessionBoard
         caseLabel: item.caseLabel,
         items: [],
         runningCount: 0,
-        attentionCount: 0,
-        liveCount: 0,
+        reviewCount: 0,
+        doneCount: 0,
         lastTs: 0
       }
       map.set(item.caseKey, group)
     }
     group.items.push(item)
     if (item.lane === 'running') group.runningCount += 1
-    if (item.lane === 'attention') group.attentionCount += 1
-    if (item.isLive) group.liveCount += 1
+    else if (item.lane === 'review') group.reviewCount += 1
+    else group.doneCount += 1
     if (item.lastTs > group.lastTs) group.lastTs = item.lastTs
   }
   return [...map.values()].sort((a, b) => {
-    const aActive = a.runningCount + a.attentionCount
-    const bActive = b.runningCount + b.attentionCount
+    const aActive = a.runningCount + a.reviewCount
+    const bActive = b.runningCount + b.reviewCount
     if ((aActive > 0) !== (bActive > 0)) return aActive > 0 ? -1 : 1
-    if ((a.liveCount > 0) !== (b.liveCount > 0)) return a.liveCount > 0 ? -1 : 1
     return b.lastTs - a.lastTs || a.caseLabel.localeCompare(b.caseLabel, 'ko')
   })
 }
 
 export function summarizeSessionBoard(items: SessionBoardItem[]): SessionBoardSummary {
-  let liveCount = 0
   let runningCount = 0
-  let attentionCount = 0
-  let openCount = 0
+  let reviewCount = 0
   let doneCount = 0
+  let liveCount = 0
   let totalCostUsd = 0
   for (const item of items) {
     if (item.isLive) liveCount += 1
     if (item.lane === 'running') runningCount += 1
-    else if (item.lane === 'attention') attentionCount += 1
-    else if (item.lane === 'open') openCount += 1
-    else if (item.lane === 'done') doneCount += 1
+    else if (item.lane === 'review') reviewCount += 1
+    else doneCount += 1
     if (item.costUsd) totalCostUsd += item.costUsd
   }
   return {
     total: items.length,
-    liveCount,
     runningCount,
-    attentionCount,
-    openCount,
+    reviewCount,
     doneCount,
+    liveCount,
     totalCostUsd
   }
 }

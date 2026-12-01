@@ -123,6 +123,9 @@ export interface WorkLogItem {
   sshLabel?: string
   caseNumber?: string
   caseName?: string
+  client?: string
+  opponent?: string
+  partyNames?: string
   folderName?: string
   title?: string
   workSummary?: string
@@ -462,6 +465,9 @@ export function mergeWorkLog(
           sshLabel: scan.sshLabel,
           caseNumber: meta?.caseNumber,
           caseName: meta?.caseName,
+          client: meta?.client,
+          opponent: meta?.opponent,
+          partyNames: meta?.partyNames,
           folderName: meta?.folderName || pathLeaf(s.cwd ?? meta?.cwd)
         }
         if (card) {
@@ -477,7 +483,7 @@ export function mergeWorkLog(
               if (!known) item.files!.push({ ...file })
               else if (file.kind === 'write') known.kind = 'write'
             }
-            if (!item.caseNumber && base.caseNumber) Object.assign(item, { caseNumber: base.caseNumber, caseName: base.caseName })
+            if (!item.caseNumber && base.caseNumber) Object.assign(item, { caseNumber: base.caseNumber, caseName: base.caseName, client: base.client, opponent: base.opponent, partyNames: base.partyNames })
           } else {
             groups.set(groupKey, {
               root,
@@ -570,6 +576,9 @@ export function mergeWorkLog(
       sshLabel: meta.sshLabel,
       caseNumber: meta.caseNumber,
       caseName: meta.caseName,
+      client: meta.client,
+      opponent: meta.opponent,
+      partyNames: meta.partyNames,
       folderName: meta.folderName || pathLeaf(meta.cwd),
       title: metaTitle(meta),
       workSummary: meta.workSummary,

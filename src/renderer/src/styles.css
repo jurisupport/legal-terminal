@@ -7065,6 +7065,17 @@ button.agent-attachment-chip {
   cursor: pointer;
   white-space: nowrap;
 }
+.ctx-item.active {
+  color: var(--link, #9ee7ff);
+  font-weight: 600;
+}
+.ctx-label {
+  padding: 4px 12px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-muted);
+  user-select: none;
+}
 .ctx-item:hover {
   background: var(--accent);
   color: var(--accent-fg);

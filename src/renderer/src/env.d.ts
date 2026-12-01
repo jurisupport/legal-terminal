@@ -378,6 +378,8 @@ export interface SessionSearchContext {
   caseName?: string
   court?: string
   client?: string
+  opponent?: string
+  partyNames?: string
   folderName?: string
   recordsFolder?: string
   profileId?: string
@@ -394,6 +396,9 @@ export interface SessionListEntry {
   displayTitle?: string
   caseNumber?: string
   caseName?: string
+  client?: string
+  opponent?: string
+  partyNames?: string
   folderName?: string
   indexed?: boolean
 }
@@ -442,6 +447,9 @@ export interface WorkLogItem {
   sshLabel?: string
   caseNumber?: string
   caseName?: string
+  client?: string
+  opponent?: string
+  partyNames?: string
   folderName?: string
   title?: string
   workSummary?: string

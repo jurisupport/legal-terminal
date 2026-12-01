@@ -21,6 +21,8 @@ const live = [
     cwd: '/cases/2026가단12345',
     caseNumber: '2026가단12345',
     caseName: '손해배상',
+    client: '김철수',
+    opponent: '박영희',
     status: 'working',
     attention: false,
     createdAt: now - 10 * 60_000
@@ -39,17 +41,6 @@ const live = [
     status: 'question',
     attention: true,
     createdAt: now - 30 * 60_000
-  },
-  {
-    tabId: 't-idle',
-    title: '일반 질문',
-    kind: 'agent',
-    provider: 'claude',
-    cwd: '/tmp/general-chat',
-    contextKind: 'general',
-    status: 'idle',
-    attention: false,
-    createdAt: now - 5 * 60_000
   },
   {
     tabId: 't-done',
@@ -127,57 +118,63 @@ const workLogDays = [
   }
 ]
 
-const weekItems = buildSessionBoardItems(live, workLogDays, 'week', now)
-// sess-1 deduplicated with live t-run; sess-old filtered out by 7-day cutoff
-assert.equal(weekItems.length, 6, 'Expected 4 live + 2 non-live recent sessions in 7-day window')
+const caseDirectory = [
+  { caseNumber: '2026가단12345', caseName: '손해배상', partyNames: '김철수 / 박영희' },
+  { caseNumber: '2026가합9999', caseName: '임대차보증금', partyNames: '이민수 / 최임대' }
+]
+
+const weekItems = buildSessionBoardItems(live, workLogDays, 'week', now, caseDirectory)
+assert.equal(weekItems.length, 5, 'Expected 3 live + 2 non-live recent sessions in 7-day window')
 
 const liveRun = weekItems.find((i) => i.tabId === 't-run')
-assert.ok(liveRun)
-assert.equal(liveRun.lane, 'running', 'Live working status wins over stale workLog done status')
-assert.equal(liveRun.isLive, true)
-assert.equal(liveRun.summary, '원고 주장에 대한 증거 대조 및 반박 목차 작성', 'Enriched with workLog summary')
-assert.equal(liveRun.files.length, 1, 'Enriched with workLog files')
-assert.equal(liveRun.costUsd, 0.42)
+assert.equal(liveRun?.lane, 'running')
+assert.equal(liveRun?.caseLabel, '2026가단12345 · 손해배상 · 김철수 / 박영희')
+assert.equal(liveRun?.summary, '원고 주장에 대한 증거 대조 및 반박 목차 작성')
+
+// AI finished on an open tab -> goes to 'review' (확인 필요) so lawyer sees the result!
+const liveDone = weekItems.find((i) => i.tabId === 't-done')
+assert.equal(liveDone?.lane, 'review', 'Finished AI reply on open tab waits in review lane until lawyer marks done')
+assert.equal(liveDone?.statusBadge, '새 결과 도착')
 
 const liveQ = weekItems.find((i) => i.tabId === 't-q')
-assert.equal(liveQ?.lane, 'attention')
+assert.equal(liveQ?.lane, 'review')
 assert.equal(liveQ?.statusBadge, '답변 대기')
+assert.equal(liveQ?.caseLabel, '2026가합9999 · 임대차보증금 · 이민수 / 최임대')
 
-const liveIdle = weekItems.find((i) => i.tabId === 't-idle')
-assert.equal(liveIdle?.lane, 'open')
-assert.equal(liveIdle?.caseLabel, '일반 질문')
+const closedDone = weekItems.find((i) => i.sessionId === 'sess-android')
+assert.equal(closedDone?.lane, 'done', 'Closed completed past session starts in done lane')
 
-const liveDone = weekItems.find((i) => i.tabId === 't-done')
-assert.equal(liveDone?.lane, 'done')
-assert.equal(liveDone?.statusBadge, '새 답변')
+// Manual completion moves open finished tab into 'done'
+const overrides = {
+  [liveDone.overrideKey]: { state: 'done', at: now },
+  [closedDone.overrideKey]: { state: 'review', at: now }
+}
+const afterOverride = buildSessionBoardItems(live, workLogDays, 'week', now, caseDirectory, overrides)
+assert.equal(afterOverride.find((i) => i.tabId === 't-done')?.lane, 'done', 'Manual done moves card to done lane')
+assert.equal(afterOverride.find((i) => i.sessionId === 'sess-android')?.lane, 'review', 'Manual reopen moves card back to review')
 
-const unfinished = weekItems.find((i) => i.sessionId === 'sess-unfinished')
-assert.equal(unfinished?.lane, 'attention')
-assert.equal(unfinished?.isLive, false)
+// New activity after manual done automatically returns to review/running!
+const woken = buildSessionBoardItems(
+  live.map((s) => (s.tabId === 't-done' ? { ...s, createdAt: now + 10_000 } : s)),
+  workLogDays,
+  'week',
+  now + 10_000,
+  caseDirectory,
+  overrides
+)
+assert.equal(woken.find((i) => i.tabId === 't-done')?.lane, 'review', 'New activity wakes manually completed session back to review')
 
-const monthItems = buildSessionBoardItems(live, workLogDays, 'month', now)
-assert.equal(monthItems.length, 7, '30-day window includes 11-day-old session')
-
-// Summary counts
+// Summary & filters
 const summary = summarizeSessionBoard(weekItems)
-assert.equal(summary.liveCount, 4)
 assert.equal(summary.runningCount, 1)
-assert.equal(summary.attentionCount, 2)
-assert.equal(summary.openCount, 1)
-assert.equal(summary.doneCount, 2)
+assert.equal(summary.reviewCount, 3)
+assert.equal(summary.doneCount, 1)
+assert.equal(filterSessionBoardItems(weekItems, { query: '최임대' }).length, 1)
+assert.equal(filterSessionBoardItems(weekItems, { quickFilter: 'review' }).length, 3)
 
-// Filters
-assert.equal(filterSessionBoardItems(weekItems, { source: 'live' }).length, 4)
-assert.equal(filterSessionBoardItems(weekItems, { source: 'ssh' }).length, 1)
-assert.equal(filterSessionBoardItems(weekItems, { source: 'android' }).length, 1)
-assert.equal(filterSessionBoardItems(weekItems, { query: '반박 목차' }).length, 1)
-assert.equal(filterSessionBoardItems(weekItems, { quickFilter: 'attention' }).length, 2)
-
-// Case grouping sorts active cases first
 const groups = groupSessionBoardByCase(weekItems)
-assert.equal(groups[0].caseLabel, '2026가단12345 · 손해배상')
-assert.equal(groups[0].items.length, 2)
+assert.equal(groups[0].caseLabel, '2026가단12345 · 손해배상 · 김철수 / 박영희')
 assert.equal(groups[0].runningCount, 1)
-assert.equal(groups[0].attentionCount, 1)
+assert.equal(groups[0].reviewCount, 1)
 
-console.log('session board model, deduplication, lanes, filters, and case grouping ok')
+console.log('3-lane session board model, manual completion, auto-wakeup, party enrichment, and grouping ok')

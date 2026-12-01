@@ -5,14 +5,17 @@ import {
   groupSessionBoardByCase,
   summarizeSessionBoard,
   type LiveSessionSnapshot,
+  type SessionBoardCaseRef,
   type SessionBoardItem,
   type SessionBoardLane,
+  type SessionBoardOverrides,
   type SessionBoardPeriod,
   type SessionBoardQuickFilter,
   type SessionBoardSourceFilter,
   type SessionBoardView
 } from '../../../shared/sessionBoard'
 import type { JsCase, SessionTranscript, SshConn, SshProfile, WorkLogDay } from '../env'
+import { partyNames as formatJsParties } from './caseUtils'
 import WorkLogView from './WorkLogView'
 import './SessionBoard.css'
 
@@ -30,11 +33,27 @@ export interface SessionBoardProps {
   onOpenFolder?: () => void
 }
 
-const LANES: { key: SessionBoardLane; title: string; empty: string }[] = [
-  { key: 'running', title: '진행 중', empty: '현재 실행 중인 세션이 없습니다.' },
-  { key: 'attention', title: '확인 · 답변 필요', empty: '확인이 필요한 세션이 없습니다.' },
-  { key: 'open', title: '열린 세션', empty: '대기 중인 열린 세션이 없습니다.' },
-  { key: 'done', title: '완료', empty: '완료된 최근 세션이 없습니다.' }
+const LANES: { key: SessionBoardLane; title: string; subtitle: string; empty: string; droppable?: boolean }[] = [
+  {
+    key: 'running',
+    title: '진행 중',
+    subtitle: 'AI가 현재 작업 중',
+    empty: '현재 실행 중인 세션이 없습니다.'
+  },
+  {
+    key: 'review',
+    title: '확인 필요',
+    subtitle: '결과 확인 · 답변 대기 · 작업 중',
+    empty: '확인할 세션이 없습니다. 모두 정리되었습니다.',
+    droppable: true
+  },
+  {
+    key: 'done',
+    title: '완료',
+    subtitle: '완료 처리했거나 마친 세션',
+    empty: '완료된 세션이 없습니다.',
+    droppable: true
+  }
 ]
 
 const PERIOD_DAYS: Record<SessionBoardPeriod, number> = {
@@ -43,9 +62,52 @@ const PERIOD_DAYS: Record<SessionBoardPeriod, number> = {
   month: 30
 }
 
+const OVERRIDES_STORAGE_KEY = 'lt:session-board:overrides:v1'
+
 // 보드를 닫았다 다시 열어도 즉시 표시되도록 마지막 조회 결과를 메모리에 유지한다.
 let cachedWorkLogDays: WorkLogDay[] | null = null
 let cachedWindowDays = 0
+let cachedCaseDirectory: SessionBoardCaseRef[] | null = null
+
+function loadOverrides(): SessionBoardOverrides {
+  try {
+    const raw = window.localStorage.getItem(OVERRIDES_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return {}
+    const out: SessionBoardOverrides = {}
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && typeof v === 'object') {
+        const rec = v as { state?: unknown; at?: unknown }
+        if ((rec.state === 'done' || rec.state === 'review') && typeof rec.at === 'number') {
+          out[k] = { state: rec.state, at: rec.at }
+        }
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function saveOverrides(next: SessionBoardOverrides): void {
+  try {
+    const entries = Object.entries(next)
+      .sort((a, b) => b[1].at - a[1].at)
+      .slice(0, 500)
+    window.localStorage.setItem(OVERRIDES_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)))
+  } catch {
+    // Ignore storage quota errors in restricted contexts.
+  }
+}
+
+function casePartySummary(c: JsCase): string {
+  const client = formatJsParties(c.parties, 'client')
+  const opponent = formatJsParties(c.parties, 'opponent')
+  const combined = [client, opponent].filter(Boolean).join(' / ')
+  if (combined) return combined
+  return (c.parties ?? []).map((p) => p.party?.name).filter(Boolean).join(', ')
+}
 
 function profileToSsh(profile?: SshProfile): SshConn | undefined {
   if (!profile) return undefined
@@ -87,15 +149,30 @@ function formatUsd(cost?: number): string {
 function SessionCard({
   item,
   onSelect,
-  onPrimaryAction
+  onPrimaryAction,
+  onToggleDone,
+  onDragStart,
+  onDragEnd
 }: {
   item: SessionBoardItem
   onSelect: () => void
   onPrimaryAction: () => void
+  onToggleDone: (targetState: 'done' | 'review') => void
+  onDragStart?: () => void
+  onDragEnd?: () => void
 }): JSX.Element {
+  const draggable = item.lane !== 'running'
   return (
     <article
       className={`sb-card sb-tone-${item.statusTone}${item.isLive ? ' is-live' : ''}${item.attention ? ' needs-attention' : ''}`}
+      draggable={draggable}
+      onDragStart={(e) => {
+        if (!draggable) return
+        e.dataTransfer.setData('text/plain', item.key)
+        e.dataTransfer.effectAllowed = 'move'
+        onDragStart?.()
+      }}
+      onDragEnd={() => onDragEnd?.()}
       onClick={onSelect}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
@@ -109,16 +186,15 @@ function SessionCard({
     >
       <div className="sb-card-top">
         <span className={`sb-status sb-status-${item.statusTone}`}>
-          {item.isLive && <i className={`sb-dot${item.statusTone === 'running' ? ' pulse' : ''}`} aria-hidden="true" />}
+          {item.lane === 'running' && <i className="sb-dot pulse" aria-hidden="true" />}
           {item.statusBadge}
         </span>
-        {item.isLive && <span className="sb-pill sb-pill-live">실시간</span>}
         {item.sshLabel && <span className="sb-pill sb-pill-ssh">SSH · {item.sshLabel}</span>}
         {item.originDevice === 'android' && <span className="sb-pill sb-pill-mobile">모바일</span>}
         {item.isGeneralChat && !item.sshLabel && <span className="sb-pill">일반 질문</span>}
       </div>
 
-      <div className="sb-card-case" title={item.cwd || item.caseLabel}>
+      <div className="sb-card-case" title={item.caseLabel}>
         {item.caseLabel}
       </div>
       <div className="sb-card-title">{item.title}</div>
@@ -133,16 +209,44 @@ function SessionCard({
           {item.files.length > 0 && <span>파일 {item.files.length}</span>}
           {item.costUsd !== undefined && item.costUsd > 0 && <span>{formatUsd(item.costUsd)}</span>}
         </div>
-        <button
-          type="button"
-          className={`sb-card-jump${item.isLive ? ' primary' : ''}`}
-          onClick={(e) => {
-            e.stopPropagation()
-            onPrimaryAction()
-          }}
-        >
-          {item.isLive ? '세션 열기 ↗' : '이어하기 ↗'}
-        </button>
+        <div className="sb-card-actions">
+          {item.lane === 'review' && (
+            <button
+              type="button"
+              className="sb-card-done-btn"
+              title="작업을 마쳤으면 완료로 이동"
+              onClick={(e) => {
+                e.stopPropagation()
+                onToggleDone('done')
+              }}
+            >
+              ✓ 완료
+            </button>
+          )}
+          {item.lane === 'done' && (
+            <button
+              type="button"
+              className="sb-card-reopen-btn"
+              title="확인 필요로 다시 이동"
+              onClick={(e) => {
+                e.stopPropagation()
+                onToggleDone('review')
+              }}
+            >
+              ↩ 다시 확인
+            </button>
+          )}
+          <button
+            type="button"
+            className={`sb-card-jump${item.isLive ? ' primary' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              onPrimaryAction()
+            }}
+          >
+            {item.isLive ? '세션 열기 ↗' : '이어하기 ↗'}
+          </button>
+        </div>
       </div>
     </article>
   )
@@ -155,7 +259,8 @@ function SessionDetailDialog({
   onFocusSession,
   onCloseSession,
   onResumeSession,
-  onOpenFile
+  onOpenFile,
+  onToggleDone
 }: {
   item: SessionBoardItem
   sshProfiles: SshProfile[]
@@ -164,6 +269,7 @@ function SessionDetailDialog({
   onCloseSession?: (tabId: string) => void
   onResumeSession: (item: SessionBoardItem, options?: { newTab?: boolean }) => void
   onOpenFile: (path: string, profileId?: string) => void
+  onToggleDone: (targetState: 'done' | 'review') => void
 }): JSX.Element {
   const ref = useRef<HTMLDialogElement>(null)
   const [transcript, setTranscript] = useState<SessionTranscript | null>(null)
@@ -222,10 +328,9 @@ function SessionDetailDialog({
         <div className="sb-dialog-title-wrap">
           <div className="sb-card-top">
             <span className={`sb-status sb-status-${item.statusTone}`}>
-              {item.isLive && <i className={`sb-dot${item.statusTone === 'running' ? ' pulse' : ''}`} />}
+              {item.lane === 'running' && <i className="sb-dot pulse" />}
               {item.statusBadge}
             </span>
-            {item.isLive && <span className="sb-pill sb-pill-live">실시간 열린 세션</span>}
             {item.sshLabel && <span className="sb-pill sb-pill-ssh">SSH · {item.sshLabel}</span>}
             {item.originDevice === 'android' && <span className="sb-pill sb-pill-mobile">모바일</span>}
             {item.provider && <span className="sb-pill">{item.provider}</span>}
@@ -305,7 +410,10 @@ function SessionDetailDialog({
               {previewMessages.map((m) => (
                 <div key={m.id} className={`sb-msg sb-msg-${m.role}`}>
                   <span className="sb-msg-role">{m.role === 'user' ? '지시' : 'AI'}</span>
-                  <div className="sb-msg-text">{m.text.slice(0, 600)}{m.text.length > 600 ? '…' : ''}</div>
+                  <div className="sb-msg-text">
+                    {m.text.slice(0, 600)}
+                    {m.text.length > 600 ? '…' : ''}
+                  </div>
                 </div>
               ))}
             </div>
@@ -314,6 +422,30 @@ function SessionDetailDialog({
       </div>
 
       <div className="sb-dialog-foot">
+        {item.lane === 'review' && (
+          <button
+            type="button"
+            className="sb-btn sb-btn-done"
+            onClick={() => {
+              onToggleDone('done')
+              onClose()
+            }}
+          >
+            ✓ 완료 처리
+          </button>
+        )}
+        {item.lane === 'done' && (
+          <button
+            type="button"
+            className="sb-btn"
+            onClick={() => {
+              onToggleDone('review')
+              onClose()
+            }}
+          >
+            ↩ 다시 확인으로 이동
+          </button>
+        )}
         {item.isLive && item.tabId ? (
           <>
             <button
@@ -488,20 +620,23 @@ function NewSessionDialog({
               <p className="sb-muted">표시할 사건이 없습니다.</p>
             )}
             <div className="sb-case-pick-list">
-              {filteredCases.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  className="sb-case-pick-item"
-                  onClick={() => {
-                    onClose()
-                    onOpenCase(c)
-                  }}
-                >
-                  <strong>{[c.caseNumber, c.caseName].filter(Boolean).join(' · ') || '사건'}</strong>
-                  <span>{c.court || ''}</span>
-                </button>
-              ))}
+              {filteredCases.map((c) => {
+                const parties = casePartySummary(c)
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className="sb-case-pick-item"
+                    onClick={() => {
+                      onClose()
+                      onOpenCase(c)
+                    }}
+                  >
+                    <strong>{[c.caseNumber, c.caseName, parties].filter(Boolean).join(' · ') || '사건'}</strong>
+                    <span>{c.court || ''}</span>
+                  </button>
+                )
+              })}
             </div>
           </section>
         )}
@@ -533,6 +668,10 @@ export default function SessionBoard({
   const [caseFilter, setCaseFilter] = useState('')
   const [query, setQuery] = useState('')
   const [workLogDays, setWorkLogDays] = useState<WorkLogDay[]>(() => cachedWorkLogDays ?? [])
+  const [caseDirectory, setCaseDirectory] = useState<SessionBoardCaseRef[]>(() => cachedCaseDirectory ?? [])
+  const [overrides, setOverrides] = useState<SessionBoardOverrides>(() => loadOverrides())
+  const [draggingKey, setDraggingKey] = useState<string | null>(null)
+  const [dropLane, setDropLane] = useState<SessionBoardLane | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [refreshNonce, setRefreshNonce] = useState(0)
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
@@ -577,9 +716,30 @@ export default function SessionBoard({
     }
   }, [requiredDays, refreshNonce])
 
+  useEffect(() => {
+    const listCases = window.lt?.js?.listCases
+    if (!listCases) return
+    let alive = true
+    void listCases()
+      .then((res) => {
+        if (!alive || !res?.ok || !Array.isArray(res.cases)) return
+        const refs: SessionBoardCaseRef[] = res.cases.map((c) => ({
+          caseNumber: c.caseNumber,
+          caseName: c.caseName,
+          partyNames: casePartySummary(c)
+        }))
+        cachedCaseDirectory = refs
+        setCaseDirectory(refs)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [refreshNonce])
+
   const allItems = useMemo(
-    () => buildSessionBoardItems(liveSessions, workLogDays, period),
-    [liveSessions, workLogDays, period]
+    () => buildSessionBoardItems(liveSessions, workLogDays, period, Date.now(), caseDirectory, overrides),
+    [liveSessions, workLogDays, period, caseDirectory, overrides]
   )
 
   const summary = useMemo(() => summarizeSessionBoard(allItems), [allItems])
@@ -609,6 +769,21 @@ export default function SessionBoard({
     () => (selectedKey ? allItems.find((i) => i.key === selectedKey) ?? null : null),
     [allItems, selectedKey]
   )
+
+  const setItemState = (item: SessionBoardItem, targetState: 'done' | 'review'): void => {
+    const stamp = Math.max(Date.now(), item.lastTs)
+    setOverrides((prev) => {
+      const next: SessionBoardOverrides = {
+        ...prev,
+        [item.overrideKey]: { state: targetState, at: stamp }
+      }
+      if (item.tabId) {
+        next[`tab:${item.tabId}`] = { state: targetState, at: stamp }
+      }
+      saveOverrides(next)
+      return next
+    })
+  }
 
   const handlePrimaryAction = (item: SessionBoardItem): void => {
     if (item.isLive && item.tabId) {
@@ -709,6 +884,7 @@ export default function SessionBoard({
               onResumeSession(
                 {
                   key: `log:${entry.profileId ?? 'local'}:${entry.sessionId}`,
+                  overrideKey: `session:${entry.profileId ?? 'local'}:${entry.sessionId}`,
                   lane: 'done',
                   isLive: false,
                   sessionId: entry.sessionId,
@@ -723,6 +899,7 @@ export default function SessionBoard({
                   statusBadge: '',
                   statusTone: 'done',
                   attention: false,
+                  manuallyCompleted: false,
                   lastTs: entry.lastTs,
                   count: entry.count,
                   files: entry.files ?? [],
@@ -739,30 +916,21 @@ export default function SessionBoard({
           <div className="sb-stats" role="group" aria-label="세션 요약">
             <button
               type="button"
-              className={`sb-stat${quickFilter === 'live' ? ' active' : ''}`}
-              aria-pressed={quickFilter === 'live'}
-              onClick={() => setQuickFilter((v) => (v === 'live' ? 'all' : 'live'))}
-            >
-              <strong className="sb-stat-live">{summary.liveCount}</strong>
-              <span>실시간 열린 세션</span>
-            </button>
-            <button
-              type="button"
               className={`sb-stat${quickFilter === 'running' ? ' active' : ''}`}
               aria-pressed={quickFilter === 'running'}
               onClick={() => setQuickFilter((v) => (v === 'running' ? 'all' : 'running'))}
             >
               <strong className="sb-stat-running">{summary.runningCount}</strong>
-              <span>진행 중</span>
+              <span>진행 중 (AI 작업 중)</span>
             </button>
             <button
               type="button"
-              className={`sb-stat${quickFilter === 'attention' ? ' active' : ''}`}
-              aria-pressed={quickFilter === 'attention'}
-              onClick={() => setQuickFilter((v) => (v === 'attention' ? 'all' : 'attention'))}
+              className={`sb-stat${quickFilter === 'review' ? ' active' : ''}`}
+              aria-pressed={quickFilter === 'review'}
+              onClick={() => setQuickFilter((v) => (v === 'review' ? 'all' : 'review'))}
             >
-              <strong className="sb-stat-attention">{summary.attentionCount}</strong>
-              <span>확인 · 답변 필요</span>
+              <strong className="sb-stat-attention">{summary.reviewCount}</strong>
+              <span>확인 필요</span>
             </button>
             <button
               type="button"
@@ -780,7 +948,7 @@ export default function SessionBoard({
               type="search"
               className="sb-search"
               aria-label="세션 검색"
-              placeholder="사건명·세션 제목·요약·파일·서버 검색"
+              placeholder="사건·당사자·세션 제목·요약·파일·서버 검색"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -788,7 +956,7 @@ export default function SessionBoard({
               {(
                 [
                   ['all', '전체'],
-                  ['live', '● 실시간'],
+                  ['live', '열린 탭'],
                   ['local', '로컬'],
                   ['ssh', '원격 SSH'],
                   ['android', '모바일']
@@ -842,10 +1010,42 @@ export default function SessionBoard({
             <div className="sb-columns">
               {LANES.map((lane) => {
                 const laneItems = filteredItems.filter((item) => item.lane === lane.key)
+                const isDropTarget = lane.droppable && dropLane === lane.key && draggingKey !== null
                 return (
-                  <section key={lane.key} className={`sb-lane sb-lane-${lane.key}`} aria-label={lane.title}>
+                  <section
+                    key={lane.key}
+                    className={`sb-lane sb-lane-${lane.key}${isDropTarget ? ' is-drop-target' : ''}`}
+                    aria-label={lane.title}
+                    onDragOver={(e) => {
+                      if (!lane.droppable || !draggingKey) return
+                      e.preventDefault()
+                      e.dataTransfer.dropEffect = 'move'
+                      if (dropLane !== lane.key) setDropLane(lane.key)
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        if (dropLane === lane.key) setDropLane(null)
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!lane.droppable) return
+                      e.preventDefault()
+                      const key = e.dataTransfer.getData('text/plain') || draggingKey
+                      setDraggingKey(null)
+                      setDropLane(null)
+                      if (!key) return
+                      const dragged = allItems.find((i) => i.key === key)
+                      if (!dragged || dragged.lane === 'running' || dragged.lane === lane.key) return
+                      if (lane.key === 'done' || lane.key === 'review') {
+                        setItemState(dragged, lane.key)
+                      }
+                    }}
+                  >
                     <header className="sb-lane-head">
-                      <h3>{lane.title}</h3>
+                      <div className="sb-lane-title-wrap">
+                        <h3>{lane.title}</h3>
+                        <small>{lane.subtitle}</small>
+                      </div>
                       <span className="sb-lane-count">{laneItems.length}</span>
                     </header>
                     <div className="sb-lane-scroll">
@@ -858,6 +1058,12 @@ export default function SessionBoard({
                             item={item}
                             onSelect={() => setSelectedKey(item.key)}
                             onPrimaryAction={() => handlePrimaryAction(item)}
+                            onToggleDone={(state) => setItemState(item, state)}
+                            onDragStart={() => setDraggingKey(item.key)}
+                            onDragEnd={() => {
+                              setDraggingKey(null)
+                              setDropLane(null)
+                            }}
                           />
                         ))
                       )}
@@ -893,9 +1099,8 @@ export default function SessionBoard({
                         </span>
                         <span className="sb-case-group-badges">
                           {group.runningCount > 0 && <em className="tone-running">진행 {group.runningCount}</em>}
-                          {group.attentionCount > 0 && <em className="tone-attention">확인 {group.attentionCount}</em>}
-                          {group.liveCount > 0 && <em className="tone-live">실시간 {group.liveCount}</em>}
-                          <em>전체 {group.items.length}건</em>
+                          {group.reviewCount > 0 && <em className="tone-attention">확인 {group.reviewCount}</em>}
+                          {group.doneCount > 0 && <em className="tone-done">완료 {group.doneCount}</em>}
                         </span>
                       </button>
                       {!collapsed && (
@@ -906,6 +1111,7 @@ export default function SessionBoard({
                               item={item}
                               onSelect={() => setSelectedKey(item.key)}
                               onPrimaryAction={() => handlePrimaryAction(item)}
+                              onToggleDone={(state) => setItemState(item, state)}
                             />
                           ))}
                         </div>
@@ -928,6 +1134,7 @@ export default function SessionBoard({
           onCloseSession={onCloseSession}
           onResumeSession={onResumeSession}
           onOpenFile={onOpenFile}
+          onToggleDone={(state) => setItemState(selectedItem, state)}
         />
       )}
 

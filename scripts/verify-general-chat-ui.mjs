@@ -322,7 +322,7 @@ function runApp({ root, temp, screenshotDir, provider, mode, remote, restart }) 
   }
   async function checkRemoteBoard(fromPicker) {
     await evaluate(`[...document.querySelectorAll('.workspace-todo-header .work-board-links button')].find(b => b.textContent.trim().startsWith('세션 보드')).click()`)
-    await wait(() => evaluate(`document.querySelectorAll('.work-board-window[open] .sb-lane').length === 4`), 'unified session board opens with 4 lanes')
+    await wait(() => evaluate(`document.querySelectorAll('.work-board-window[open] .sb-lane').length === 3`), 'unified session board opens with 3 lanes')
     assert.equal(calls.some(x => x.channel === 'dialog:pickFolder'), false, 'session board opens without folder picker')
     if (!fromPicker) {
       await wait(() => evaluate(`document.querySelectorAll('.work-board-window[open] .sb-card.is-live').length >= 1`), 'live remote general-chat session visible on board')
@@ -330,7 +330,7 @@ function runApp({ root, temp, screenshotDir, provider, mode, remote, restart }) 
     await evaluate(`[...document.querySelectorAll('.work-board-window .sb-view-tabs button')].find(b => b.textContent.trim() === '사건별 보기').click()`)
     await wait(() => evaluate(`!!document.querySelector('.work-board-window .sb-cases-view')`), 'cases view renders')
     await evaluate(`[...document.querySelectorAll('.work-board-window .sb-view-tabs button')].find(b => b.textContent.trim() === '상태별 보드').click()`)
-    await wait(() => evaluate(`document.querySelectorAll('.work-board-window[open] .sb-lane').length === 4`), 'back to kanban view')
+    await wait(() => evaluate(`document.querySelectorAll('.work-board-window[open] .sb-lane').length === 3`), 'back to kanban view')
     await evaluate(`document.querySelector('.work-board-window [aria-label="작업 공간으로 돌아가기"]').click()`)
     await wait(() => evaluate(`!document.querySelector('.work-board-window[open]')`), 'session board closes cleanly')
   }

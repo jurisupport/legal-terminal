@@ -12,7 +12,8 @@ import type {
   WorkLogItem
 } from '../env'
 import { formatHearingLabel, isActiveHearing } from './hearings'
-import CaseContextMenu, { type CaseContextMenuState } from './CaseContextMenu'
+import CaseContextMenu, { type CaseContextMenuState, type CaseStatusValue } from './CaseContextMenu'
+import CaseTaskReview from './CaseTaskReview'
 import CaseActivityTimeline from './CaseActivityTimeline'
 import WorkLogView from './WorkLogView'
 import { agoLabel, fmtDate, nextHearing, partyNames } from './caseUtils'
@@ -115,6 +116,8 @@ function CasesDashboardContent({
   onChanged?: () => void
 }): JSX.Element {
   const [taskCase, setTaskCase] = useState<JsCase | null>(null)
+  const [statusReview, setStatusReview] = useState<{ c: JsCase; target: string } | null>(null)
+  const [statusNotice, setStatusNotice] = useState('')
   const [recoveryCases, setRecoveryCases] = useState<JsCase[] | null>(null)
   const [capabilities, setCapabilities] = useState<TodoCapabilities | null>(null)
   const loadGeneration = useRef(0)
@@ -245,6 +248,36 @@ function CasesDashboardContent({
     setDetail({})
     load(search.trim(), true)
     onChanged?.()
+  }
+
+  const changeCaseStatus = async (c: JsCase, nextStatus: CaseStatusValue): Promise<void> => {
+    if (!c.id || c.status === nextStatus) return
+    setErr('')
+    setStatusNotice('')
+    const label = [c.caseNumber, c.caseName].filter(Boolean).join(' · ') || '사건'
+    try {
+      const previewRes = await window.lt.js.caseClosurePreview(c.id)
+      if (!previewRes.ok || !previewRes.preview) {
+        throw new Error(previewRes.error || '사건 상태 변경 정보를 불러오지 못했습니다.')
+      }
+      const { preview } = previewRes
+      if (nextStatus !== 'active' && (preview.blocked || preview.tasks.length > 0)) {
+        setStatusReview({ c, target: nextStatus })
+        return
+      }
+      const res = await window.lt.js.updateCaseStatus(
+        c.id,
+        nextStatus,
+        nextStatus === 'active' ? undefined : [],
+        preview.version
+      )
+      if (!res.ok) throw new Error(res.error || '사건 상태 변경에 실패했습니다.')
+      setStatusNotice(`「${label}」 상태를 ${statusKo(nextStatus)}(으)로 변경했습니다.`)
+      refreshCases()
+      snapshot?.refresh()
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    }
   }
 
   const toggleHistory = (id: string): void => {
@@ -391,6 +424,11 @@ function CasesDashboardContent({
       <div className="dash-scroll">
       {snapshot && <div className="case-management-tools"><button className="todo-small" disabled={loading || snapshot.loading || !!snapshot.error || !caseUi?.state} onClick={() => { const expected = loadGeneration.current; setErr(''); void listCasesCached({ refresh: true }).then((result) => { if (expected !== loadGeneration.current) return; if (!result.ok || !result.cases) throw new Error(result.error || '정리할 사건 조회 실패'); snapshot.refresh(); setRecoveryCases(result.cases) }).catch((e) => setErr(String(e))) }}>한 사건씩 정리{caseUi?.state?.ui.recovery.caseId ? ' 이어가기' : ''}</button>{snapshot.error && <p className="dash-err" role="alert">할일 조회 실패: {snapshot.error} · 이전 자료가 표시될 수 있습니다.</p>}{caseUi?.error && <p className="dash-err" role="alert">{caseUi.error} <button className="todo-small" onClick={() => void caseUi.refresh()}>선택 다시 불러오기</button></p>}</div>}
       {loading && !cases && <p className="muted pad">불러오는 중…</p>}
+      {statusNotice && (
+        <p className="todo-notice pad" role="status">
+          {statusNotice}
+        </p>
+      )}
       {err && (
         <p className="dash-err pad">
           오류: {err}
@@ -581,6 +619,21 @@ function CasesDashboardContent({
       )}
 
       {taskCase && snapshot && <TodoDialog title={`${taskCase.caseName || taskCase.caseNumber || '사건'} · 할일`} onClose={() => setTaskCase(null)}>{caseUi?.error && <p className="dash-err" role="alert">{caseUi.error} <button className="todo-small" onClick={() => void caseUi.refresh()}>선택 다시 불러오기</button></p>}<CaseTaskPanel c={taskCase} todos={management.openTasks.filter((todo) => todo.caseId === taskCase.id)} caseUi={caseUi} capabilities={capabilities} onChanged={changedTasks} onStartTask={onStartTask} onAskNextAction={onAskNextAction} /></TodoDialog>}
+      {statusReview && (
+        <CaseTaskReview
+          closureSupported={capabilities?.caseClosure !== false}
+          caseId={statusReview.c.id}
+          title={[statusReview.c.caseNumber, statusReview.c.caseName].filter(Boolean).join(' · ') || '사건'}
+          initialTarget={statusReview.target}
+          onClose={() => setStatusReview(null)}
+          onChanged={() => {
+            setStatusNotice(`「${[statusReview.c.caseNumber, statusReview.c.caseName].filter(Boolean).join(' · ') || '사건'}」 상태를 변경했습니다.`)
+            setStatusReview(null)
+            refreshCases()
+            snapshot?.refresh()
+          }}
+        />
+      )}
       {recoveryCases && snapshot && caseUi && <CaseRecovery cases={recoveryCases} snapshot={snapshot} caseUi={caseUi} capabilities={capabilities} hearings={hearings} onClose={() => setRecoveryCases(null)} onChanged={changedTasks} onStartTask={onStartTask} onAskNextAction={onAskNextAction} />}
       {menu && (
         <CaseContextMenu
@@ -595,6 +648,8 @@ function CasesDashboardContent({
           onHearingRecord={onHearingRecord}
           onActivity={(target) => toggleHistory(target.id)}
           onDetail={toggleDetail}
+          onChangeStatus={capabilities?.caseClosure !== false ? changeCaseStatus : undefined}
+          onManageCase={capabilities?.caseClosure !== false ? (target) => setStatusReview({ c: target, target: target.status === 'active' ? 'closed' : 'active' }) : undefined}
         />
       )}
     </div>

@@ -61,6 +61,9 @@ export interface CaseActivityMetaLike {
   generatedTitle?: string
   caseNumber?: string
   caseName?: string
+  client?: string
+  opponent?: string
+  partyNames?: string
   folderName?: string
   profileId?: string
   sshLabel?: string

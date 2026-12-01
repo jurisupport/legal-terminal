@@ -54,15 +54,17 @@ const liveSessions = [
     createdAt: now - 25 * 60000
   },
   {
-    tabId: 'tab-idle',
-    title: '일반 질문',
+    tabId: 'tab-done-live',
+    sessionId: 'sess-done-live',
+    title: '계약서 독소조항 검토',
     kind: 'agent',
     provider: 'claude',
-    cwd: '/tmp/general-chat',
-    contextKind: 'global',
-    status: 'idle',
-    attention: false,
-    createdAt: now - 40 * 60000
+    cwd: '/cases/2026가단12345',
+    caseNumber: '2026가단12345',
+    caseName: '손해배상',
+    status: 'done',
+    attention: true,
+    createdAt: now - 8 * 60000
   }
 ]
 
@@ -134,7 +136,37 @@ window.lt = {
   js: {
     listCases: async () => ({
       ok: true,
-      cases: [{ id: 'c1', caseNumber: '2026가단12345', caseName: '손해배상', court: '서울중앙지방법원', parties: [] }]
+      cases: [
+        {
+          id: 'c1',
+          caseNumber: '2026가단12345',
+          caseName: '손해배상',
+          court: '서울중앙지방법원',
+          parties: [
+            { role: 'client', party: { name: '김철수' } },
+            { role: 'opponent', party: { name: '박영희' } }
+          ]
+        },
+        {
+          id: 'c2',
+          caseNumber: '2026가합55012',
+          caseName: '임대차보증금',
+          court: '서울동부지방법원',
+          parties: [
+            { role: 'client', party: { name: '이민수' } },
+            { role: 'opponent', party: { name: '최임대' } }
+          ]
+        },
+        {
+          id: 'c3',
+          caseNumber: '2026나7788',
+          caseName: '대여금 항소심',
+          court: '서울고등법원',
+          parties: [
+            { role: 'client', party: { name: '정대여' } }
+          ]
+        }
+      ]
     })
   }
 }
@@ -172,11 +204,19 @@ window.uiCheck = async () => {
   }
   const check = (cond, msg) => { if (!cond) throw new Error(msg) }
   await wait(() => document.querySelectorAll('.sb-card').length === 5, '5 unified cards (3 live + 2 past, sess-run deduplicated)')
-  check(document.querySelectorAll('.sb-lane').length === 4, '4 status lanes')
+  await wait(() => document.querySelector('.sb-lane-running .sb-card-case')?.textContent?.includes('김철수 / 박영희'), 'party names shown next to case number and case name')
+  check(document.querySelectorAll('.sb-lane').length === 3, '3 intuitive lanes (진행 중 / 확인 필요 / 완료)')
   check(document.querySelectorAll('.sb-lane-running .sb-card').length === 1, '1 running card')
-  check(document.querySelectorAll('.sb-lane-attention .sb-card').length === 2, '2 attention cards (question + unfinished)')
-  check(document.querySelectorAll('.sb-lane-open .sb-card').length === 1, '1 open idle card')
+  check(document.querySelectorAll('.sb-lane-review .sb-card').length === 3, '3 review cards (question + live AI done + unfinished)')
   check(document.querySelectorAll('.sb-lane-done .sb-card').length === 1, '1 done card')
+
+  // 1-click "✓ 완료" moves card from 확인 필요 -> 완료
+  document.querySelector('.sb-lane-review .sb-card-done-btn').click()
+  await wait(() => document.querySelectorAll('.sb-lane-review .sb-card').length === 2 && document.querySelectorAll('.sb-lane-done .sb-card').length === 2, '1-click complete moves card to done lane')
+
+  // 1-click "↩ 다시 확인" moves card back from 완료 -> 확인 필요
+  document.querySelector('.sb-lane-done .sb-card-reopen-btn').click()
+  await wait(() => document.querySelectorAll('.sb-lane-review .sb-card').length === 3 && document.querySelectorAll('.sb-lane-done .sb-card').length === 1, '1-click reopen moves card back to review lane')
 
   // Open detail modal on done card and inspect transcript + file click
   document.querySelector('.sb-lane-done .sb-card').click()

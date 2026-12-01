@@ -97,6 +97,8 @@ export interface SessionSearchContext {
   caseName?: string
   court?: string
   client?: string
+  opponent?: string
+  partyNames?: string
   folderName?: string
   recordsFolder?: string
   profileId?: string

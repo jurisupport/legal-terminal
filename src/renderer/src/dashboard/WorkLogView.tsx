@@ -36,7 +36,10 @@ function spanLabel(e: WorkLogItem): { time: string; duration?: string } {
 }
 
 function caseLabel(e: WorkLogItem): string {
-  return [e.caseNumber, e.caseName].filter(Boolean).join(' ') || e.folderName || '(사건 미지정)'
+  const parties = e.partyNames?.trim() || [e.client?.trim(), e.opponent?.trim()].filter(Boolean).join(' / ')
+  const base = [e.caseNumber, e.caseName].filter(Boolean).join(' · ')
+  if (base) return [base, parties].filter(Boolean).join(' · ')
+  return [e.folderName, parties].filter(Boolean).join(' · ') || '(사건 미지정)'
 }
 
 function usd(n?: number): string {

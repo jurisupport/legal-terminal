@@ -2,10 +2,10 @@ import { useEffect, useState } from 'react'
 import type { CaseTaskDisposition, JsCase, JsTodo } from '../env'
 import { TodoDialog } from './TodoDetails'
 
-export default function CaseTaskReview({ caseId, title, onClose, onChanged, closureSupported = true }: { closureSupported?: boolean; caseId: string; title: string; onClose: () => void; onChanged: () => void }): JSX.Element {
+export default function CaseTaskReview({ caseId, title, onClose, onChanged, closureSupported = true, initialTarget = 'closed' }: { closureSupported?: boolean; caseId: string; title: string; initialTarget?: string; onClose: () => void; onChanged: () => void }): JSX.Element {
   const [tab, setTab] = useState(closureSupported ? 'status' : 'memos')
   const [cases, setCases] = useState<JsCase[]>([])
-  const [target, setTarget] = useState('closed')
+  const [target, setTarget] = useState(initialTarget)
   const [caseVersion, setCaseVersion] = useState<number | undefined>()
   const [blocked, setBlocked] = useState(false)
   const [tasks, setTasks] = useState<JsTodo[] | null>(null)
