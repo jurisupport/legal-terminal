@@ -43,15 +43,15 @@ const hearingCases = [
 ];
 const upcomingHearings=hearingCases.map((c,index)=>({id:'hearing-'+index,dateTime:'2026-10-01T10:00:00+09:00',type:'hearing',case:c}));
 window.hearingOpened=[];
-window.calls=[]; window.failUpdate=false
+window.calls=[]; window.failUpdate=false; window.deferUpdate=null; window.deferComplete=null;
 const capabilities={queryFields:[],createFields:['priority','parentId','reviewAt'],updateFields:['priority','reviewAt','evidence'],statusFields:['childDispositions'],evidenceSuggestions:true,caseClosure:true}
 window.lt = {
  todo:{
  capabilities:async()=>({ok:true,capabilities}),
  list:async(params)=>{window.calls.push(['list',params]);return {ok:true,todos:params.type==='memo'?memos:params.status==='completed'?[...completedRows,...rows.filter(row=>row.status==='completed')]:rows}},
  get:async(id)=>({ok:true,todo:rows.find(r=>r.id===id)}),
- update:async(id,patch)=>{window.calls.push(['update',id,patch]); if(window.failUpdate)return {ok:false,error:'합성 저장 실패'}; const todo=[...rows,...memos].find(r=>r.id===id); Object.assign(todo,patch);return {ok:true,todo}},
- complete:async(id,text,context,options)=>{window.calls.push(['complete',id,options]);const todo=rows.find(r=>r.id===id);if(id==='child')todo.status='completed';return {ok:true,todo:{...todo,status:'completed'}}},
+ update:async(id,patch)=>{window.calls.push(['update',id,patch]); if(window.deferUpdate){const waitP=window.deferUpdate;window.deferUpdate=null;const override=await waitP;if(override)return override;} if(window.failUpdate)return {ok:false,error:'합성 저장 실패'}; const todo=[...rows,...memos].find(r=>r.id===id); Object.assign(todo,patch);return {ok:true,todo}},
+ complete:async(id,text,context,options)=>{window.calls.push(['complete',id,options]);if(window.deferComplete){const waitP=window.deferComplete;window.deferComplete=null;const override=await waitP;if(override)return override;}const todo=rows.find(r=>r.id===id);if(id==='child')todo.status='completed';return {ok:true,todo:{...todo,status:'completed'}}},
  archive:async(id,options)=>{window.calls.push(['archive',id,options]);memos=memos.filter(r=>r.id!==id);return {ok:true}},
  create:async(input)=>{window.calls.push(['create',input]); const todo={...input,id:'new-'+window.calls.length,status:'pending'}; if(input.type==='memo')memos.push(todo);return {ok:true,todo}},
  appendProgress:async()=>({ok:true}),
@@ -95,16 +95,42 @@ window.uiCheck = async () => {
  check(selected(sidebarChild)==='진행중' && selected(childCard())==='진행중','Both views reflect start');
  await click('예정',childCard());
  check(selected(sidebarChild)==='예정' && selected(childCard())==='예정','In-progress tasks can return to pending');
+ // Optimistic in-place status update + rollback on failure while request is pending
+ let resolveUpdate;
+ window.deferUpdate=new Promise(r=>{resolveUpdate=r});
+ await click('진행중',childCard());
+ check(selected(childCard())==='진행중','In-place status updates optimistically before server responds');
+ resolveUpdate({ok:false,error:'합성 진행중 실패'});
+ await wait(()=>selected(childCard())==='예정' && document.querySelector('.todo-dash [role="alert"]')?.textContent.includes('합성 진행중 실패'));
+ check(selected(childCard())==='예정','Failed optimistic status update rolls back cleanly');
+ // Optimistic exit animation + removal while request is still pending + restore on failure
+ let resolveComplete;
+ window.deferComplete=new Promise(r=>{resolveComplete=r});
+ await click('완료',childCard());
+ check(childCard()?.classList.contains('is-exiting'),'Completing todo immediately plays disappearing animation');
+ await wait(()=>!childCard());
+ check(!childCard(),'Todo leaves list right after exit animation even while request is still pending');
+ resolveComplete({ok:false,error:'합성 완료 실패'});
+ await wait(()=>!!childCard() && document.querySelector('.todo-dash [role="alert"]')?.textContent.includes('합성 완료 실패'));
+ check(selected(childCard())==='예정','Failed completion restores todo card back into list');
  await click('완료',sidebarChild);
+ check(sidebarChild.classList.contains('is-exiting'),'TodayTodos row immediately plays exit animation on complete');
+ await wait(()=>!childCard() && !sidebarChild.isConnected);
  check(window.calls.findLast(c=>c[0]==='complete')?.[1]==='child' && !document.querySelector('dialog'),'Leaf task completes directly');
  check(!window.calls.some(c=>c[0]==='workspace'),'Status controls do not open the workspace');
  check(!childCard() && !sidebarChild.isConnected,'Completed leaf leaves both open lists');
  await click('완료',document.querySelector('.todo-tabs'));
  await wait(()=>childCard()); check(selected(childCard())==='완료','History shows the selected completed state');
+ let resolveReopen;
+ window.deferUpdate=new Promise(r=>{resolveReopen=r});
  await click('진행중',childCard());
+ check(childCard()?.classList.contains('is-exiting'),'Reopening completed task plays exit animation');
+ await wait(()=>!childCard());
+ resolveReopen(null);
  await click('열린 할일',document.querySelector('.todo-tabs'));
  await wait(()=>childCard() && selected(childCard())==='진행중');
  check(window.calls.findLast(c=>c[0]==='update')[2].status==='in_progress','Completed task reopens directly in progress');
+ await wait(()=>!buttons('예정',childCard())[0]?.disabled);
  await click('예정',childCard());
  const historyReads=window.calls.filter(c=>c[0]==='list').length;
  const prefix='mcp__legal_terminal_jurisupport__';
@@ -135,6 +161,8 @@ window.uiCheck = async () => {
  await click('기한·재확인 변경',card);await input(card.querySelector('input[type=date]'),'2026-10-01');window.failUpdate=true;await click('저장',card);check(card.textContent.includes('합성 저장 실패'),'Mutation failure remains visible');window.failUpdate=false;await click('저장',card);
  check(window.calls.findLast(c=>c[0]==='update')[2].dueDate==='2026-10-01T05:30:45.123Z','KST time preserved');
  await click('완료',card);await wait(()=>document.querySelector('dialog select'));let dialog=document.querySelector('dialog');check(buttons('완료 확인',dialog)[0].disabled,'Must choose child disposition');await input(dialog.querySelector('select'),'keep');await click('완료 확인',dialog);check(window.calls.findLast(c=>c[0]==='complete')[2].childDispositions[0].action==='keep','Explicit child keep');
+ await wait(()=>{const c=[...document.querySelectorAll('.todo-card')].find(el=>el.querySelector('.todo-title')?.textContent==='준비서면 제출 확인');return c && !c.classList.contains('is-exiting')});
+ card=[...document.querySelectorAll('.todo-card')].find(c=>c.querySelector('.todo-title')?.textContent==='준비서면 제출 확인');
  const completed=window.calls.filter(c=>c[0]==='complete').length;await click('완료 근거 확인',card);await wait(()=>card.textContent.includes('제출 전 초안'));check(window.calls.filter(c=>c[0]==='complete').length===completed,'Evidence cannot auto complete');check(card.textContent.includes('일부 자료 조회 실패'),'Partial evidence warning remains visible');await click('원본 열기',card);check(window.calls.findLast(c=>c[0]==='open')[1]==='https://example.invalid/doc','Exact evidence source');await click('근거 확인',card);check(window.calls.findLast(c=>c[0]==='update')[2].evidence[0].status==='confirmed','Explicit evidence confirmation');check(window.calls.findLast(c=>c[0]==='update')[2].version===1,'Evidence merge sends its read version');check(window.calls.filter(c=>c[0]==='complete').length===completed,'Confirm evidence retains status');const localEvidence=[...card.querySelectorAll('.todo-evidence')].find(e=>e.textContent.includes('사건 폴더 문서'));await click('원본 열기',localEvidence);check(window.calls.findLast(c=>c[0]==='openFile')[1]==='/synthetic/cases/준비서면.pdf','Local evidence opens unchanged in viewer');const remoteEvidence=[...card.querySelectorAll('.todo-evidence')].find(e=>e.textContent.includes('원격 사건 문서'));await click('원본 열기',remoteEvidence);check(window.calls.findLast(c=>c[0]==='openFile')[1]==='ssh://test-host/cases/증거.pdf','SSH evidence opens unchanged in viewer');for(const [label,uri,expected] of fileCases){const evidence=[...card.querySelectorAll('.todo-evidence')].find(e=>e.querySelector('strong')?.textContent===label);const previous=window.calls.filter(c=>c[0]==='openFile').length;await click('원본 열기',evidence);if(expected===null)check(window.calls.filter(c=>c[0]==='openFile').length===previous,'Reject '+label);else check(window.calls.findLast(c=>c[0]==='openFile')[1]===expected,'Normalize '+label)}check(window.calls.filter(c=>c[0]==='open').length===1,'File evidence never opens as web URL');check(window.calls.filter(c=>c[0]==='complete').length===completed,'Opening file evidence retains status');
  await click('사건 관리·메모');await wait(()=>document.querySelector('dialog'));dialog=document.querySelector('dialog');await click('사건 메모',dialog);await wait(()=>dialog.querySelector('textarea'));await input(dialog.querySelector('textarea'),'수정한 사건 메모');await click('저장',dialog);check(window.calls.findLast(c=>c[0]==='update')[2].title==='수정한 사건 메모','Memo update');check(window.calls.findLast(c=>c[0]==='update')[2].version===7,'Memo update preserves version');await click('종결·수임 상태',dialog);check(buttons('검토 내용과 상태 저장',dialog)[0].disabled,'Case closure requires every disposition');let choice=dialog.querySelector('.todo-disposition select');await input(choice,'transfer');await input(dialog.querySelector('.todo-case-task label:nth-child(2) select'),'case-2');await input(choice,'keep');for(const select of [...dialog.querySelectorAll('.todo-disposition select')])await input(select,'keep');await click('검토 내용과 상태 저장',dialog);check(window.calls.findLast(c=>c[0]==='caseStatus')[4]===3,'Case version preserved');check(!window.calls.findLast(c=>c[0]==='caseStatus')[3][0].targetCaseId,'Transfer target cleared on keep');await click('사건 관리·메모');await wait(()=>document.querySelector('dialog'));window.dispatchEvent(new Event('lt-js-token-updated'));await wait(()=>!document.querySelector('dialog'));check(!document.querySelector('dialog'),'Account reset closes old review');
  await click('완료',document.querySelector('.todo-tabs'));await wait(()=>document.querySelectorAll('.todo-card').length===4);check(document.querySelector('.todo-list').textContent.includes('완료일 확인 필요'),'Unknown completion date remains in full history');await click('오늘 완료 기록');check(document.querySelectorAll('.todo-card').length===2,'Today completion filter uses reliable completedAt only');check(!document.querySelector('.todo-list').textContent.includes('완료일 모르는 검토'),'Unknown date excluded only by explicit today filter');const hearingCard=[...document.querySelectorAll('.todo-card')].find(c=>c.textContent.includes('[기일기록]'));check(hearingCard.querySelector('.todo-status').textContent==='기일기록 저장'&&hearingCard.textContent.includes('후속 업무의 완료는 별도로 확인'),'Saved hearing record is not represented as completed followup');await click('전체 완료 기록');check(document.querySelectorAll('.todo-card').length===4,'Full completion history can be restored');

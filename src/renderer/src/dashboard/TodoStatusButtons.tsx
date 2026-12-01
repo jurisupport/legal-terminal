@@ -7,22 +7,44 @@ const statuses = [
 ] as const
 export type TodoButtonStatus = typeof statuses[number][0]
 
-export async function changeTodoStatus(todo: JsTodo, status: TodoButtonStatus, onReview: () => void, progressText?: string): Promise<boolean> {
+export const EXIT_ANIMATION_MS = 220
+export const RESTORE_ANIMATION_MS = 480
+
+export function isOpenTodoStatus(status: string): boolean {
+  return status === 'open' || status === 'pending' || status === 'in_progress'
+}
+
+export function hasKnownOpenChildren(todo: JsTodo, allTodos?: JsTodo[] | null): boolean {
+  if (todo.children?.some((child) => isOpenTodoStatus(child.status))) return true
+  if (allTodos?.some((item) => item.parentId === todo.id && isOpenTodoStatus(item.status))) return true
+  return false
+}
+
+export async function applyTodoStatusChange(
+  todo: JsTodo,
+  status: TodoButtonStatus,
+  onReview: () => void,
+  progressText?: string
+): Promise<{ changed: boolean; todo?: JsTodo | null }> {
   if (status === 'completed') {
     const { ok, todo: detail, error } = await window.lt.todo.get(todo.id)
     if (!ok || !detail || detail.id !== todo.id) throw new Error(error || '할일 조회 실패')
-    if (!['open', 'pending', 'in_progress'].includes(detail.status)) throw new Error('할일 상태가 변경되었습니다. 목록을 새로고침하세요.')
-    if (detail.children?.some(child => ['open', 'pending', 'in_progress'].includes(child.status))) {
+    if (!isOpenTodoStatus(detail.status)) throw new Error('할일 상태가 변경되었습니다. 목록을 새로고침하세요.')
+    if (detail.children?.some((child) => isOpenTodoStatus(child.status))) {
       onReview()
-      return false
+      return { changed: false }
     }
     const result = await window.lt.todo.complete(todo.id, progressText, undefined, { version: detail.version })
     if (!result.ok) throw new Error(result.error || '완료 처리 실패')
-  } else {
-    const result = await window.lt.todo.update(todo.id, { status, version: todo.version })
-    if (!result.ok) throw new Error(result.error || '상태 변경 실패')
+    return { changed: true, todo: result.todo }
   }
-  return true
+  const result = await window.lt.todo.update(todo.id, { status, version: todo.version })
+  if (!result.ok) throw new Error(result.error || '상태 변경 실패')
+  return { changed: true, todo: result.todo }
+}
+
+export async function changeTodoStatus(todo: JsTodo, status: TodoButtonStatus, onReview: () => void, progressText?: string): Promise<boolean> {
+  return (await applyTodoStatusChange(todo, status, onReview, progressText)).changed
 }
 
 export default function TodoStatusButtons({ todo, disabled, onChange }: {

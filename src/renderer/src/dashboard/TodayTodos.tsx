@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { buildCaseManagement, emptyCaseManagementUi, taskReasons } from '../../../shared/caseManagement'
 import { kstDateKey } from '../../../shared/todoSummary'
 import type { JsTodo } from '../env'
@@ -6,39 +6,276 @@ import type { TodoSnapshot } from './useTodoSnapshot'
 import type { CaseManagementUiController } from './useCaseManagementUi'
 import type { TaskActionProps } from './CaseTaskPanel'
 import { TodoSnapshotState } from './TodoSummary'
-import TodoStatusButtons, { changeTodoStatus, type TodoButtonStatus } from './TodoStatusButtons'
+import TodoStatusButtons, {
+  EXIT_ANIMATION_MS,
+  RESTORE_ANIMATION_MS,
+  applyTodoStatusChange,
+  hasKnownOpenChildren,
+  type TodoButtonStatus
+} from './TodoStatusButtons'
 import { ManualNextTodoDialog, TodoResolution } from './TodoDetails'
 
 export default function TodayTodos({ snapshot, caseUi, onChanged, onStartTask, onAskNextAction, onSendToWorkBoard, onOpenTodos, hideSnapshotState = false }: TaskActionProps & { snapshot: TodoSnapshot; caseUi?: CaseManagementUiController; onChanged?: () => void; onSendToWorkBoard?: (todo: JsTodo) => void; onOpenTodos?: () => void; hideSnapshotState?: boolean }): JSX.Element {
   const [completing, setCompleting] = useState<JsTodo | null>(null)
   const [manualNext, setManualNext] = useState<JsTodo | null>(null)
-  const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [localOptimistic, setLocalOptimistic] = useState<
+    Record<string, { status: string; opId: number; settledSource?: JsTodo[] | null }>
+  >({})
+  const [exitingIds, setExitingIds] = useState<Record<string, { fromStatus: string; status: string; opId: number }>>({})
+  const [restoringIds, setRestoringIds] = useState<Record<string, number>>({})
+  const [pendingIds, setPendingIds] = useState<Record<string, true>>({})
+  const opSeqRef = useRef(0)
+  const pendingOpsRef = useRef<Map<string, number>>(new Map())
+  const exitCancelersRef = useRef<Map<string, () => void>>(new Map())
+  const restoreTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+  const mountedRef = useRef(true)
+  const rawTodosRef = useRef(snapshot.todos)
+  rawTodosRef.current = snapshot.todos
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      for (const cancel of [...exitCancelersRef.current.values()]) cancel()
+      for (const timer of restoreTimersRef.current.values()) clearTimeout(timer)
+      exitCancelersRef.current.clear()
+      restoreTimersRef.current.clear()
+    }
+  }, [])
+
+  useEffect(() => {
+    setLocalOptimistic((prev) => {
+      let modified = false
+      const next: typeof prev = {}
+      for (const [id, entry] of Object.entries(prev)) {
+        if (entry.settledSource !== undefined && entry.settledSource !== snapshot.todos) {
+          modified = true
+        } else {
+          next[id] = entry
+        }
+      }
+      return modified ? next : prev
+    })
+  }, [snapshot.todos])
+
   const changed = (): void => {
     snapshot.refresh()
     onChanged?.()
   }
-  const selectStatus = async (todo: JsTodo, status: TodoButtonStatus): Promise<void> => {
-    setSaving(true)
-    setError('')
-    try {
-      if (await changeTodoStatus(todo, status, () => setCompleting(todo))) changed()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setSaving(false)
-    }
+
+  const clearExit = (id: string): void => {
+    const cancel = exitCancelersRef.current.get(id)
+    if (cancel) cancel()
   }
-  const model = buildCaseManagement([], snapshot.todos ?? [], caseUi?.state?.ui ?? emptyCaseManagementUi())
+
+  const triggerRestore = (id: string): void => {
+    const existing = restoreTimersRef.current.get(id)
+    if (existing) clearTimeout(existing)
+    setRestoringIds((prev) => ({ ...prev, [id]: Date.now() }))
+    const timer = setTimeout(() => {
+      restoreTimersRef.current.delete(id)
+      if (!mountedRef.current) return
+      setRestoringIds((prev) => {
+        if (!(id in prev)) return prev
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
+    }, RESTORE_ANIMATION_MS)
+    restoreTimersRef.current.set(id, timer)
+  }
+
+  const startExitAnimation = (
+    id: string,
+    fromStatus: string,
+    nextStatus: string,
+    opId: number,
+    onExitComplete?: () => void
+  ): { exitPromise: Promise<void>; cancelExit: () => void } => {
+    clearExit(id)
+    setExitingIds((prev) => ({ ...prev, [id]: { fromStatus, status: nextStatus, opId } }))
+    let settled = false
+    let resolveExit!: () => void
+    const exitPromise = new Promise<void>((resolve) => {
+      resolveExit = resolve
+    })
+    const finish = (completed: boolean): void => {
+      if (settled) return
+      settled = true
+      exitCancelersRef.current.delete(id)
+      if (mountedRef.current) {
+        setExitingIds((prev) => {
+          if (prev[id]?.opId !== opId) return prev
+          const next = { ...prev }
+          delete next[id]
+          return next
+        })
+      }
+      if (completed) onExitComplete?.()
+      resolveExit()
+    }
+    const timer = setTimeout(() => finish(true), EXIT_ANIMATION_MS)
+    const cancelExit = (): void => {
+      clearTimeout(timer)
+      finish(false)
+    }
+    exitCancelersRef.current.set(id, cancelExit)
+    return { exitPromise, cancelExit }
+  }
+
+  const animateSavedComplete = (todo: JsTodo): void => {
+    const opId = ++opSeqRef.current
+    setLocalOptimistic((prev) => ({ ...prev, [todo.id]: { status: 'completed', opId } }))
+    const { exitPromise } = startExitAnimation(todo.id, todo.status, 'completed', opId, () => {
+      snapshot.setOptimisticStatus?.(todo.id, 'completed', opId)
+    })
+    void exitPromise.then(() => {
+      if (!mountedRef.current) return
+      snapshot.commitOptimisticStatus?.(todo.id, opId, { ...todo, status: 'completed' })
+      if (snapshot.commitOptimisticStatus) {
+        setLocalOptimistic((prev) => {
+          if (prev[todo.id]?.opId !== opId) return prev
+          const next = { ...prev }
+          delete next[todo.id]
+          return next
+        })
+      } else {
+        setLocalOptimistic((prev) =>
+          prev[todo.id]?.opId === opId ? { ...prev, [todo.id]: { ...prev[todo.id], settledSource: rawTodosRef.current } } : prev
+        )
+      }
+      changed()
+    })
+  }
+
+  const selectStatus = (todo: JsTodo, status: TodoButtonStatus): void => {
+    if (pendingOpsRef.current.has(todo.id)) return
+    setError('')
+
+    if (status === 'completed' && hasKnownOpenChildren(todo, snapshot.todos)) {
+      setCompleting(todo)
+      return
+    }
+
+    const opId = ++opSeqRef.current
+    pendingOpsRef.current.set(todo.id, opId)
+    setPendingIds((prev) => ({ ...prev, [todo.id]: true }))
+    setRestoringIds((prev) => {
+      if (!(todo.id in prev)) return prev
+      const next = { ...prev }
+      delete next[todo.id]
+      return next
+    })
+    setLocalOptimistic((prev) => ({ ...prev, [todo.id]: { status, opId } }))
+
+    const willLeave = status === 'completed'
+    const { exitPromise, cancelExit } = willLeave
+      ? startExitAnimation(todo.id, todo.status, status, opId, () => {
+          snapshot.setOptimisticStatus?.(todo.id, status, opId)
+        })
+      : { exitPromise: Promise.resolve(), cancelExit: () => {} }
+    if (!willLeave) {
+      snapshot.setOptimisticStatus?.(todo.id, status, opId)
+    }
+
+    void (async () => {
+      try {
+        const result = await applyTodoStatusChange(todo, status, () => setCompleting(todo))
+        if (!result.changed) {
+          cancelExit()
+          if (pendingOpsRef.current.get(todo.id) === opId) pendingOpsRef.current.delete(todo.id)
+          snapshot.revertOptimisticStatus?.(todo.id, opId)
+          if (!mountedRef.current) return
+          setPendingIds((prev) => {
+            if (!(todo.id in prev)) return prev
+            const next = { ...prev }
+            delete next[todo.id]
+            return next
+          })
+          setLocalOptimistic((prev) => {
+            if (prev[todo.id]?.opId !== opId) return prev
+            const next = { ...prev }
+            delete next[todo.id]
+            return next
+          })
+          return
+        }
+
+        await exitPromise
+        if (pendingOpsRef.current.get(todo.id) === opId) pendingOpsRef.current.delete(todo.id)
+        snapshot.commitOptimisticStatus?.(todo.id, opId, result.todo ?? { ...todo, status })
+        if (!mountedRef.current) {
+          snapshot.refresh()
+          return
+        }
+        setPendingIds((prev) => {
+          if (!(todo.id in prev)) return prev
+          const next = { ...prev }
+          delete next[todo.id]
+          return next
+        })
+        if (snapshot.commitOptimisticStatus) {
+          setLocalOptimistic((prev) => {
+            if (prev[todo.id]?.opId !== opId) return prev
+            const next = { ...prev }
+            delete next[todo.id]
+            return next
+          })
+        } else {
+          setLocalOptimistic((prev) =>
+            prev[todo.id]?.opId === opId ? { ...prev, [todo.id]: { ...prev[todo.id], settledSource: rawTodosRef.current } } : prev
+          )
+        }
+        changed()
+      } catch (err) {
+        cancelExit()
+        if (pendingOpsRef.current.get(todo.id) === opId) pendingOpsRef.current.delete(todo.id)
+        snapshot.revertOptimisticStatus?.(todo.id, opId)
+        if (!mountedRef.current) return
+        setPendingIds((prev) => {
+          if (!(todo.id in prev)) return prev
+          const next = { ...prev }
+          delete next[todo.id]
+          return next
+        })
+        setLocalOptimistic((prev) => {
+          if (prev[todo.id]?.opId !== opId) return prev
+          const next = { ...prev }
+          delete next[todo.id]
+          return next
+        })
+        triggerRestore(todo.id)
+        setError(err instanceof Error ? err.message : String(err))
+      }
+    })()
+  }
+
+  const effectiveTodos = useMemo(() => {
+    const base = snapshot.todos ?? []
+    if (Object.keys(localOptimistic).length === 0 && Object.keys(exitingIds).length === 0) return base
+    return base.map((todo) => {
+      const exiting = exitingIds[todo.id]
+      if (exiting) return { ...todo, status: exiting.fromStatus }
+      const override = localOptimistic[todo.id]
+      return override ? { ...todo, status: override.status } : todo
+    })
+  }, [snapshot.todos, localOptimistic, exitingIds])
+
+  const model = buildCaseManagement([], effectiveTodos, caseUi?.state?.ui ?? emptyCaseManagementUi())
   const focusIds = model.ui.focus?.taskIds ?? []
   const toggleFocus = (id: string): void => {
     if (!caseUi?.state) return
     void caseUi.update({ focus: { date: model.today, taskIds: focusIds.includes(id) ? focusIds.filter((value) => value !== id) : [...focusIds, id] }, previousFocus: model.ui.previousFocus })
   }
-  const rows = (todos: JsTodo[]): JSX.Element => <ul className="agenda todo-agenda">{todos.map((todo) => <li key={todo.id} className="agenda-row todo-agenda-row">
+  const rows = (todos: JsTodo[]): JSX.Element => <ul className="agenda todo-agenda">{todos.map((todo) => {
+    const exiting = exitingIds[todo.id]
+    const isRestoring = !!restoringIds[todo.id]
+    const displayTodo = exiting ? { ...todo, status: exiting.status } : todo
+    return <li key={todo.id} className={`agenda-row todo-agenda-row${exiting ? ' is-exiting' : ''}${isRestoring ? ' is-restoring' : ''}`}>
     <span className="agenda-body"><span className="agenda-note">{todo.title}</span><span className="agenda-case">{[todo.caseNumber, todo.caseName].filter(Boolean).join(' · ') || '사건 미연결'}</span><span className="agenda-court">{taskReasons(todo).join(' · ')}{todo.dueDate ? ` · 기한 ${kstDateKey(todo.dueDate) || '날짜 확인 필요'}` : ''}{todo.waitingFor ? ` · ${todo.waitingFor}` : ''}</span>
       <span className="todo-actions">
-        <TodoStatusButtons todo={todo} disabled={saving || snapshot.loading} onChange={status => void selectStatus(todo, status)} />
+        <TodoStatusButtons todo={displayTodo} disabled={!!pendingIds[todo.id] || !!exiting} onChange={status => selectStatus(todo, status)} />
         {onStartTask && <button className="todo-small" onClick={() => { setError(''); void Promise.resolve().then(() => onStartTask(todo)).catch((e) => setError(String(e))) }}>지금 시작</button>}
         {caseUi && <button className="todo-small" aria-pressed={focusIds.includes(todo.id)} disabled={caseUi.busy || !caseUi.state} onClick={() => toggleFocus(todo.id)}>{focusIds.includes(todo.id) ? '오늘 선택 해제' : '오늘 선택'}</button>}
         <button className="todo-small" onClick={() => setManualNext(todo)}>＋ 다음 할일</button>
@@ -46,7 +283,7 @@ export default function TodayTodos({ snapshot, caseUi, onChanged, onStartTask, o
         {onSendToWorkBoard && <button className="todo-small" onClick={() => onSendToWorkBoard(todo)}>AI 세션 시작</button>}
       </span>
     </span>
-  </li>)}</ul>
+  </li>})}</ul>
   const undated = model.openTasks.filter((todo) => !todo.dueDate)
   return <div className="today-management">
     {!hideSnapshotState && <TodoSnapshotState snapshot={snapshot} />}
@@ -57,7 +294,7 @@ export default function TodayTodos({ snapshot, caseUi, onChanged, onStartTask, o
     <details><summary>앞으로 7일 마감 · {model.upcomingTasks.length}건</summary>{rows(model.upcomingTasks)}</details>
     <details><summary>계획 미정 · {undated.length}건</summary>{rows(undated)}</details>
     {onOpenTodos && <button className="todo-small" onClick={onOpenTodos}>전체 할일 보기</button>}
-    {completing && <TodoResolution todo={completing} action="complete" onClose={() => setCompleting(null)} onSaved={() => { setCompleting(null); changed() }} />}
+    {completing && <TodoResolution todo={completing} action="complete" onClose={() => setCompleting(null)} onSaved={() => { const done = completing; setCompleting(null); animateSavedComplete(done) }} />}
     {manualNext && (
       <ManualNextTodoDialog
         sourceTodo={manualNext}

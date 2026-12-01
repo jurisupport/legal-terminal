@@ -45,6 +45,45 @@ export function clearCaseListCache(): void {
   caseListInflight.clear()
 }
 
+/**
+ * Optimistically patches a case's status inside cached list buckets (e.g. removing it from
+ * status-filtered caches that no longer match) while dropping target-status caches that don't
+ * yet have the moved item so switching tabs fetches a complete list.
+ */
+export function patchCachedCaseStatus(caseId: string, nextStatus: string): void {
+  for (const [key, entry] of [...caseListCache.entries()]) {
+    let query: CaseListQuery = {}
+    try {
+      query = JSON.parse(key) as CaseListQuery
+    } catch {
+      continue
+    }
+    const hasCase = entry.cases.some((c) => c.id === caseId)
+    if (query.status && query.status !== nextStatus) {
+      if (hasCase) {
+        caseListCache.set(key, {
+          fetchedAt: entry.fetchedAt,
+          cases: entry.cases.filter((c) => c.id !== caseId)
+        })
+      }
+    } else if (query.status === nextStatus) {
+      if (!hasCase) {
+        caseListCache.delete(key)
+      } else {
+        caseListCache.set(key, {
+          fetchedAt: entry.fetchedAt,
+          cases: entry.cases.map((c) => (c.id === caseId ? { ...c, status: nextStatus } : c))
+        })
+      }
+    } else if (hasCase) {
+      caseListCache.set(key, {
+        fetchedAt: entry.fetchedAt,
+        cases: entry.cases.map((c) => (c.id === caseId ? { ...c, status: nextStatus } : c))
+      })
+    }
+  }
+}
+
 export function listCasesCached(params: CaseListParams = {}): Promise<CaseListResult> {
   const { refresh, ...query } = params
   const key = cacheKey(query)

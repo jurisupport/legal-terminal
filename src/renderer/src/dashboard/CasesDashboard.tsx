@@ -140,16 +140,16 @@ function CasesDashboardContent({
   const mountedRef = useRef(true)
   const caseOpSeqRef = useRef(0)
   const pendingCaseOpsRef = useRef<Map<string, number>>(new Map())
-  const exitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+  const exitCancelersRef = useRef<Map<string, () => void>>(new Map())
   const restoreTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
       loadGeneration.current++
-      for (const timer of exitTimersRef.current.values()) clearTimeout(timer)
+      for (const cancel of [...exitCancelersRef.current.values()]) cancel()
       for (const timer of restoreTimersRef.current.values()) clearTimeout(timer)
-      exitTimersRef.current.clear()
+      exitCancelersRef.current.clear()
       restoreTimersRef.current.clear()
     }
   }, [])
@@ -317,17 +317,14 @@ function CasesDashboardContent({
     onChanged?.()
   }
 
-  const clearCaseExitTimer = (id: string): void => {
-    const timer = exitTimersRef.current.get(id)
-    if (timer) {
-      clearTimeout(timer)
-      exitTimersRef.current.delete(id)
-    }
+  const clearCaseExit = (id: string): void => {
+    const cancel = exitCancelersRef.current.get(id)
+    if (cancel) cancel()
   }
 
   const clearAllCaseExits = (): void => {
-    for (const timer of exitTimersRef.current.values()) clearTimeout(timer)
-    exitTimersRef.current.clear()
+    for (const cancel of [...exitCancelersRef.current.values()]) cancel()
+    exitCancelersRef.current.clear()
     setExitingCaseIds({})
   }
 
@@ -367,14 +364,17 @@ function CasesDashboardContent({
     if (!willLeave) {
       return { exitPromise: Promise.resolve(), cancelExit: () => {} }
     }
-    clearCaseExitTimer(id)
+    clearCaseExit(id)
     setExitingCaseIds((prev) => ({ ...prev, [id]: nextStatus }))
+    let settled = false
     let resolveExit!: () => void
     const exitPromise = new Promise<void>((resolve) => {
       resolveExit = resolve
     })
-    const timer = setTimeout(() => {
-      exitTimersRef.current.delete(id)
+    const finish = (): void => {
+      if (settled) return
+      settled = true
+      exitCancelersRef.current.delete(id)
       if (mountedRef.current) {
         setExitingCaseIds((prev) => {
           if (!(id in prev)) return prev
@@ -384,23 +384,14 @@ function CasesDashboardContent({
         })
       }
       resolveExit()
-    }, EXIT_ANIMATION_MS)
-    exitTimersRef.current.set(id, timer)
-    return {
-      exitPromise,
-      cancelExit: () => {
-        clearCaseExitTimer(id)
-        if (mountedRef.current) {
-          setExitingCaseIds((prev) => {
-            if (!(id in prev)) return prev
-            const next = { ...prev }
-            delete next[id]
-            return next
-          })
-        }
-        resolveExit()
-      }
     }
+    const timer = setTimeout(finish, EXIT_ANIMATION_MS)
+    const cancelExit = (): void => {
+      clearTimeout(timer)
+      finish()
+    }
+    exitCancelersRef.current.set(id, cancelExit)
+    return { exitPromise, cancelExit }
   }
 
   const commitCaseStatusAfterReview = (targetCase: JsCase, nextStatus: CaseStatusValue): void => {

@@ -1,14 +1,30 @@
 import { useEffect, useState } from 'react'
-import type { CaseTaskDisposition, JsCase, JsTodo } from '../env'
+import type { CaseClosurePreview, CaseTaskDisposition, JsCase, JsTodo } from '../env'
 import { TodoDialog } from './TodoDetails'
 
-export default function CaseTaskReview({ caseId, title, onClose, onChanged, closureSupported = true, initialTarget = 'closed' }: { closureSupported?: boolean; caseId: string; title: string; initialTarget?: string; onClose: () => void; onChanged: () => void }): JSX.Element {
+export default function CaseTaskReview({
+  caseId,
+  title,
+  onClose,
+  onChanged,
+  closureSupported = true,
+  initialTarget = 'closed',
+  initialPreview
+}: {
+  closureSupported?: boolean
+  caseId: string
+  title: string
+  initialTarget?: string
+  initialPreview?: CaseClosurePreview
+  onClose: () => void
+  onChanged: (changedTarget?: string) => void
+}): JSX.Element {
   const [tab, setTab] = useState(closureSupported ? 'status' : 'memos')
   const [cases, setCases] = useState<JsCase[]>([])
   const [target, setTarget] = useState(initialTarget)
-  const [caseVersion, setCaseVersion] = useState<number | undefined>()
-  const [blocked, setBlocked] = useState(false)
-  const [tasks, setTasks] = useState<JsTodo[] | null>(null)
+  const [caseVersion, setCaseVersion] = useState<number | undefined>(initialPreview?.version)
+  const [blocked, setBlocked] = useState(initialPreview?.blocked ?? false)
+  const [tasks, setTasks] = useState<JsTodo[] | null>(initialPreview ? initialPreview.tasks : null)
   const [choices, setChoices] = useState<Record<string, CaseTaskDisposition>>({})
   const [memos, setMemos] = useState<JsTodo[] | null>(null)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
@@ -22,7 +38,7 @@ export default function CaseTaskReview({ caseId, title, onClose, onChanged, clos
   const loadMemos = async (): Promise<void> => {
     try { const r = await window.lt.todo.list({ caseId, type: 'memo', includeArchived: false }); if (!r.ok) throw new Error(r.error || '메모 조회 실패'); setMemos(r.todos ?? []); setDrafts(Object.fromEntries((r.todos ?? []).map((memo) => [memo.id, memo.title]))) } catch (e) { setError(String(e)) }
   }
-  useEffect(() => { if (closureSupported) { void load(); void window.lt.js.listCases().then((r) => { if (r.ok) setCases(r.cases ?? []) }).catch(() => {}) }; void loadMemos() }, [caseId])
+  useEffect(() => { if (closureSupported) { if (!initialPreview) void load(); void window.lt.js.listCases().then((r) => { if (r.ok) setCases(r.cases ?? []) }).catch(() => {}) }; void loadMemos() }, [caseId])
   const run = async (fn: () => Promise<void>): Promise<void> => { if (busy) return; setBusy(true); setError(''); try { await fn() } catch (e) { setError(String(e)) } finally { setBusy(false) } }
   const needsReview = ['closed', 'archived', 'declined', 'withdrawn'].includes(target)
   const incomplete = needsReview && (blocked || !tasks || tasks.some((todo) => !choices[todo.id]?.action || (choices[todo.id].action === 'transfer' && !choices[todo.id].targetCaseId?.trim())))
@@ -30,7 +46,7 @@ export default function CaseTaskReview({ caseId, title, onClose, onChanged, clos
     const dispositions = needsReview ? (tasks ?? []).map((todo) => ({ ...choices[todo.id], version: todo.version })) : undefined
     const r = ['closed', 'archived', 'active'].includes(target) ? await window.lt.js.updateCaseStatus(caseId, target, dispositions, caseVersion) : await window.lt.js.updateCaseEngagement(caseId, target as 'unknown' | 'consulting' | 'retained' | 'declined' | 'withdrawn', dispositions, caseVersion)
     if (!r.ok) throw new Error(r.error || '사건 변경 실패. 새로 조회한 뒤 다시 확인하세요.')
-    onChanged(); onClose()
+    onChanged(target); onClose()
   }) }
   return <TodoDialog title={`${title} · 사건 관리`} onClose={onClose}>
     <div className="todo-tabs"><button className="todo-tab" disabled={!closureSupported} aria-pressed={tab === 'status'} onClick={() => setTab('status')}>종결·수임 상태</button><button className="todo-tab" aria-pressed={tab === 'memos'} onClick={() => setTab('memos')}>사건 메모</button></div>

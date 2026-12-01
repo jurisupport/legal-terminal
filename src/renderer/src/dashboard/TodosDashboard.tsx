@@ -20,7 +20,13 @@ import { buildCaseManagement, emptyCaseManagementUi } from '../../../shared/case
 import type { TodoSnapshot as SharedTodoSnapshot } from './useTodoSnapshot'
 import type { CaseManagementUiController } from './useCaseManagementUi'
 import { TodoSnapshotState } from './TodoSummary'
-import TodoStatusButtons, { changeTodoStatus, type TodoButtonStatus } from './TodoStatusButtons'
+import TodoStatusButtons, {
+  EXIT_ANIMATION_MS,
+  RESTORE_ANIMATION_MS,
+  applyTodoStatusChange,
+  hasKnownOpenChildren,
+  type TodoButtonStatus
+} from './TodoStatusButtons'
 import TodoDetails, { ManualNextTodoDialog, QuickDateChips, TodoResolution } from './TodoDetails'
 import CaseTaskReview from './CaseTaskReview'
 import BulkTodoClosure from './BulkTodoClosure'
@@ -253,8 +259,59 @@ function TodosDashboardContent({
   const [busyId, setBusyId] = useState('')
   const busyRef = useRef(false)
   const requestId = useRef(0)
+  const [localOptimistic, setLocalOptimistic] = useState<
+    Record<string, { status: string; opId: number; settledSource?: JsTodo[] | null }>
+  >({})
+  const [exitingTodos, setExitingTodos] = useState<Record<string, { fromStatus: string; status: string; opId: number }>>({})
+  const [restoringTodos, setRestoringTodos] = useState<Record<string, number>>({})
+  const [pendingTodoIds, setPendingTodoIds] = useState<Record<string, true>>({})
+  const todoOpSeqRef = useRef(0)
+  const pendingTodoOpsRef = useRef<Map<string, number>>(new Map())
+  const exitCancelersRef = useRef<Map<string, () => void>>(new Map())
+  const restoreTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      for (const cancel of [...exitCancelersRef.current.values()]) cancel()
+      for (const timer of restoreTimersRef.current.values()) clearTimeout(timer)
+      exitCancelersRef.current.clear()
+      restoreTimersRef.current.clear()
+    }
+  }, [])
   const isOpenView = status === 'open' || status === 'pending' || status === 'in_progress'
-  const todos = isOpenView ? snapshot.todos : history?.status === status ? history.todos : null
+  const statusRef = useRef(status)
+  statusRef.current = status
+  const filterRef = useRef(filter)
+  filterRef.current = filter
+  const isOpenViewRef = useRef(isOpenView)
+  isOpenViewRef.current = isOpenView
+  const rawTodos = isOpenView ? snapshot.todos : history?.status === status ? history.todos : null
+  const rawTodosRef = useRef(rawTodos)
+  rawTodosRef.current = rawTodos
+  useEffect(() => {
+    setLocalOptimistic((prev) => {
+      let modified = false
+      const next: typeof prev = {}
+      for (const [id, entry] of Object.entries(prev)) {
+        if (entry.settledSource !== undefined && entry.settledSource !== rawTodos) {
+          modified = true
+        } else {
+          next[id] = entry
+        }
+      }
+      return modified ? next : prev
+    })
+  }, [rawTodos])
+  const todos = useMemo(() => {
+    if (!rawTodos) return null
+    if (Object.keys(localOptimistic).length === 0) return rawTodos
+    return rawTodos.map((todo) => {
+      const override = localOptimistic[todo.id]
+      return override ? { ...todo, status: override.status } : todo
+    })
+  }, [rawTodos, localOptimistic])
   const [progressDrafts, setProgressDrafts] = useState<Record<string, string>>({})
   const [relatedInputs, setRelatedInputs] = useState<Record<string, string>>({})
   const [menu, setMenu] = useState<CaseContextMenuState | null>(null)
@@ -310,9 +367,15 @@ function TodosDashboardContent({
 
   const todayKey = kstDateKey(new Date())
   const filteredTodos = useMemo(() => {
+    // 퇴장 애니메이션 중인 항목은 애니메이션이 끝날 때까지 기존 상태 기준으로 목록에 유지한 채 변경된 상태 표시로 렌더한다.
+    const filterInput = (todos ?? []).map((todo) => {
+      const exiting = exitingTodos[todo.id]
+      if (!exiting) return todo
+      return { ...todo, status: exiting.fromStatus }
+    })
     const source = isOpenView
-      ? filterTodos(todos ?? [], filter).filter((todo) => status === 'open' || todo.status === status)
-      : todos ?? []
+      ? filterTodos(filterInput, filter).filter((todo) => status === 'open' || todo.status === status)
+      : filterInput
     const q = search.trim().toLocaleLowerCase()
     return source
       .filter(
@@ -342,9 +405,13 @@ function TodosDashboardContent({
               .toLocaleLowerCase()
               .includes(q))
       )
+      .map((todo) => {
+        const exiting = exitingTodos[todo.id]
+        return exiting ? { ...todo, status: exiting.status } : todo
+      })
       .slice()
       .sort((a, b) => compareTodosBy(a, b, sortMode))
-  }, [todos, isOpenView, filter, status, search, caseFilter, assigneeFilter, todayCompleted, todayKey, sortMode])
+  }, [todos, rawTodos, exitingTodos, isOpenView, filter, status, search, caseFilter, assigneeFilter, todayCompleted, todayKey, sortMode])
 
   useEffect(() => {
     const visible = new Set(filteredTodos.map((t) => t.id))
@@ -517,13 +584,255 @@ function TodosDashboardContent({
 
   const completeTodo = (todo: JsTodo): void => setResolution({ todo, action: 'complete' })
 
-  const selectStatus = (todo: JsTodo, nextStatus: TodoButtonStatus): void => {
-    void runMutation(todo.id, async () => {
-      if (await changeTodoStatus(todo, nextStatus, () => completeTodo(todo), progressDrafts[todo.id]?.trim() || undefined)) {
-        if (nextStatus === 'completed') setProgressDrafts((drafts) => ({ ...drafts, [todo.id]: '' }))
-        changed()
-      }
+  const clearTodoExit = (id: string): void => {
+    const cancel = exitCancelersRef.current.get(id)
+    if (cancel) cancel()
+  }
+
+  const clearAllTodoExits = (): void => {
+    for (const cancel of [...exitCancelersRef.current.values()]) cancel()
+    exitCancelersRef.current.clear()
+    setExitingTodos({})
+  }
+
+  const triggerTodoRestore = (id: string): void => {
+    const existing = restoreTimersRef.current.get(id)
+    if (existing) clearTimeout(existing)
+    setRestoringTodos((prev) => ({ ...prev, [id]: Date.now() }))
+    const timer = setTimeout(() => {
+      restoreTimersRef.current.delete(id)
+      if (!mountedRef.current) return
+      setRestoringTodos((prev) => {
+        if (!(id in prev)) return prev
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
+    }, RESTORE_ANIMATION_MS)
+    restoreTimersRef.current.set(id, timer)
+  }
+
+  const willTodoLeaveCurrentView = (nextStatus: string): boolean => {
+    const curStatus = statusRef.current
+    if (curStatus === 'all') return false
+    if (curStatus === 'completed') return nextStatus !== 'completed' && nextStatus !== 'done'
+    if (curStatus === 'closed') return nextStatus !== 'closed' && nextStatus !== 'archived'
+    if (curStatus === 'pending') return nextStatus !== 'pending' && nextStatus !== 'open'
+    if (curStatus === 'in_progress') return nextStatus !== 'in_progress'
+    // curStatus === 'open'
+    if (nextStatus === 'completed' || nextStatus === 'closed' || nextStatus === 'archived') return true
+    if (filterRef.current === 'stale30' && nextStatus !== 'in_progress') return true
+    return false
+  }
+
+  const startTodoExitAnimation = (
+    id: string,
+    fromStatus: string,
+    nextStatus: string,
+    opId: number,
+    onExitComplete?: () => void
+  ): { leaving: boolean; exitPromise: Promise<void>; cancelExit: () => void } => {
+    if (!willTodoLeaveCurrentView(nextStatus)) {
+      return { leaving: false, exitPromise: Promise.resolve(), cancelExit: () => {} }
+    }
+    clearTodoExit(id)
+    setExitingTodos((prev) => ({ ...prev, [id]: { fromStatus, status: nextStatus, opId } }))
+    let settled = false
+    let resolveExit!: () => void
+    const exitPromise = new Promise<void>((resolve) => {
+      resolveExit = resolve
     })
+    const finish = (completed: boolean): void => {
+      if (settled) return
+      settled = true
+      exitCancelersRef.current.delete(id)
+      if (mountedRef.current) {
+        setExitingTodos((prev) => {
+          if (prev[id]?.opId !== opId) return prev
+          const next = { ...prev }
+          delete next[id]
+          return next
+        })
+      }
+      if (completed) onExitComplete?.()
+      resolveExit()
+    }
+    const timer = setTimeout(() => finish(true), EXIT_ANIMATION_MS)
+    const cancelExit = (): void => {
+      clearTimeout(timer)
+      finish(false)
+    }
+    exitCancelersRef.current.set(id, cancelExit)
+    return { leaving: true, exitPromise, cancelExit }
+  }
+
+  const animateSavedResolution = (todo: JsTodo, nextStatus: 'completed' | 'closed'): void => {
+    const opId = ++todoOpSeqRef.current
+    const fromOpenView = isOpenViewRef.current
+    setLocalOptimistic((prev) => ({ ...prev, [todo.id]: { status: nextStatus, opId } }))
+    const { exitPromise } = startTodoExitAnimation(todo.id, todo.status, nextStatus, opId, () => {
+      if (fromOpenView) snapshot.setOptimisticStatus?.(todo.id, nextStatus, opId)
+    })
+    void exitPromise.then(() => {
+      if (!mountedRef.current) return
+      if (fromOpenView) {
+        snapshot.commitOptimisticStatus?.(todo.id, opId, { ...todo, status: nextStatus })
+        if (snapshot.commitOptimisticStatus) {
+          setLocalOptimistic((prev) => {
+            if (prev[todo.id]?.opId !== opId) return prev
+            const next = { ...prev }
+            delete next[todo.id]
+            return next
+          })
+        } else {
+          setLocalOptimistic((prev) =>
+            prev[todo.id]?.opId === opId ? { ...prev, [todo.id]: { ...prev[todo.id], settledSource: rawTodosRef.current } } : prev
+          )
+        }
+      } else {
+        setHistory((prev) =>
+          prev ? { ...prev, todos: prev.todos.map((item) => (item.id === todo.id ? { ...item, status: nextStatus } : item)) } : prev
+        )
+        setLocalOptimistic((prev) => {
+          if (prev[todo.id]?.opId !== opId) return prev
+          const next = { ...prev }
+          delete next[todo.id]
+          return next
+        })
+      }
+      changed()
+    })
+  }
+
+  const selectStatus = (todo: JsTodo, nextStatus: TodoButtonStatus): void => {
+    if (pendingTodoOpsRef.current.has(todo.id) || busyRef.current) return
+    setErr('')
+    setNotice('')
+
+    // 로컬 스냅샷에서 이미 열린 자식 할일이 확인되면 불필요한 퇴장/복구 없이 바로 완료 확인 모달을 연다.
+    if (nextStatus === 'completed' && hasKnownOpenChildren(todo, snapshot.todos)) {
+      completeTodo(todo)
+      return
+    }
+
+    const opId = ++todoOpSeqRef.current
+    const fromOpenView = isOpenViewRef.current
+    pendingTodoOpsRef.current.set(todo.id, opId)
+    setPendingTodoIds((prev) => ({ ...prev, [todo.id]: true }))
+    setRestoringTodos((prev) => {
+      if (!(todo.id in prev)) return prev
+      const next = { ...prev }
+      delete next[todo.id]
+      return next
+    })
+    setLocalOptimistic((prev) => ({ ...prev, [todo.id]: { status: nextStatus, opId } }))
+
+    const { leaving, exitPromise, cancelExit } = startTodoExitAnimation(todo.id, todo.status, nextStatus, opId, () => {
+      if (fromOpenView) snapshot.setOptimisticStatus?.(todo.id, nextStatus, opId)
+    })
+    if (!leaving && fromOpenView) {
+      snapshot.setOptimisticStatus?.(todo.id, nextStatus, opId)
+    }
+
+    const progressText = progressDrafts[todo.id]?.trim() || undefined
+    void (async () => {
+      try {
+        const result = await applyTodoStatusChange(todo, nextStatus, () => completeTodo(todo), progressText)
+        if (!result.changed) {
+          cancelExit()
+          if (pendingTodoOpsRef.current.get(todo.id) === opId) pendingTodoOpsRef.current.delete(todo.id)
+          snapshot.revertOptimisticStatus?.(todo.id, opId)
+          if (!mountedRef.current) return
+          setPendingTodoIds((prev) => {
+            if (!(todo.id in prev)) return prev
+            const next = { ...prev }
+            delete next[todo.id]
+            return next
+          })
+          setLocalOptimistic((prev) => {
+            if (prev[todo.id]?.opId !== opId) return prev
+            const next = { ...prev }
+            delete next[todo.id]
+            return next
+          })
+          return
+        }
+
+        await exitPromise
+        if (pendingTodoOpsRef.current.get(todo.id) === opId) pendingTodoOpsRef.current.delete(todo.id)
+        if (fromOpenView) {
+          snapshot.commitOptimisticStatus?.(todo.id, opId, result.todo ?? { ...todo, status: nextStatus })
+        }
+        if (!mountedRef.current) {
+          snapshot.refresh()
+          return
+        }
+        setPendingTodoIds((prev) => {
+          if (!(todo.id in prev)) return prev
+          const next = { ...prev }
+          delete next[todo.id]
+          return next
+        })
+        if (nextStatus === 'completed') {
+          setProgressDrafts((drafts) => ({ ...drafts, [todo.id]: '' }))
+        }
+        if (fromOpenView) {
+          if (snapshot.commitOptimisticStatus) {
+            setLocalOptimistic((prev) => {
+              if (prev[todo.id]?.opId !== opId) return prev
+              const next = { ...prev }
+              delete next[todo.id]
+              return next
+            })
+          } else {
+            setLocalOptimistic((prev) =>
+              prev[todo.id]?.opId === opId
+                ? { ...prev, [todo.id]: { ...prev[todo.id], settledSource: rawTodosRef.current } }
+                : prev
+            )
+          }
+        } else {
+          setHistory((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  todos: prev.todos.map((item) =>
+                    item.id === todo.id ? { ...item, ...(result.todo ?? {}), status: nextStatus } : item
+                  )
+                }
+              : prev
+          )
+          setLocalOptimistic((prev) => {
+            if (prev[todo.id]?.opId !== opId) return prev
+            const next = { ...prev }
+            delete next[todo.id]
+            return next
+          })
+        }
+        onChanged?.()
+        snapshot.refresh()
+        if (!isOpenViewRef.current && pendingTodoOpsRef.current.size === 0) load()
+      } catch (e) {
+        cancelExit()
+        if (pendingTodoOpsRef.current.get(todo.id) === opId) pendingTodoOpsRef.current.delete(todo.id)
+        snapshot.revertOptimisticStatus?.(todo.id, opId)
+        if (!mountedRef.current) return
+        setPendingTodoIds((prev) => {
+          if (!(todo.id in prev)) return prev
+          const next = { ...prev }
+          delete next[todo.id]
+          return next
+        })
+        setLocalOptimistic((prev) => {
+          if (prev[todo.id]?.opId !== opId) return prev
+          const next = { ...prev }
+          delete next[todo.id]
+          return next
+        })
+        triggerTodoRestore(todo.id)
+        setErr(e instanceof Error ? e.message : String(e))
+      }
+    })()
   }
 
   const quickReschedule = (todo: JsTodo, dateKey: string): void => {
@@ -763,6 +1072,7 @@ function TodosDashboardContent({
               className={`todo-tab ${status === option.value ? 'on' : ''}`}
               onClick={() => {
                 if (option.value === status) return
+                clearAllTodoExits()
                 requestId.current++
                 setHistory(null)
                 setLoading(false)
@@ -849,6 +1159,7 @@ function TodosDashboardContent({
               className={`todo-tab ${filter === option.value ? 'on' : ''}`}
               aria-pressed={filter === option.value}
               onClick={() => {
+                clearAllTodoExits()
                 setFilter(option.value)
                 onFilterChange?.(option.value)
               }}
@@ -921,7 +1232,7 @@ function TodosDashboardContent({
           {notice}
         </p>
       )}
-      {err && tokenReady !== false && <p className="dash-err pad">오류: {err}</p>}
+      {err && tokenReady !== false && <p className="dash-err pad" role="alert">오류: {err}</p>}
       {todos && filteredTodos.length === 0 && !loading && !snapshot.loading && !snapshot.error && !err && (
         <p className="muted pad">표시할 할일이 없습니다.</p>
       )}
@@ -954,14 +1265,18 @@ function TodosDashboardContent({
                   const dday = ['pending', 'in_progress', 'open'].includes(todo.status) ? todoDDay(todo.dueDate) : { text: '', tone: 'none' as const }
                   const isFocused = focusIds.includes(todo.id)
                   const isSelected = selectedIds.has(todo.id)
+                  const isExiting = !!exitingTodos[todo.id]
+                  const isRestoring = !!restoringTodos[todo.id]
+                  const isTodoPending = !!pendingTodoIds[todo.id]
+                  const isCardDisabled = busyId === 'bulk' || busyId === todo.id || isExiting
                   return (
                     <fieldset
                       key={todo.id}
-                      disabled={!!busyId}
-                      className={`todo-card todo-${todo.status} ${caseContext ? 'has-case' : ''} ${isSelected ? 'selected' : ''}`}
-                      onClick={() => openDefault(todo)}
+                      disabled={isCardDisabled}
+                      className={`todo-card todo-${todo.status} ${caseContext ? 'has-case' : ''} ${isSelected ? 'selected' : ''}${isExiting ? ' is-exiting' : ''}${isRestoring ? ' is-restoring' : ''}`}
+                      onClick={() => { if (!isExiting) openDefault(todo) }}
                       onContextMenu={(e) => {
-                        if (!caseContext) return
+                        if (!caseContext || isExiting) return
                         e.preventDefault()
                         setMenu({ x: e.clientX, y: e.clientY, c: caseContext })
                       }}
@@ -992,7 +1307,7 @@ function TodosDashboardContent({
                         {!['archived', 'closed'].includes(todo.status) && (
                           <TodoStatusButtons
                             todo={todo}
-                            disabled={!!busyId || loading || snapshot.loading}
+                            disabled={isCardDisabled || isTodoPending || (loading && !todos)}
                             onChange={(next) => selectStatus(todo, next)}
                           />
                         )}
@@ -1136,9 +1451,11 @@ function TodosDashboardContent({
           progressText={progressDrafts[resolution.todo.id]?.trim() || undefined}
           onClose={() => setResolution(null)}
           onSaved={() => {
-            setProgressDrafts((drafts) => ({ ...drafts, [resolution.todo.id]: '' }))
+            const resolvedTodo = resolution.todo
+            const nextStatus = resolution.action === 'complete' ? 'completed' : 'closed'
+            setProgressDrafts((drafts) => ({ ...drafts, [resolvedTodo.id]: '' }))
             setResolution(null)
-            changed()
+            animateSavedResolution(resolvedTodo, nextStatus)
           }}
         />
       )}

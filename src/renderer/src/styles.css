@@ -8591,3 +8591,91 @@ fieldset.todo-card { margin: 0; min-width: 0; max-width: 100%; box-sizing: borde
   line-height: 1.5;
   z-index: 400;
 }
+
+/* ── 낙관적 상태 변경: 퇴장 / 복구 애니메이션 (사건 · 할일 카드) ── */
+@keyframes dashboard-card-exit {
+  0% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.96);
+  }
+}
+
+@keyframes dashboard-row-exit {
+  0% {
+    opacity: 1;
+    transform: translateX(0);
+    max-height: 220px;
+  }
+  65% {
+    opacity: 0;
+    transform: translateX(10px);
+    max-height: 220px;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(10px);
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    margin-top: 0;
+    margin-bottom: 0;
+    border-top-width: 0;
+    border-bottom-width: 0;
+  }
+}
+
+@keyframes dashboard-card-restore {
+  0% {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+    border-color: var(--danger, #f48771);
+    box-shadow: 0 0 0 2px rgba(244, 135, 113, 0.32);
+  }
+  35% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    border-color: var(--danger, #f48771);
+    box-shadow: 0 0 0 2px rgba(244, 135, 113, 0.28);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    border-color: var(--border);
+    box-shadow: 0 0 0 0 rgba(244, 135, 113, 0);
+  }
+}
+
+.case-card.is-exiting,
+.todo-card.is-exiting {
+  pointer-events: none;
+  animation: dashboard-card-exit 220ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+.todo-agenda-row.is-exiting {
+  pointer-events: none;
+  overflow: hidden;
+  animation: dashboard-row-exit 220ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+.case-card.is-restoring,
+.todo-card.is-restoring,
+.todo-agenda-row.is-restoring {
+  animation: dashboard-card-restore 480ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .case-card.is-exiting,
+  .todo-card.is-exiting,
+  .todo-agenda-row.is-exiting {
+    animation-duration: 1ms;
+  }
+  .case-card.is-restoring,
+  .todo-card.is-restoring,
+  .todo-agenda-row.is-restoring {
+    animation-duration: 1ms;
+  }
+}
