@@ -7,7 +7,7 @@ const exports = {}
 vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/shared/caseManagement.ts', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
 }).outputText, { exports, require: () => summary })
-const { buildCaseManagement: build, emptyCaseManagementUi, isWaiting, taskReasons } = exports
+const { buildCaseManagement: build, emptyCaseManagementUi, filterCasesWithoutOpenTodos, isWaiting, taskReasons } = exports
 const now = '2026-09-30T10:00:00+09:00'
 const todo = (id, caseId, extra = {}) => ({ id, caseId, title: 'same title', type: 'todo', status: 'pending', ...extra })
 const cases = ['A', 'B', 'C', 'D'].map(id => ({ id, status: 'active' })).concat([{ id: 'E', status: 'closed' }, { id: 'F', status: 'closed' }])
@@ -70,4 +70,14 @@ for (const tz of ['UTC', 'America/Los_Angeles', 'Asia/Seoul']) {
   process.env.TZ = tz
   assert.equal(build(cases, tasks, ui, '2026-09-30T15:00:00Z').today, '2026-10-01')
 }
-console.log('case management: selection, waiting/risk overlap, closed followups, KST focus rollover, ID pruning and recovery verified')
+assert.deepEqual(
+  filterCasesWithoutOpenTodos(cases, tasks, now).map(item => item.id),
+  ['D', 'F'],
+  'only cases with zero open todos match no-todo filter (completed/memo/unlinked ignored, waiting counts as open)'
+)
+assert.deepEqual(
+  filterCasesWithoutOpenTodos(cases, [todo('only-done', 'D', { status: 'completed' }), todo('only-memo', 'D', { type: 'memo' })], now).map(item => item.id),
+  ['A', 'B', 'C', 'D', 'E', 'F'],
+  'completed todos and memos do not count as open todos'
+)
+console.log('case management: selection, waiting/risk overlap, closed followups, KST focus rollover, ID pruning, no-todo filter and recovery verified')

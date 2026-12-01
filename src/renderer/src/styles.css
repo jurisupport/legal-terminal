@@ -1705,6 +1705,29 @@ body {
 .dash-search:focus {
   border-color: var(--accent);
 }
+.dash-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 0;
+  background: var(--bg);
+}
+.dash-filter-bar .todo-tabs {
+  padding: 0;
+}
+.dash-filter-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  flex: none;
+}
+.dash-filter-toggle {
+  flex: none;
+}
+.dash-filter-toggle:hover:not(.on) {
+  border-color: var(--accent);
+}
 .dash-btn {
   background: var(--bg);
   border: 1px solid var(--border);

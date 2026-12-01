@@ -24,6 +24,19 @@ export function emptyCaseManagementUi(): CaseManagementUi {
 }
 export function isWaiting(todo: ManagementTodo): boolean { return !!todo.waitingFor?.trim() }
 
+export function filterCasesWithoutOpenTodos<C extends { id: string }, T extends ManagementTodo>(
+  cases: C[],
+  todos: T[],
+  now: Date | string | number = new Date()
+): C[] {
+  const openCaseIds = new Set(
+    filterTodos(todos, 'open', now)
+      .map((todo) => todo.caseId)
+      .filter((caseId): caseId is string => !!caseId)
+  )
+  return cases.filter((item) => !openCaseIds.has(item.id))
+}
+
 export function taskReasons(todo: ManagementTodo, now: Date | string | number = new Date()): string[] {
   const today = kstDateKey(now)
   if (!today) throw new Error('기준 날짜를 확인해 주세요.')

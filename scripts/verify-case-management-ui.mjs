@@ -38,6 +38,9 @@ window.uiCheck=async()=>{
  let checks=0;const check=(truth,message)=>{checks++;if(!truth)throw Error(message)};
  await wait(()=>document.querySelectorAll('.case-card').length===4&&window.ui.state);
  check(!window.calls.length,'No task mutation or AI call on dashboard entry');
+ const noTodoBtn=buttons('할 일 없음 (1)')[0];check(!!noTodoBtn&&noTodoBtn.getAttribute('aria-pressed')==='false','No-todo filter button displays exact count');
+ await click('할 일 없음 (1)');check(document.querySelectorAll('.case-card').length===1&&document.querySelector('.case-card .case-name').textContent==='합성 사건 empty'&&buttons('할 일 없음 (1)')[0].getAttribute('aria-pressed')==='true','No-todo filter shows only cases without open todos');
+ await click('할 일 없음 (1)');check(document.querySelectorAll('.case-card').length===4&&buttons('할 일 없음 (1)')[0].getAttribute('aria-pressed')==='false','Toggling no-todo filter off restores all cases');
  const first=document.querySelector('.case-card');await click('다음 할일 선택·새 할일',first);let dialog=document.querySelector('dialog');
  const items=[...dialog.querySelectorAll('.case-task-item')];check(items.length===2,'Same-case task rows use ID');
  await click('다음 할일로 선택',items[1]);check(window.persisted().ui.selectedTaskByCase.a==='a2','Selection persists exact ID');
@@ -49,6 +52,12 @@ window.uiCheck=async()=>{
  check(!window.calls.some(c=>c[0]==='ai'),'No implicit AI calls');await click('지금 시작',document.querySelector('[aria-label="오늘 선택"]'));check(window.calls.at(-1)[0]==='start'&&window.calls.at(-1)[1]==='a1','Explicit task starts source ID');
  await window.ui.refresh();
  rows=rows.map(t=>t.id==='a2'?{...t,status:'completed'}:t);window.refreshTasks();await wait(()=>!window.persisted().ui.selectedTaskByCase.a);check(!window.persisted().ui.focus.taskIds.includes('a2'),'Completed tasks prune persisted representative and focus IDs');
+ await click('사건 화면');await wait(()=>document.querySelectorAll('.case-card').length>=3);
+ const activeCount=document.querySelectorAll('.case-card').length;
+ if(buttons('할 일 없음 (1)').length){rows=[...rows,{id:'empty-1',title:'새 할일',status:'pending',caseId:'empty',version:1}];window.refreshTasks();}
+ await wait(()=>buttons('할 일 없음 (0)').length===1);await click('할 일 없음 (0)');
+ check(document.querySelectorAll('.case-card').length===0&&document.body.textContent.includes('할 일이 없는 사건이 없습니다.'),'Empty state appears when all active cases have open todos');
+ await click('전체 사건 보기');await wait(()=>document.querySelectorAll('.case-card').length===activeCount);
  const originalList=window.lt.js.listCases;let resolveOld;clearCaseListCache();window.lt.js.listCases=()=>new Promise(resolve=>{resolveOld=resolve});const oldRequest=listCasesCached({status:'active'});clearCaseListCache();window.lt.js.listCases=originalList;await listCasesCached({status:'active'});resolveOld({ok:true,cases:[{id:'old-account'}]});check(!(await oldRequest).ok&&readCachedCaseList({status:'active'}).every(c=>c.id!=='old-account'),'Late old-account case response cannot repopulate cache');
  return {checks};
 };

@@ -29,7 +29,7 @@ import {
 } from './caseListCache'
 import { EXIT_ANIMATION_MS, RESTORE_ANIMATION_MS } from './TodoStatusButtons'
 
-import { buildCaseManagement, emptyCaseManagementUi } from '../../../shared/caseManagement'
+import { buildCaseManagement, emptyCaseManagementUi, filterCasesWithoutOpenTodos } from '../../../shared/caseManagement'
 import { kstDateKey } from '../../../shared/todoSummary'
 import type { TodoSnapshot } from './useTodoSnapshot'
 import type { CaseManagementUiController } from './useCaseManagementUi'
@@ -81,6 +81,7 @@ function caseListParams(q?: string, refresh = false, status = 'active'): CaseLis
 export interface PersistedCasesViewState {
   status: string
   search: string
+  noTodoOnly?: boolean
   detail: Record<string, JsCase>
   historyOpen: Record<string, boolean>
 }
@@ -174,6 +175,7 @@ function CasesDashboardContent({
   const [loading, setLoading] = useState(false)
   const [search, setSearch] = useState(initialSearch)
   const [status, setStatus] = useState(initialStatus)
+  const [noTodoOnly, setNoTodoOnly] = useState(() => savedView?.noTodoOnly ?? false)
   const statusRef = useRef(status)
   statusRef.current = status
   const searchRef = useRef(search)
@@ -189,16 +191,28 @@ function CasesDashboardContent({
   const [activity, setActivity] = useState<Record<string, CaseActivity>>({}) // 사건별 최근 작업
   const [folders, setFolders] = useState<FolderActivity[]>([]) // 사건 미연결 폴더 작업
   const [historyOpen, setHistoryOpen] = useState<Record<string, boolean>>(() => savedView?.historyOpen ?? {}) // 펼친 작업 이력
+  // 서버가 status 필터를 무시해도 화면은 선택한 상태만 보이게 한다. 퇴장 애니메이션 중인 카드는 애니메이션이 끝날 때까지 유지한다.
+  const statusFilteredCases =
+    displayedCases && status !== 'all'
+      ? displayedCases.filter((c) => c.status === status || !!exitingCaseIds[c.id])
+      : displayedCases
+  const todosReady = Array.isArray(snapshot?.todos)
+  const noTodoCases =
+    statusFilteredCases && todosReady
+      ? filterCasesWithoutOpenTodos(statusFilteredCases, management.openTasks)
+      : null
+  const noTodoCount = noTodoCases ? noTodoCases.length : null
+  const visibleCases = noTodoOnly ? (noTodoCases ?? []) : statusFilteredCases
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const { onScroll: onDashScroll, reset: resetDashScroll } = useScrollMemory(
     scrollRef,
     view === 'cases' ? 'cases-dashboard-scroll' : null,
-    { contentSignature: cases && cases.length > 0 ? 1 : 0 }
+    { contentSignature: visibleCases && visibleCases.length > 0 ? 1 : 0 }
   )
   useEffect(() => {
     if (!viewStateRef) return
-    viewStateRef.current = { status, search, detail, historyOpen }
-  }, [viewStateRef, status, search, detail, historyOpen])
+    viewStateRef.current = { status, search, noTodoOnly, detail, historyOpen }
+  }, [viewStateRef, status, search, noTodoOnly, detail, historyOpen])
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const defaultOpenProfile = defaultOpenProfileId
     ? sshProfiles.find((p) => p.id === defaultOpenProfileId)
@@ -532,12 +546,6 @@ function CasesDashboardContent({
     })
   }
 
-  // 서버가 status 필터를 무시해도 화면은 선택한 상태만 보이게 한다. 퇴장 애니메이션 중인 카드는 애니메이션이 끝날 때까지 유지한다.
-  const visibleCases =
-    displayedCases && status !== 'all'
-      ? displayedCases.filter((c) => c.status === status || !!exitingCaseIds[c.id])
-      : displayedCases
-
   // 작업일지 행 클릭 → 사건번호(없으면 사건명)로 사건을 찾아 이어하기, 사건이 없으면 폴더째 이어하기
   const norm = (v?: string | null): string => (v ?? '').normalize('NFKC').toLowerCase().replace(/\s+/g, '')
   const resumeFromWorkLog = (e: WorkLogItem, options?: { newTab?: boolean }): void => {
@@ -643,27 +651,61 @@ function CasesDashboardContent({
 
       {view === 'cases' && (
         <>
-      <div className="todo-tabs" role="tablist">
-        {STATUS_TABS.map((option) => (
-          <button
-            key={option.value}
-            className={`todo-tab ${status === option.value ? 'on' : ''}`}
-            onClick={() => {
-              if (status === option.value) return
-              clearAllCaseExits()
-              setStatus(option.value)
-              resetDashScroll()
-              load(search.trim(), false, option.value)
-            }}
-          >
-            {option.label}
-          </button>
-        ))}
+      <div className="dash-filter-bar">
+        <div className="todo-tabs" role="tablist">
+          {STATUS_TABS.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              role="tab"
+              aria-selected={status === option.value}
+              className={`todo-tab ${status === option.value ? 'on' : ''}`}
+              onClick={() => {
+                if (status === option.value) return
+                clearAllCaseExits()
+                setStatus(option.value)
+                resetDashScroll()
+                load(search.trim(), false, option.value)
+              }}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+        {snapshot && (
+          <>
+            <span className="dash-filter-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className={`todo-tab dash-filter-toggle${noTodoOnly ? ' on' : ''}`}
+              aria-pressed={noTodoOnly}
+              title="열린 할 일이 없는 사건만 보기"
+              onClick={() => {
+                setNoTodoOnly((prev) => !prev)
+                resetDashScroll()
+              }}
+            >
+              할 일 없음{noTodoCount !== null ? ` (${noTodoCount})` : ''}
+            </button>
+          </>
+        )}
       </div>
 
       <div className="dash-scroll" ref={scrollRef} onScroll={onDashScroll}>
       {snapshot && <div className="case-management-tools"><button className="todo-small" disabled={loading || snapshot.loading || !!snapshot.error || !caseUi?.state} onClick={() => { const expected = loadGeneration.current; setErr(''); void listCasesCached({ refresh: true }).then((result) => { if (expected !== loadGeneration.current) return; if (!result.ok || !result.cases) throw new Error(result.error || '정리할 사건 조회 실패'); snapshot.refresh(); setRecoveryCases(result.cases) }).catch((e) => setErr(String(e))) }}>한 사건씩 정리{caseUi?.state?.ui.recovery.caseId ? ' 이어가기' : ''}</button>{snapshot.error && <p className="dash-err" role="alert">할일 조회 실패: {snapshot.error} · 이전 자료가 표시될 수 있습니다.</p>}{caseUi?.error && <p className="dash-err" role="alert">{caseUi.error} <button className="todo-small" onClick={() => void caseUi.refresh()}>선택 다시 불러오기</button></p>}</div>}
       {loading && !cases && <p className="muted pad">불러오는 중…</p>}
+      {noTodoOnly && !todosReady && (
+        snapshot?.error ? (
+          <div className="dash-empty">
+            <p>할 일 목록을 불러오지 못해 필터를 적용할 수 없습니다.</p>
+            <button type="button" className="todo-small" onClick={() => { setNoTodoOnly(false); resetDashScroll() }}>
+              필터 해제
+            </button>
+          </div>
+        ) : (
+          <p className="muted pad">할 일 목록을 불러오는 중…</p>
+        )
+      )}
       {statusNotice && (
         <p className="todo-notice pad" role="status">
           {statusNotice}
@@ -677,7 +719,15 @@ function CasesDashboardContent({
       )}
 
       {/* 사건 없음 → 가입/추가 유도 */}
-      {visibleCases && visibleCases.length === 0 && !loading && !search && (
+      {noTodoOnly && todosReady && visibleCases && visibleCases.length === 0 && !loading && !search && (statusFilteredCases?.length ?? 0) > 0 && (
+        <div className="dash-empty">
+          <p>{status === 'all' ? '할 일이 없는 사건이 없습니다.' : `${statusKo(status)} 사건 중 할 일이 없는 사건이 없습니다.`}</p>
+          <button type="button" className="todo-small" onClick={() => { setNoTodoOnly(false); resetDashScroll() }}>
+            전체 사건 보기
+          </button>
+        </div>
+      )}
+      {(!noTodoOnly || (todosReady && (statusFilteredCases?.length ?? 0) === 0)) && visibleCases && visibleCases.length === 0 && !loading && !search && (
         <div className="dash-empty">
           <p>{status === 'all' ? '등록된 사건이 없습니다.' : `${statusKo(status)} 사건이 없습니다.`}</p>
           {status === 'all' && (
@@ -692,8 +742,8 @@ function CasesDashboardContent({
           )}
         </div>
       )}
-      {visibleCases && visibleCases.length === 0 && !loading && search && (
-        <p className="muted pad">검색 결과가 없습니다.</p>
+      {(!noTodoOnly || todosReady) && visibleCases && visibleCases.length === 0 && !loading && search && (
+        <p className="muted pad">{noTodoOnly ? '할 일이 없는 사건 중 검색 결과가 없습니다.' : '검색 결과가 없습니다.'}</p>
       )}
 
       <div className="dash-list">
@@ -821,7 +871,7 @@ function CasesDashboardContent({
         })}
       </div>
 
-      {folders.length > 0 && (
+      {!noTodoOnly && folders.length > 0 && (
         <div className="dash-folders">
           <div className="df-head">
             폴더 작업 <span className="df-sub">사건 미연결</span>
