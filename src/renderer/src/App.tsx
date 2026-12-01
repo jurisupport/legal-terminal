@@ -4334,7 +4334,7 @@ export default function App(): JSX.Element {
         ? previousStatus
         : status === 'done' && !hasReply ? 'doneWithoutReply' : status
     const term = termTabsRef.current.find((item) => item.id === id)
-    if (term && !isAgentTab(term)) {
+    if (term && term.kind !== 'agent' && typeof recordTermActivity === 'function') {
       if (status === 'working' && previousStatus !== 'working') {
         const now = Date.now()
         recordTermActivity(id, { updatedAt: now, lastPromptAt: now })
@@ -7675,10 +7675,11 @@ export default function App(): JSX.Element {
       normalizedCasePathKey(entry.cwd) === normalizedCasePathKey(tab.remotePath ?? tab.drafts) &&
       (!tab.meta?.caseNumber || entry.caseNumber === tab.meta.caseNumber))
     const historyKey = sessionListKey(tab.remotePath ?? tab.drafts, tab.ssh, sessionContextForTerm(currentCaseSessionSource(tab, sshProfiles)))
-    const cachedCase = sidebarActivity.cases[historyKey] ?? sidebarActivity.cases[tab.id]
+    const activity = typeof sidebarActivity !== 'undefined' ? sidebarActivity : undefined
+    const cachedCase = activity?.cases[historyKey] ?? activity?.cases[tab.id]
     const tasks: SidebarTask[] = termsForCaseTab(tab).map((term) => {
       const sessionId = (term.agentProvider ?? term.autoAgent ?? 'claude') === 'claude' ? term.resumeSessionId : undefined
-      const cachedTask = (sessionId ? sidebarActivity.tasks[`session:${sessionId}`] : undefined) ?? sidebarActivity.tasks[term.id]
+      const cachedTask = (sessionId ? activity?.tasks[`session:${sessionId}`] : undefined) ?? activity?.tasks[term.id]
       const updatedAt = Math.max(term.updatedAt ?? 0, cachedTask?.updatedAt ?? 0) || undefined
       const lastPromptAt = Math.max(term.lastPromptAt ?? 0, cachedTask?.lastPromptAt ?? 0) || undefined
       return {

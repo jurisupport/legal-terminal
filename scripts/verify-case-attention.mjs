@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import ts from 'typescript'
-import { orderCaseTabs, recentSidebarTasks } from '../src/renderer/src/sidebarNavigation.ts'
+import { orderCaseTabs, recentSidebarTasks, sortSidebarCases } from '../src/renderer/src/sidebarNavigation.ts'
 import { matchesSearch } from '../src/renderer/src/search/sessionSearch.ts'
 
 const source = readFileSync(new URL('../src/renderer/src/App.tsx', import.meta.url), 'utf8')
@@ -103,7 +103,7 @@ function sidebarList(cases = render().sidebarCases, attentionOnly = state.caseAt
     return { orderedCases, count, onMore: ${moreCasesOnClick} };
   })()`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022 }
-  }).outputText, { cases, attentionOnly, visibleCases, setVisibleCases, search, matchesSearch })
+  }).outputText, { cases, attentionOnly, visibleCases, setVisibleCases, search, matchesSearch, sortSidebarCases, caseSort: 'custom', closedCaseOrder: [] })
 }
 const visibleCases = () => sidebarList().orderedCases
 const attentionTaskIds = () => vm.runInNewContext(sidebarDeclarations.get('recentTasks'), {

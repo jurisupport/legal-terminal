@@ -2477,7 +2477,7 @@ function handleClaudeTaskMessage(session: AgentSession, message: Record<string, 
 }
 
 function flushSessionPromptMeta(session: AgentSession, mtime?: number): void {
-  if (!session.resumeSessionId) return
+  if (!session.resumeSessionId || typeof rememberSessionMeta !== 'function') return
   const promptAt = session.lastPromptAt
   if (!promptAt && !mtime) return
   if (promptAt && session.recordedPromptAt === promptAt && !mtime) return
@@ -2508,7 +2508,7 @@ function handleSystemMessage(session: AgentSession, message: Record<string, unkn
     if (claudeSessionId) {
       session.resumeSessionId = claudeSessionId
       session.freshSession = undefined
-      flushSessionPromptMeta(session)
+      if (typeof flushSessionPromptMeta === 'function') flushSessionPromptMeta(session)
     }
     const slashCommands = normalizeAgentSlashCommands(message.slash_commands)
     if (slashCommands.length > 0) session.slashCommands = slashCommands
@@ -2631,7 +2631,7 @@ function handleResultMessage(session: AgentSession, message: Record<string, unkn
   rememberClaudeUsageSummary(session, stringValue(message.result))
   accumulateResultUsage(session, message)
   recordTurnCost(session, message)
-  flushSessionPromptMeta(session, Date.now())
+  if (typeof flushSessionPromptMeta === 'function') flushSessionPromptMeta(session, Date.now())
   if (session.pendingDepartment) void flushPendingDepartment(session).catch(() => {})
   if (Array.isArray(message.permission_denials)) {
     for (const denialValue of message.permission_denials) {
@@ -5867,7 +5867,7 @@ function startAgentTurn(session: AgentSession, input: AgentSendInput, codexComma
   const promptAt = Date.now()
   session.lastUserText = userDisplayText
   session.lastPromptAt = promptAt
-  flushSessionPromptMeta(session)
+  if (typeof flushSessionPromptMeta === 'function') flushSessionPromptMeta(session)
   emit(session, {
     type: 'message:user',
     timestamp: promptAt,
