@@ -4061,9 +4061,12 @@ body {
   border-radius: 4px;
   cursor: pointer;
   font-size: 12px;
+  line-height: 1.25;
   min-height: 28px;
-  padding: 0 10px;
-  white-space: nowrap;
+  max-width: 100%;
+  padding: 4px 10px;
+  white-space: normal;
+  text-align: center;
 }
 .todo-primary {
   background: var(--accent);
@@ -4082,6 +4085,7 @@ body {
 }
 .todo-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   padding: 8px 10px 0;
   background: var(--bg);
@@ -4178,6 +4182,9 @@ body {
 }
 .todo-actions {
   justify-content: flex-end;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 .todo-agenda-row {
   gap: 7px;
@@ -8000,7 +8007,7 @@ button.agent-attachment-chip {
 .todo-snapshot-state span { flex: 1; }
 .todo-summary-overdue { margin-top: 12px; font-size: 12px; }
 .todo-summary-overdue ul { padding: 0; list-style: none; }
-.todo-summary-overdue li { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.todo-summary-overdue li { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--border); }
 .todo-summary-overdue li span { overflow-wrap: anywhere; }
 .todo-summary-overdue small { color: var(--fg-muted); }
 .todo-filters { display: flex; flex-wrap: wrap; gap: 5px; padding: 8px 10px; }
@@ -8009,8 +8016,12 @@ button.agent-attachment-chip {
 .todo-group { min-width: 0; }
 .todo-group-heading { display: flex; align-items: center; gap: 8px; padding: 8px 0; }
 .todo-group-toggle { flex: 1; min-width: 0; border: 0; text-align: left; background: transparent; color: var(--fg); cursor: pointer; overflow-wrap: anywhere; }
-.todo-group-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 10px; }
-fieldset.todo-card { margin: 0; min-width: 0; }
+.todo-group-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr)); gap: 10px; }
+fieldset.todo-card { margin: 0; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.todo-card > * { min-width: 0; max-width: 100%; }
+.todo-card .todo-actions { justify-content: flex-start; flex-wrap: wrap; }
+.todo-card > .todo-actions { padding-top: 6px; border-top: 1px solid var(--border); }
+.today-hearings .todo-actions { margin-top: 6px; justify-content: flex-start; }
 .todo-tags { display: flex; flex-wrap: wrap; gap: 4px; }
 .todo-tags span { border: 1px solid #8c7548; border-radius: 3px; padding: 2px 5px; font-size: 10px; color: #efcc8c; }
 .todo-create { flex-wrap: wrap; margin: 0; border: 0; border-bottom: 1px solid var(--border); min-width: 0; }
@@ -8018,7 +8029,8 @@ fieldset.todo-card { margin: 0; min-width: 0; }
 .todo-create label, .todo-details label, .todo-dialog label { display: flex; align-items: center; gap: 6px; font-size: 12px; flex-wrap: wrap; }
 .todo-create input[type=date], .todo-create select, .todo-details input, .todo-details select, .todo-dialog input, .todo-dialog select, .todo-dialog textarea { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 6px; max-width: 100%; min-width: 0; color-scheme: dark; }
 .todo-warning { color: #efcc8c; font-size: 11px; margin: 4px 0; }
-.todo-details { display: flex; flex-direction: column; gap: 6px; }
+.todo-details { display: flex; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%; }
+.todo-details .muted.small { overflow-wrap: anywhere; }
 .todo-details fieldset, .todo-dialog fieldset { min-width: 0; border: 1px solid var(--border); border-radius: 4px; margin: 5px 0; padding: 10px; }
 .todo-details fieldset > label, .todo-dialog fieldset > label { margin-bottom: 8px; }
 .todo-evidence { display: flex; flex-direction: column; gap: 8px; border-bottom: 1px solid var(--border); padding: 10px 0; font-size: 12px; overflow-wrap: anywhere; }

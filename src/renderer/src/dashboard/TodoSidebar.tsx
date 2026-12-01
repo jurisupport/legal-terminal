@@ -1,8 +1,10 @@
-import { useMemo } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { filterTodos, summarizeTodos, type TodoFilter } from '../../../shared/todoSummary'
 import { buildCaseManagement, emptyCaseManagementUi } from '../../../shared/caseManagement'
 import type { TodoSnapshot } from './useTodoSnapshot'
 import type { CaseManagementUiController } from './useCaseManagementUi'
+
+let savedSidebarScrollTop = 0
 
 interface Props {
   snapshot: TodoSnapshot
@@ -60,8 +62,24 @@ export default function TodoSidebar({
     { filter: 'undated', label: '기한 없음', count: counts.undatedCount }
   ]
 
+  const sidebarRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    const reset = (): void => { savedSidebarScrollTop = 0 }
+    window.addEventListener('lt-js-token-updated', reset)
+    return () => window.removeEventListener('lt-js-token-updated', reset)
+  }, [])
+  useLayoutEffect(() => {
+    const el = sidebarRef.current
+    if (el && savedSidebarScrollTop > 0) el.scrollTop = savedSidebarScrollTop
+  }, [])
+
   return (
-    <div className="todo-sidebar" aria-label="할 일 필터 및 사건 목록">
+    <div
+      ref={sidebarRef}
+      className="todo-sidebar"
+      aria-label="할 일 필터 및 사건 목록"
+      onScroll={(e) => { savedSidebarScrollTop = e.currentTarget.scrollTop }}
+    >
       <div className="todo-sidebar-section">
         <div className="todo-sidebar-title">스마트 필터</div>
         <div className="todo-sidebar-list">

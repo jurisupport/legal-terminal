@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MutableRefObject } from 'react'
 import type { JsCase, JsParty, JsTodo, SshProfile, TodoCapabilities } from '../env'
 import CaseContextMenu, { type CaseContextMenuState } from './CaseContextMenu'
 
@@ -143,6 +143,18 @@ function todoCaseTitle(todo: JsTodo): string {
     .join(' · ')
 }
 
+export interface PersistedTodoViewState {
+  status: string
+  history: { status: string; todos: JsTodo[] } | null
+  todayCompleted: boolean
+  search: string
+  sortMode: TodoSortMode
+  groupMode: TodoGroupMode
+  assigneeFilter: string
+  collapsed: Record<string, boolean>
+  filterNonce: number
+}
+
 function TodosDashboardContent({
   nonce = 0,
   onChanged,
@@ -164,7 +176,8 @@ function TodosDashboardContent({
   initialFilter = 'open',
   filterNonce = 0,
   onFilterChange,
-  onCaseFilterChange
+  onCaseFilterChange,
+  viewStateRef
 }: {
   initialCaseId?: string
   onStartTask?: (todo: JsTodo) => void | Promise<void>
@@ -177,6 +190,7 @@ function TodosDashboardContent({
   filterNonce?: number
   onFilterChange?: (filter: TodoFilter) => void
   onCaseFilterChange?: (caseId: string) => void
+  viewStateRef?: MutableRefObject<PersistedTodoViewState | null>
   nonce?: number
   onChanged?: () => void
   onOpenWorkspace?: (c: JsCase) => void
@@ -189,20 +203,39 @@ function TodosDashboardContent({
   onOpenEvidenceFile?: (path: string, label?: string) => void | Promise<void>
 }): JSX.Element {
   const tokenReady = snapshot.hasToken
-  const [history, setHistory] = useState<{ status: string; todos: JsTodo[] } | null>(null)
+  const saved = viewStateRef?.current ?? null
+  const nonceChangedOnMount = !saved || filterNonce !== saved.filterNonce
+  const [history, setHistory] = useState<{ status: string; todos: JsTodo[] } | null>(() =>
+    nonceChangedOnMount ? null : saved.history
+  )
   const [err, setErr] = useState('')
   const [notice, setNotice] = useState('')
   const [loading, setLoading] = useState(false)
-  const [search, setSearch] = useState('')
+  const [search, setSearch] = useState(() => saved?.search ?? '')
   const [caseFilter, setCaseFilter] = useState(initialCaseId || '')
   useEffect(() => { setCaseFilter(initialCaseId || '') }, [initialCaseId, filterNonce])
-  const [status, setStatus] = useState('open')
-  const [todayCompleted, setTodayCompleted] = useState(false)
+  const [status, setStatus] = useState(() => (nonceChangedOnMount ? 'open' : saved.status))
+  const [todayCompleted, setTodayCompleted] = useState(() => saved?.todayCompleted ?? false)
   const [filter, setFilter] = useState<TodoFilter>(initialFilter)
-  const [sortMode, setSortMode] = useState<TodoSortMode>('due')
-  const [groupMode, setGroupMode] = useState<TodoGroupMode>('case')
-  const [assigneeFilter, setAssigneeFilter] = useState('')
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const [sortMode, setSortMode] = useState<TodoSortMode>(() => saved?.sortMode ?? 'due')
+  const [groupMode, setGroupMode] = useState<TodoGroupMode>(() => saved?.groupMode ?? 'case')
+  const [assigneeFilter, setAssigneeFilter] = useState(() => saved?.assigneeFilter ?? '')
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() => saved?.collapsed ?? {})
+  const lastFilterNonceRef = useRef(filterNonce)
+  useEffect(() => {
+    if (!viewStateRef) return
+    viewStateRef.current = {
+      status,
+      history,
+      todayCompleted,
+      search,
+      sortMode,
+      groupMode,
+      assigneeFilter,
+      collapsed,
+      filterNonce
+    }
+  }, [viewStateRef, status, history, todayCompleted, search, sortMode, groupMode, assigneeFilter, collapsed, filterNonce])
   const [capabilities, setCapabilities] = useState<TodoCapabilities | null>(null)
   const [availableCases, setAvailableCases] = useState<JsCase[]>([])
   const [newTitle, setNewTitle] = useState('')
@@ -391,11 +424,14 @@ function TodosDashboardContent({
       })
   }
   useEffect(() => {
-    requestId.current++
-    setHistory(null)
-    setLoading(false)
-    setStatus('open')
     setFilter(initialFilter)
+    if (lastFilterNonceRef.current !== filterNonce) {
+      lastFilterNonceRef.current = filterNonce
+      requestId.current++
+      setHistory(null)
+      setLoading(false)
+      setStatus('open')
+    }
   }, [initialFilter, filterNonce])
   useEffect(() => {
     if (!isOpenView && tokenReady) load()
@@ -1152,9 +1188,12 @@ function TodosDashboardContent({
 export default function TodosDashboard(props: Parameters<typeof TodosDashboardContent>[0]): JSX.Element {
   const [account, setAccount] = useState(0)
   useEffect(() => {
-    const reset = (): void => setAccount((value) => value + 1)
+    const reset = (): void => {
+      if (props.viewStateRef) props.viewStateRef.current = null
+      setAccount((value) => value + 1)
+    }
     window.addEventListener('lt-js-token-updated', reset)
     return () => window.removeEventListener('lt-js-token-updated', reset)
-  }, [])
+  }, [props.viewStateRef])
   return <TodosDashboardContent key={account} {...props} />
 }

@@ -89,7 +89,7 @@ import ShortcutCheatsheetModal from './command/ShortcutCheatsheetModal'
 import { clearCaseListCache } from './dashboard/caseListCache'
 import UpcomingHearings from './dashboard/UpcomingHearings'
 import { isActiveHearing } from './dashboard/hearings'
-import TodosDashboard from './dashboard/TodosDashboard'
+import TodosDashboard, { type PersistedTodoViewState } from './dashboard/TodosDashboard'
 import TodayTodos from './dashboard/TodayTodos'
 import TodoSummary, { TodoHeaderBadge } from './dashboard/TodoSummary'
 import TodoSidebar from './dashboard/TodoSidebar'
@@ -7257,7 +7257,67 @@ export default function App(): JSX.Element {
   const [manualNextTodo, setManualNextTodo] = useState<JsTodo | null>(null)
   const [todoSummaryOpen, setTodoSummaryOpen] = useState(false)
   const [activeTodoFilter, setActiveTodoFilter] = useState<TodoFilter>('open')
+  const todoWorkPaneRef = useRef<HTMLDivElement | null>(null)
+  const todoPaneScrollTopRef = useRef(0)
+  const restoringTodoScrollRef = useRef(false)
+  const todoViewStateRef = useRef<PersistedTodoViewState | null>(null)
+  const resetTodoPaneScroll = (): void => {
+    todoPaneScrollTopRef.current = 0
+    if (todoWorkPaneRef.current) todoWorkPaneRef.current.scrollTop = 0
+  }
+  useEffect(() => {
+    const onTokenUpdated = (): void => {
+      todoViewStateRef.current = null
+      resetTodoPaneScroll()
+    }
+    window.addEventListener('lt-js-token-updated', onTokenUpdated)
+    return () => window.removeEventListener('lt-js-token-updated', onTokenUpdated)
+  }, [])
+  useLayoutEffect(() => {
+    if (mode !== 'todos') return
+    const el = todoWorkPaneRef.current
+    const saved = todoPaneScrollTopRef.current
+    if (!el || saved <= 0) return
+    let stopped = false
+    restoringTodoScrollRef.current = true
+    const apply = (): void => {
+      if (stopped || !todoWorkPaneRef.current) return
+      todoWorkPaneRef.current.scrollTop = saved
+    }
+    const finish = (): void => {
+      stopped = true
+      restoringTodoScrollRef.current = false
+    }
+    apply()
+    let raf2 = 0
+    let timer = 0
+    const raf1 = window.requestAnimationFrame(() => {
+      apply()
+      raf2 = window.requestAnimationFrame(() => {
+        apply()
+        timer = window.setTimeout(() => {
+          apply()
+          restoringTodoScrollRef.current = false
+        }, 80)
+      })
+    })
+    el.addEventListener('wheel', finish, { passive: true, once: true })
+    el.addEventListener('pointerdown', finish, { passive: true, once: true })
+    el.addEventListener('touchstart', finish, { passive: true, once: true })
+    el.addEventListener('keydown', finish, { passive: true, once: true })
+    return () => {
+      finish()
+      window.cancelAnimationFrame(raf1)
+      if (raf2) window.cancelAnimationFrame(raf2)
+      if (timer) window.clearTimeout(timer)
+      el.removeEventListener('wheel', finish)
+      el.removeEventListener('pointerdown', finish)
+      el.removeEventListener('touchstart', finish)
+      el.removeEventListener('keydown', finish)
+    }
+  }, [mode])
   const openTodoSummary = (filter: TodoFilter = 'open'): void => {
+    resetTodoPaneScroll()
     setTodoCaseFilter('')
     setTodoFilter(filter)
     setActiveTodoFilter(filter)
@@ -8644,6 +8704,7 @@ export default function App(): JSX.Element {
   async function startCaseTask(todo: JsTodo): Promise<void> { await openTaskWorkspace(todo) }
 
   function openCaseTodos(caseId: string): void {
+    resetTodoPaneScroll()
     setTodoCaseFilter(caseId)
     setTodoFilter('open')
     setTodoFilterNonce((value) => value + 1)
@@ -9005,6 +9066,7 @@ export default function App(): JSX.Element {
           activeCaseId={todoCaseFilter}
           onSelectFilter={openTodoSummary}
           onSelectCase={(caseId) => {
+            resetTodoPaneScroll()
             setTodoCaseFilter(caseId)
             setTodoFilter('open')
             setActiveTodoFilter('open')
@@ -9260,7 +9322,17 @@ export default function App(): JSX.Element {
 
     if (side === 'left' && mode === 'todos') {
       return (
-        <div className="work-pane work-left todo-work-pane" key="todos" data-work-side="left">
+        <div
+          className="work-pane work-left todo-work-pane"
+          key="todos"
+          data-work-side="left"
+          ref={todoWorkPaneRef}
+          onScroll={(e) => {
+            if (!restoringTodoScrollRef.current) {
+              todoPaneScrollTopRef.current = e.currentTarget.scrollTop
+            }
+          }}
+        >
           <details
             className="todo-summary-fold"
             open={todoSummaryOpen}
@@ -9288,6 +9360,7 @@ export default function App(): JSX.Element {
             filterNonce={todoFilterNonce}
             onFilterChange={setActiveTodoFilter}
             onCaseFilterChange={setTodoCaseFilter}
+            viewStateRef={todoViewStateRef}
             nonce={todoNonce}
             onChanged={() => setTodoNonce((n) => n + 1)}
             onOpenWorkspace={openCaseWorkspace}
