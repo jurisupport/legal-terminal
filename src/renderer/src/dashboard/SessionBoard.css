@@ -448,8 +448,8 @@
 }
 
 .sb-pill-mobile {
-  border-color: rgba(192, 132, 252, 0.4);
-  color: #d8b4fe;
+  border-color: var(--purple-border);
+  color: var(--purple);
 }
 
 .sb-card-case {
