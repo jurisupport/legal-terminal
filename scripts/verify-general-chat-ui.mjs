@@ -141,6 +141,7 @@ function runApp({ root, temp, screenshotDir, provider, mode, remote, restart }) 
       return { ok: true, sessionId: options.id }
     }
     if (channel === 'agent:snapshot') return { ok: true, session: agents.get(args[0]) }
+    if (channel === 'sessions:workLog') return []
     if (channel === 'sessions:transcript') return { sessionId: args[0].sessionId, messages: [{ role: 'user', timestamp: Date.UTC(2025, 2, 3, 4, 5), text: '휴대폰에서 먼저 물어본 질문입니다.' }, { role: 'assistant', text: '이 대화는 컴퓨터에서도 이어갈 수 있습니다.' }] }
     if (['agent:close', 'agent:setModel', 'agent:slashCommand'].includes(channel)) return { ok: true }
     if (channel === 'agent:send') {
@@ -320,34 +321,18 @@ function runApp({ root, temp, screenshotDir, provider, mode, remote, restart }) 
     assert.ok((await evaluate(`${panel}.querySelector('.agent-mode-trigger').textContent`)).includes(selectedMode))
   }
   async function checkRemoteBoard(fromPicker) {
-    const boardSelect = `document.querySelector('select[aria-label="업무 보드 작업 폴더"]')`
-    const setFolder = value => evaluate(`(() => { const select = ${boardSelect}; select.value = ${JSON.stringify(value)}; select.dispatchEvent(new Event('change', { bubbles: true })) })()`)
-    const pickRemote = async () => {
-      await wait(() => evaluate(`[...document.querySelectorAll('.remote-picker button')].some(b => b.textContent.includes('이 폴더로 업무 보드 열기') && !b.disabled)`), 'remote folder picker')
-      assert.equal(await evaluate(`(() => {
-        const button = [...document.querySelectorAll('.remote-picker button')].find(b => b.textContent.includes('이 폴더로 업무 보드 열기'))
-        const box = button.getBoundingClientRect()
-        return button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))
-      })()`), true, 'the visible remote picker receives pointer input above the board')
-      await evaluate(`[...document.querySelectorAll('.remote-picker button')].find(b => b.textContent.includes('이 폴더로 업무 보드 열기')).click()`)
+    await evaluate(`[...document.querySelectorAll('.workspace-todo-header .work-board-links button')].find(b => b.textContent.trim().startsWith('세션 보드')).click()`)
+    await wait(() => evaluate(`document.querySelectorAll('.work-board-window[open] .sb-lane').length === 4`), 'unified session board opens with 4 lanes')
+    assert.equal(calls.some(x => x.channel === 'dialog:pickFolder'), false, 'session board opens without folder picker')
+    if (!fromPicker) {
+      await wait(() => evaluate(`document.querySelectorAll('.work-board-window[open] .sb-card.is-live').length >= 1`), 'live remote general-chat session visible on board')
     }
-    await evaluate(`[...document.querySelectorAll('.workspace-todo-header .work-board-links button')].find(b => b.textContent.trim().startsWith('업무 보드')).click()`)
-    if (fromPicker) await pickRemote()
-    else await wait(() => evaluate(`${boardSelect}?.value === ${JSON.stringify('ssh://phone-host' + remoteCwd)}`), 'remote general chat board')
-    await setFolder('')
-    await pickRemote()
-    await wait(() => evaluate(`${boardSelect}?.value === 'ssh://phone-host/home/lawyer'`), 'selected SSH workspace')
-    await evaluate(`[...document.querySelectorAll('.work-board-window .work-board-links button')].find(b => b.textContent.includes('결과 · 결재')).click()`)
-    await wait(() => evaluate("!!document.querySelector('.wb-page')"), 'approvals')
-    assert.equal(await evaluate(`${boardSelect}.value`), 'ssh://phone-host/home/lawyer', 'global badge does not change hosts')
-    assert.equal(calls.some(x => x.channel === 'dialog:pickFolder'), false, 'remote board selection never opens the local picker')
-    if (fromPicker) {
-      await setFolder(caseDir)
-      await wait(() => evaluate(`${boardSelect}.value === ${JSON.stringify(caseDir)}`), 'deliberate cross-host selection')
-      await setFolder('')
-      await wait(() => calls.some(x => x.channel === 'dialog:pickFolder'), 'local picker for a local board')
-    }
-    await evaluate(`document.querySelector('[aria-label="작업 공간으로 돌아가기"]').click()`)
+    await evaluate(`[...document.querySelectorAll('.work-board-window .sb-view-tabs button')].find(b => b.textContent.trim() === '사건별 보기').click()`)
+    await wait(() => evaluate(`!!document.querySelector('.work-board-window .sb-cases-view')`), 'cases view renders')
+    await evaluate(`[...document.querySelectorAll('.work-board-window .sb-view-tabs button')].find(b => b.textContent.trim() === '상태별 보드').click()`)
+    await wait(() => evaluate(`document.querySelectorAll('.work-board-window[open] .sb-lane').length === 4`), 'back to kanban view')
+    await evaluate(`document.querySelector('.work-board-window [aria-label="작업 공간으로 돌아가기"]').click()`)
+    await wait(() => evaluate(`!document.querySelector('.work-board-window[open]')`), 'session board closes cleanly')
   }
   const checkScope = (agent, profile = phoneProfile, expectedProvider = remote ? 'claude' : provider) => {
     assert.equal(agent.provider, expectedProvider)

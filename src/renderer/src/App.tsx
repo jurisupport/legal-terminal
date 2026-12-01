@@ -17,8 +17,8 @@ import {
 } from 'react'
 import Terminal from './terminal/Terminal'
 import NotificationHistory from './NotificationHistory'
-import { WorkBoard, type WorkBoardView } from './dashboard/WorkBoard'
-import type { BoardTask } from '../../shared/workBoard'
+import SessionBoard from './dashboard/SessionBoard'
+import type { LiveSessionSnapshot, SessionBoardView } from '../../shared/sessionBoard'
 import SettingsShell from './settings/SettingsShell'
 import AppFeedbackHost, { appToast } from './ui/AppFeedback'
 import { THEME_OPTIONS, applyAppTheme, nextQuickTheme, normalizeAppTheme, readCachedTheme, resolveAppTheme } from './theme'
@@ -82,7 +82,6 @@ import MarkdownEditor, {
 import { markdownToPlainText, writeMarkdownClipboard } from './markdownClipboard'
 import FindBar from './search/FindBar'
 import CasesDashboard, { JS_TOKEN_UPDATED_EVENT } from './dashboard/CasesDashboard'
-import WorkLogView from './dashboard/WorkLogView'
 import type { ClaudeAskOptions, ClaudeSelectionSource, SendClaudeOptions } from '../../shared/claudeAsk'
 import SetupChecklist from './welcome/SetupChecklist'
 import ShortcutCheatsheetModal from './command/ShortcutCheatsheetModal'
@@ -301,7 +300,6 @@ const NOTIFICATION_TONES: Record<Exclude<NotificationSound, 'none'>, Notificatio
   ]
 }
 
-interface OpenBoard { workspace: string; view: WorkBoardView; bulkSeed?: string; bulkDepartment?: boolean; bulkTeam?: string; boundCase?: { id: string; label: string } }
 
 const normalizePasteForPty = (text: string): string =>
   text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n/g, '\r')
@@ -4762,134 +4760,33 @@ export default function App(): JSX.Element {
     activeTermTab && activeTermTab.ssh && activeTermTab.profileId
       ? remoteUri(activeTermTab.profileId, activeTermTab.cwd)
       : (activeTermTab?.cwd ?? currentCase?.drafts)
-  const [board, setBoard] = useState<OpenBoard | null>(null)
-  const [boardPicker, setBoardPicker] = useState<{ profile: SshProfile; startPath?: string; view: WorkBoardView } | null>(null)
-  const [{ approvals: boardCounts, reports: unreadReportCounts }, setBoardCounts] = useState<{ approvals: Record<string, number>; reports: Record<string, number> }>({ approvals: {}, reports: {} })
-  const boardDialog = useRef<HTMLDialogElement>(null)
-  const [workLogOpen, setWorkLogOpen] = useState(false)
-  const workLogDialog = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
-    if (workLogOpen) workLogDialog.current?.showModal()
-  }, [workLogOpen])
-  useEffect(() => {
-    const api = window.lt.workBoard
-    if (!api || docOnly) return
-    let active = true
-    let request = 0
-    let timer: number | undefined
-    const refresh = async (): Promise<void> => {
-      const seq = ++request
-      try {
-        const [approvals, reports] = await Promise.all([api.counts(), api.counts('reports')])
-        if (active && seq === request) setBoardCounts({ approvals, reports })
-      } catch { /* Keep the last known count while a board reconnects. */ }
-    }
-    const unsubscribe = api.onChange(() => {
-      if (timer !== undefined) return
-      timer = window.setTimeout(() => { timer = undefined; void refresh() }, 250)
-    })
-    void refresh()
-    return () => { active = false; clearTimeout(timer); unsubscribe() }
-  }, [docOnly])
-  const boardOpen = board !== null
-  useEffect(() => {
-    if (boardOpen) boardDialog.current?.showModal()
-  }, [boardOpen])
-  const boardTermFolder = (term?: TermTab): string | undefined => {
-    if (!term) return undefined
-    const uri = parseRemoteUri(term.cwd)
-    const profileId = term.profileId ?? uri?.profileId
-    if (!profileId && !term.ssh) return term.cwd
-    const path = uri?.path ?? term.cwd
-    if (!path.startsWith('/')) return undefined
-    const matches = sshProfiles.filter(p =>
-      (!profileId || p.id === profileId) &&
-      (!term.ssh || (workspaceHostKey(p) === workspaceHostKey(term.ssh) && p.identityFile === term.ssh.identityFile))
-    )
-    return matches.length === 1 ? remoteUri(matches[0].id, path) : undefined
-  }
   const sessionCaseSource = currentCaseSessionSource(currentCase, sshProfiles)
-  const boardSource = activeTermTab ?? sessionCaseSource
-  const boardSourceFolder = boardTermFolder(boardSource)
-  const selectBoard = (workspace: string, view: WorkBoardView, source = boardSource, bulkSeed?: string, bulkDepartment?: boolean, bulkTeam?: string): void => {
-    const boundCase = workspace === board?.workspace ? board.boundCase
-      : source?.jsId && resolveAgentContextKind(source) === 'case' && workspace === boardTermFolder(source)
-        ? { id: source.jsId, label: [source.caseNumber, source.caseName].filter(Boolean).join(' · ') || source.jsId }
-        : undefined
-    setWorkLogOpen(false)
-    setBoard({ workspace, view, bulkSeed, bulkDepartment, bulkTeam, boundCase })
+  const [sessionBoardView, setSessionBoardView] = useState<SessionBoardView | null>(null)
+  const boardDialog = useRef<HTMLDialogElement>(null)
+  const boardOpen = sessionBoardView !== null
+  useEffect(() => {
+    const dialog = boardDialog.current
+    if (!dialog) return
+    if (boardOpen) {
+      if (!dialog.open) dialog.showModal()
+    } else if (dialog.open) {
+      dialog.close()
+    }
+  }, [boardOpen])
+  const openSessionBoard = (view: SessionBoardView = 'kanban'): void => {
+    setSessionBoardView(view)
   }
-  const pickBoardFolder = async (view: WorkBoardView, profileId?: string, startPath?: string): Promise<void> => {
-    if (profileId) {
-      const profile = sshProfiles.find(p => p.id === profileId)
-      if (profile) setBoardPicker({ profile, view, startPath })
-      else await window.lt.dialog.alert('업무 보드의 SSH 연결을 설정에서 확인해 주세요.')
+  const focusSessionFromBoard = (tabId: string): void => {
+    setSessionBoardView(null)
+    const tab = termTabsRef.current.find((t) => t.id === tabId)
+    if (!tab) return
+    const targetCase = tab.caseTabId ? caseTabsRef.current.find((c) => c.id === tab.caseTabId) : undefined
+    if (targetCase) {
+      openCaseTab(targetCase, { side: termSide(tab), key: termKeyOf(tab.id) })
       return
     }
-    const picked = await window.lt.dialog.pickFolder({ title: '업무 보드 작업 폴더 선택', defaultPath: startPath || draftsRoot })
-    if (picked) selectBoard(picked.path, view)
-  }
-  const openBoard = async (view: WorkBoardView, term?: TermTab, bulkSeed?: string, bulkDepartment?: boolean): Promise<void> => {
-    const source = term ?? boardSource
-    const folder = term ? boardTermFolder(term) : board?.workspace || boardSourceFolder
-    if (source && !folder) {
-      await window.lt.dialog.alert('이 업무 폴더의 SSH 연결을 확인할 수 없습니다. 설정에서 프로필을 확인해 주세요.')
-      return
-    }
-    const profileId = folder ? parseRemoteUri(folder)?.profileId : caseOpenProfileId(caseOpenTarget)
-    const profile = sshProfiles.find(p => p.id === profileId)
-    const known = Object.keys(boardCounts).filter(path => parseRemoteUri(path)?.profileId === profileId)
-    const defaultRoot = profileId && profile?.draftsRoot?.startsWith('/') ? remoteUri(profileId, profile.draftsRoot) : undefined
-    let target = folder || (profileId ? defaultRoot : draftsRoot)
-    const counts = view === 'reports' ? unreadReportCounts : view === 'approvals' ? boardCounts : undefined
-    if (!board && counts && !term && !counts[target ?? '']) target = known.find(path => counts[path] > 0) ?? target
-    target ||= known[0]
-    if (target) selectBoard(target, view, source, bulkSeed, bulkDepartment)
-    else await pickBoardFolder(view, profileId)
-  }
-  const continueBoardTaskInChat = (task: BoardTask, reportText: string): void => {
-    const targetWorkspace = board?.workspace
-    setBoard(null)
-    setWorkLogOpen(false)
-    const lines = [
-      `업무 보드에서 진행하던 아래 작업을 이어서 처리해 주세요.`,
-      ``,
-      `- 제목: ${task.title}`,
-      task.skills?.length ? `- 적용 스킬: ${task.skills.join(', ')}` : '',
-      `- 지시 내용:`,
-      task.body,
-      reportText.trim() ? `\n- 이전 진행/중단 내용:\n${reportText.trim().slice(0, 1800)}` : ''
-    ].filter((line, idx) => line || idx === 1)
-    const draftText = lines.join('\n')
-    let targetTab = targetWorkspace
-      ? termTabsRef.current.find((t) => isAgentTab(t) && boardTermFolder(t) === targetWorkspace)
-      : undefined
-    if (!targetTab && targetWorkspace) {
-      const remote = parseRemoteUri(targetWorkspace)
-      if (remote) {
-        const profile = sshProfiles.find((p) => p.id === remote.profileId)
-        if (profile) {
-          targetTab = createRemoteCase(profile, remote.path, fileNameFromPath(remote.path) || profile.label, { contextKind: 'folder' }, undefined, 'right', 'agent')
-        }
-      } else {
-        targetTab = createCase(targetWorkspace, fileNameFromPath(targetWorkspace) || '업무')
-      }
-    }
-    if (!targetTab) {
-      openGeneralChat()
-      targetTab = termTabsRef.current.find((t) => t.id === activeTerm && isAgentTab(t)) ?? termTabsRef.current.find((t) => isAgentTab(t))
-    } else {
-      selectTerm(targetTab.id)
-      setMode('explorer')
-    }
-    if (targetTab) {
-      const tabId = targetTab.id
-      setAgentDrafts((current) => ({
-        ...current,
-        [tabId]: { input: draftText, attachments: [], sendImmediately: false }
-      }))
-      setTermFocusNonce((current) => bumpFocusNonce(current, tabId))
-    }
+    if (termSide(tab) === 'left') setMode('explorer')
+    focusTermTabForPrompt(tab)
   }
   const activeRecordsFolder = activeTermTab?.recordsFolder ?? currentCase?.records
   const activeSuggestedRecords = activeTermTab?.suggestedRecords ?? currentCase?.suggestedRecords
@@ -7330,8 +7227,9 @@ export default function App(): JSX.Element {
     const caseInfo = [todo.court, todo.caseNumber, todo.caseName, todo.client].filter(Boolean).join(' · ')
     const recentProgress = todo.progress?.at(-1)?.text
     const lines = [
-      todo.title,
-      '',
+      `아래 할일을 처리해 주세요.`,
+      ``,
+      `- 할일: ${todo.title}`,
       caseInfo ? `- 사건: ${caseInfo}` : '',
       todo.dueDate ? `- 기한: ${kstDateKey(todo.dueDate) || todo.dueDate}` : '',
       todo.waitingFor ? `- 대기 사항: ${todo.waitingFor}` : '',
@@ -7339,19 +7237,49 @@ export default function App(): JSX.Element {
       recentProgress ? `- 최근 진행 기록: ${recentProgress}` : ''
     ].filter((line, i) => line || i === 1)
     const seedText = lines.join('\n').trim()
-    const matchedCaseTab = todo.caseId
-      ? caseTabsRef.current.find((tab) => tab.meta?.jsId === todo.caseId)
-      : undefined
-    const matchedWorkspace = matchedCaseTab
-      ? matchedCaseTab.ssh && matchedCaseTab.profileId && matchedCaseTab.remotePath
-        ? remoteUri(matchedCaseTab.profileId, matchedCaseTab.remotePath)
-        : matchedCaseTab.drafts
-      : undefined
-    if (matchedWorkspace) {
-      selectBoard(matchedWorkspace, 'bulk', boardSource, seedText, true)
-    } else {
-      void openBoard('bulk', undefined, seedText, true)
+    const seedIntoTab = (tab?: TermTab): void => {
+      if (!tab) return
+      setAgentDrafts((current) => ({
+        ...current,
+        [tab.id]: { input: seedText, attachments: [], sendImmediately: false }
+      }))
+      focusTermTabForPrompt(tab)
     }
+    const existingCaseTab = todo.caseId
+      ? termTabsRef.current.find((t) => isAgentTab(t) && t.jsId === todo.caseId)
+      : undefined
+    if (existingCaseTab) {
+      const targetCase = existingCaseTab.caseTabId
+        ? caseTabsRef.current.find((c) => c.id === existingCaseTab.caseTabId)
+        : undefined
+      if (targetCase) openCaseTab(targetCase, { side: termSide(existingCaseTab), key: termKeyOf(existingCaseTab.id) })
+      else setMode('explorer')
+      seedIntoTab(existingCaseTab)
+      return
+    }
+    if (todo.caseId) {
+      void openTaskWorkspace(todo).then((opened) => {
+        if (!opened) return
+        const { tab } = opened
+        const source = currentCaseFromCaseTab(tab)
+        let agent = termTabsRef.current.find((term) => isAgentTab(term) && term.jsId === todo.caseId && caseIdForTerm(term) === tab.id)
+        if (!agent) {
+          if (source.ssh && source.profileId && source.remotePath) {
+            const profile = sshProfiles.find((item) => item.id === source.profileId)
+            if (profile) agent = createRemoteCase(profile, source.remotePath, source.name, source.meta, source.records, 'right')
+          } else {
+            agent = createCase(source.drafts, source.name, source.records, undefined, source.meta, 'right')
+          }
+        }
+        seedIntoTab(agent)
+      })
+      return
+    }
+    openGeneralChat()
+    window.setTimeout(() => {
+      const general = termTabsRef.current.find((t) => isAgentTab(t) && t.contextKind === 'global')
+      seedIntoTab(general)
+    }, 60)
   }
   const selectedWorkspaceTask = todoSnapshot.todos?.find((todo) => todo.id ===
     caseUi.state?.ui.selectedTaskByCase[currentCase?.meta?.jsId ?? ''] &&
@@ -8798,10 +8726,7 @@ export default function App(): JSX.Element {
           primaryShortcut={primaryShortcut}
           onStartGeneralChat={openGeneralChat}
           onOpenNewCase={openNewCaseLauncher}
-          onOpenBoard={() => {
-            setWorkLogOpen(false)
-            void openBoard('board')
-          }}
+          onOpenBoard={() => openSessionBoard('kanban')}
           onOpenCommandPalette={() => setSlashCommandsOpen(true)}
           onOpenShortcuts={() => setShortcutsOpen(true)}
         />
@@ -9234,7 +9159,6 @@ export default function App(): JSX.Element {
                 caseContext={agentCaseContextForTerm(t)}
                 workspaceContext={agentWorkspaceContextForTerm(t, contextAppVersion)}
                 onTasksChanged={() => setTodoNonce((value) => value + 1)}
-                onBulkInstructions={(text, department) => void openBoard('bulk', t, text, department)}
                 visible={t.id === activeTerm}
                 focusNonce={termFocusNonce[t.id] ?? 0}
                 initialDraft={agentDrafts[t.id]}
@@ -9310,10 +9234,7 @@ export default function App(): JSX.Element {
             onResumePath={(sessionId, cwd, title, profileId, newTab, originDevice) =>
               void resumePathSession(sessionId, cwd, title, profileId, newTab, originDevice)
             }
-            onOpenWorkLog={() => {
-              setBoard(null)
-              setWorkLogOpen(true)
-            }}
+            onOpenWorkLog={() => openSessionBoard('timeline')}
             onChanged={() => setJsNonce((n) => n + 1)}
           />
         </div>
@@ -9661,7 +9582,6 @@ export default function App(): JSX.Element {
                   caseContext={agentCaseContextForTerm(t)}
                 workspaceContext={agentWorkspaceContextForTerm(t, contextAppVersion)}
                 onTasksChanged={() => setTodoNonce((value) => value + 1)}
-                onBulkInstructions={(text, department) => void openBoard('bulk', t, text, department)}
                   visible={t.id === visibleTermId}
                   focusNonce={termFocusNonce[t.id] ?? 0}
                   initialDraft={agentDrafts[t.id]}
@@ -9860,8 +9780,7 @@ export default function App(): JSX.Element {
   } as React.CSSProperties
   type LayoutPresetId = 'drafting' | 'records' | 'ai'
   const applyLayoutPreset = (preset: LayoutPresetId): void => {
-    setBoard(null)
-    setWorkLogOpen(false)
+    setSessionBoardView(null)
     if (preset === 'drafting') {
       setMode('explorer')
       setExplorerVisible(false)
@@ -9925,43 +9844,17 @@ export default function App(): JSX.Element {
           })),
           {
             id: 'work-board',
-            label: '업무 보드 열기',
-            detail: '스킬 기반 업무 지시, 진행 현황, 결과·결재 확인',
-            keywords: '업무 보드 board office 스킬 결재 보고서',
-            run: () => {
-              setWorkLogOpen(false)
-              void openBoard('board')
-            }
+            label: '세션 보드 열기',
+            detail: '실시간 열린 세션과 최근 모든 세션 작업을 한눈에 총괄',
+            keywords: '세션 보드 업무 보드 board office sessions 현황',
+            run: () => openSessionBoard('kanban')
           },
           {
             id: 'work-log',
-            label: '활동 기록 (작업일지) 열기',
-            detail: '날짜·사건별 업무 보드 및 AI 대화 기록 확인',
-            keywords: '활동 기록 작업일지 일지 log',
-            run: () => {
-              setBoard(null)
-              setWorkLogOpen(true)
-            }
-          },
-          {
-            id: 'work-board-results',
-            label: '결과 · 결재함 열기',
-            detail: '완료 보고서, 결재 대기, 일일 보고 확인',
-            keywords: '결과 결재 승인 보고서 일일보고 approval report daily',
-            run: () => {
-              setWorkLogOpen(false)
-              void openBoard(approvalCount > 0 ? 'approvals' : 'reports')
-            }
-          },
-          {
-            id: 'work-board-routines',
-            label: '정기 업무 열기',
-            detail: '정해진 시각에 자동 실행되는 정기 업무 설정',
-            keywords: '정기 업무 루틴 스케줄 routine schedule',
-            run: () => {
-              setWorkLogOpen(false)
-              void openBoard('routines')
-            }
+            label: '세션 보드: 날짜별 기록 열기',
+            detail: '날짜·사건별 전체 AI 세션 작업 기록 확인',
+            keywords: '활동 기록 작업일지 일지 log timeline',
+            run: () => openSessionBoard('timeline')
           },
           {
             id: 'preset-drafting',
@@ -10156,109 +10049,108 @@ export default function App(): JSX.Element {
     </>
   )
 
-  const inboxBadge = (counts: Record<string, number>) => board ? counts[board.workspace] ?? 0 : Object.values(counts).reduce((sum, count) => sum + count, 0)
-  const approvalCount = inboxBadge(boardCounts)
-  const unreadReports = inboxBadge(unreadReportCounts)
-  const officeBadgeCount = approvalCount + unreadReports
-  const boardNavigation = (
-    <nav className="work-board-links" aria-label="업무 보드 메뉴">
-      <button type="button" aria-pressed={board?.view === 'board' || board?.view === 'bulk'} disabled={!workspaceSettingsReady} onClick={() => { void openBoard('board') }}>보드</button>
-      <button type="button" aria-pressed={workLogOpen} onClick={() => { setBoard(null); setWorkLogOpen(true) }}>활동 기록</button>
-      <button
-        type="button"
-        aria-pressed={board?.view === 'reports' || board?.view === 'approvals' || board?.view === 'daily'}
-        disabled={!workspaceSettingsReady}
-        onClick={() => { void openBoard(approvalCount > 0 ? 'approvals' : 'reports') }}
-      >
-        결과 · 결재{officeBadgeCount > 0 && <> <span aria-label={`확인할 결과 및 결재 ${officeBadgeCount}건`}>{officeBadgeCount}</span></>}
-      </button>
-      <button type="button" aria-pressed={board?.view === 'routines'} disabled={!workspaceSettingsReady} onClick={() => { void openBoard('routines') }}>정기 업무</button>
-    </nav>
-  )
-  // 메인 작업공간 상단 헤더는 통합 진입점 '업무 보드' 하나만 슬림하게 표시한다.
+  const liveBoardSessions: LiveSessionSnapshot[] = useMemo(() => {
+    return termTabs.map((t) => {
+      const matchedCase = t.caseTabId ? caseTabs.find((c) => c.id === t.caseTabId) : undefined
+      const uri = parseRemoteUri(t.cwd)
+      const profileId = t.profileId ?? uri?.profileId
+      const sshProfile = profileId ? sshProfiles.find((p) => p.id === profileId) : undefined
+      return {
+        tabId: t.id,
+        sessionId: t.resumeSessionId,
+        title: t.title,
+        sessionTitle: t.sessionTitle,
+        kind: isAgentTab(t) ? 'agent' : 'terminal',
+        provider: isAgentTab(t) ? (t.agentProvider ?? t.autoAgent ?? 'claude') : undefined,
+        cwd: uri?.path ?? t.cwd,
+        caseNumber: t.caseNumber ?? matchedCase?.meta?.caseNumber ?? undefined,
+        caseName: t.caseName ?? matchedCase?.meta?.caseName ?? undefined,
+        folderName: matchedCase?.name,
+        profileId,
+        sshLabel: t.sshLabel ?? sshProfile?.label,
+        originDevice: t.originDevice,
+        contextKind: t.contextKind,
+        status: termStatus.get(t.id) ?? 'idle',
+        attention: termAttention.has(t.id),
+        createdAt: t.createdAt
+      }
+    })
+  }, [termTabs, caseTabs, sshProfiles, termStatus, termAttention])
+
+  const boardRunningCount = liveBoardSessions.filter((s) => s.status === 'working').length
+  const boardAttentionCount = liveBoardSessions.filter((s) => s.status === 'question' || s.status === 'error').length
+  const boardBadgeCount = boardRunningCount + boardAttentionCount
+
+  // 메인 작업공간 상단 헤더 진입점: 모든 세션을 총괄하는 '세션 보드'
   const workspaceBoardLinks = (
-    <nav className="work-board-links" aria-label="업무 보드">
+    <nav className="work-board-links" aria-label="세션 보드">
       <button
         type="button"
-        aria-pressed={Boolean(board || workLogOpen)}
-        disabled={!workspaceSettingsReady}
-        title={officeBadgeCount > 0 ? `업무 보드 · 결재 ${approvalCount}건 · 미확인 보고서 ${unreadReports}건` : '업무 보드 · 활동 기록 · 결과/결재 · 정기 업무'}
-        onClick={() => { setWorkLogOpen(false); void openBoard('board') }}
+        aria-pressed={boardOpen}
+        title={
+          boardBadgeCount > 0
+            ? `세션 보드 · 진행 중 ${boardRunningCount}건 · 확인 필요 ${boardAttentionCount}건`
+            : `세션 보드 · 열린 세션 ${liveBoardSessions.length}건`
+        }
+        onClick={() => openSessionBoard('kanban')}
       >
-        업무 보드{officeBadgeCount > 0 && <> <span>{officeBadgeCount}</span></>}
+        세션 보드
+        {boardAttentionCount > 0 && <span aria-label={`확인 필요 ${boardAttentionCount}건`}>{boardAttentionCount}</span>}
+        {boardAttentionCount === 0 && boardRunningCount > 0 && (
+          <span className="work-board-unread" aria-label={`진행 중 ${boardRunningCount}건`}>
+            {boardRunningCount}
+          </span>
+        )}
       </button>
     </nav>
   )
-  const boardPanel = <>
-    {workLogOpen && (
-    <dialog ref={workLogDialog} className="work-log-window" aria-label="활동 기록" onCancel={event => { if (event.target === event.currentTarget) setWorkLogOpen(false) }}>
-      <header>
-        <b>legal-terminal</b>
-        <button type="button" onClick={() => setWorkLogOpen(false)} aria-label="작업 공간으로 돌아가기">작업 공간</button>
-        {boardNavigation}
-      </header>
-      <WorkLogView full sshProfiles={sshProfiles}
-        onResume={(e, options) => {
-          if (!e.cwd) return
-          setWorkLogOpen(false)
-          void resumePathSession(e.sessionId, e.cwd, e.title, e.profileId, options?.newTab, e.originDevice)
-        }}
-        onOpenFile={(path, e) => {
-          const target = e.profileId ? remoteUri(e.profileId, path) : path
-          void window.lt.app.newWindow({ docOnly: true, tabs: [{ kind: 'doc', path: target, title: fileNameFromPath(path) }] })
-        }}
-        onOpenBoard={workspace => selectBoard(workspace, 'board')}
-        onHandoff={(e, text) => {
-          if (!e.cwd) return
-          selectBoard(e.profileId ? remoteUri(e.profileId, e.cwd) : e.cwd, 'bulk', boardSource, text, true)
-        }}
-      />
-    </dialog>)}
-    {board && (
-    <dialog ref={boardDialog} className="work-board-window" aria-label="업무 보드" onCancel={event => { if (event.target === event.currentTarget) setBoard(null) }}>
-      <header>
-        <b>legal-terminal</b>
-        <button type="button" onClick={() => setBoard(null)} aria-label="작업 공간으로 돌아가기">작업 공간</button>
-        {boardNavigation}
-        <span id="work-board-actions" />
-        <label>
-          작업 폴더
-          <select aria-label="업무 보드 작업 폴더" title={board.workspace} value={board.workspace} onChange={async event => {
-            const value = event.currentTarget.value
-            if (value) selectBoard(value, board.view)
-            else {
-              const remote = parseRemoteUri(board.workspace)
-              await pickBoardFolder(board.view, remote?.profileId, remote?.path ?? board.workspace)
-            }
-          }}>
-            {[...new Set([board.workspace, boardSourceFolder, ...Object.keys(boardCounts)])].filter((path): path is string => !!path).map(path =>
-              <option key={path} value={path}>{fileNameFromPath(path) || path}{unreadReportCounts[path] ? ` (미확인 보고서 ${unreadReportCounts[path]})` : ''}{boardCounts[path] ? ` (결재 ${boardCounts[path]})` : ''} · {path}</option>
-            )}
-            <option value="">다른 폴더 선택…</option>
-          </select>
-        </label>
-      </header>
-      <WorkBoard key={board.workspace} {...board}
-        onView={view => setBoard({ ...board, view, bulkSeed: undefined, bulkDepartment: undefined, bulkTeam: undefined })}
-        onOpenFile={path => window.lt.app.newWindow({ docOnly: true, tabs: [{ kind: 'doc', path, title: fileNameFromPath(path) }] })}
-        onContinueInChat={continueBoardTaskInChat}
-      />
-    </dialog>)}
-    {boardPicker && <dialog aria-label="원격 업무 보드 폴더 선택"
-      ref={el => { if (el && !el.open) el.showModal() }} onCancel={() => setBoardPicker(null)}>
-      <RemoteFolderPicker profile={boardPicker.profile} startPath={boardPicker.startPath}
-        title="업무 보드 작업 폴더 선택" confirmLabel="이 폴더로 업무 보드 열기"
-        onCancel={() => setBoardPicker(null)}
-        onPick={path => {
-          if (!path.startsWith('/')) {
-            void window.lt.dialog.alert('원격 폴더의 전체 경로를 선택하세요.')
-            return
-          }
-          selectBoard(remoteUri(boardPicker.profile.id, path), boardPicker.view)
-          setBoardPicker(null)
-        }} />
-    </dialog>}
-  </>
+
+  const boardPanel = (
+    <>
+      {sessionBoardView && (
+        <dialog
+          ref={boardDialog}
+          className="work-board-window"
+          aria-label="세션 보드"
+          onCancel={(event) => {
+            if (event.target !== event.currentTarget) return
+            event.preventDefault()
+            setSessionBoardView(null)
+          }}
+        >
+          <SessionBoard
+            initialView={sessionBoardView}
+            liveSessions={liveBoardSessions}
+            sshProfiles={sshProfiles}
+            onClose={() => setSessionBoardView(null)}
+            onFocusSession={focusSessionFromBoard}
+            onCloseSession={(tabId) => void closeTermWithConfirm(tabId)}
+            onResumeSession={(item, options) => {
+              if (!item.cwd || !item.sessionId) return
+              setSessionBoardView(null)
+              void resumePathSession(item.sessionId, item.cwd, item.title, item.profileId, options?.newTab, item.originDevice)
+            }}
+            onOpenFile={(path, profileId) => {
+              const target = profileId ? remoteUri(profileId, path) : path
+              void window.lt.app.newWindow({ docOnly: true, tabs: [{ kind: 'doc', path: target, title: fileNameFromPath(path) }] })
+            }}
+            onStartGeneralChat={() => {
+              setSessionBoardView(null)
+              openGeneralChat()
+            }}
+            onOpenCase={(c) => {
+              setSessionBoardView(null)
+              void openCaseDefault(c)
+            }}
+            onOpenFolder={() => {
+              setSessionBoardView(null)
+              void addCase()
+            }}
+          />
+        </dialog>
+      )}
+    </>
+  )
 
   // 탭을 창 밖으로 찢어낸 '문서 전용 창': 터미널·탐색기·액티비티바 없이 문서만.
   if (docOnly) {
@@ -10452,17 +10344,20 @@ export default function App(): JSX.Element {
           <div className="activity-divider" role="separator" />
 
           <button
-            className={`activity-item ${board || workLogOpen ? 'active' : ''}`}
-            title={officeBadgeCount > 0 ? `업무 보드 (결재 ${approvalCount} · 보고서 ${unreadReports})` : '업무 보드 · 활동 기록 · 결과/결재 · 정기 업무'}
-            aria-label="업무 보드"
-            aria-pressed={Boolean(board || workLogOpen)}
-            disabled={!workspaceSettingsReady}
-            onClick={() => { setWorkLogOpen(false); void openBoard('board') }}
+            className={`activity-item ${boardOpen ? 'active' : ''}`}
+            title={
+              boardBadgeCount > 0
+                ? `세션 보드 (진행 ${boardRunningCount} · 확인 ${boardAttentionCount})`
+                : `세션 보드 · 열린 세션 ${liveBoardSessions.length}건`
+            }
+            aria-label="세션 보드"
+            aria-pressed={boardOpen}
+            onClick={() => openSessionBoard('kanban')}
           >
             <IconBoard size={20} />
             <span className="activity-label" aria-hidden="true">보드</span>
-            {officeBadgeCount > 0 && (
-              <span className="activity-badge">{officeBadgeCount}</span>
+            {boardBadgeCount > 0 && (
+              <span className="activity-badge">{boardBadgeCount}</span>
             )}
           </button>
         </div>
@@ -12840,9 +12735,9 @@ function Welcome({
           <span className="welcome-quickstart-icon" aria-hidden="true">
             <IconBoard size={18} />
           </span>
-          <span className="welcome-quickstart-title">3. 업무 보드 · 스킬 활용</span>
+          <span className="welcome-quickstart-title">3. 세션 보드 · 전체 작업 총괄</span>
           <span className="welcome-quickstart-desc">
-            설치된 법률 스킬을 골라 보고서·정기 업무를 맡기고 활동 기록을 한곳에서 확인하세요.
+            열려 있는 실시간 세션과 로컬·원격·모바일 최근 작업을 한눈에 보고 바로 이동하거나 이어서 작업하세요.
           </span>
         </button>
       </div>

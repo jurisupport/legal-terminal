@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { spawn } from 'node:child_process'
+import { build } from 'esbuild'
+
+const root = process.cwd()
+const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'lt-session-board-ui-'))
+const shotDir = path.join(root, '.omx', 'screenshots')
+await fs.mkdir(shotDir, { recursive: true })
+const kanbanShot = path.join(shotDir, 'session-board-kanban.png')
+const casesShot = path.join(shotDir, 'session-board-cases.png')
+
+const stylesCss = await fs.readFile(path.join(root, 'src/renderer/src/styles.css'), 'utf8')
+await fs.writeFile(path.join(temp, 'app.css'), stylesCss)
+
+const source = `
+import React, { useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import SessionBoard from './src/renderer/src/dashboard/SessionBoard.tsx'
+
+const now = Date.now()
+const hour = 3600000
+const liveSessions = [
+  {
+    tabId: 'tab-run',
+    sessionId: 'sess-run',
+    title: '손해배상 준비서면',
+    sessionTitle: '원고 주장 반박 준비서면 작성',
+    kind: 'agent',
+    provider: 'claude',
+    cwd: '/cases/2026가단12345',
+    caseNumber: '2026가단12345',
+    caseName: '손해배상',
+    status: 'working',
+    attention: false,
+    createdAt: now - 12 * 60000
+  },
+  {
+    tabId: 'tab-q',
+    sessionId: 'sess-q',
+    title: '임대차 보증금 쟁점',
+    sessionTitle: '보증금 반환 범위 및 지연손해금 기산일 확인',
+    kind: 'agent',
+    provider: 'codex',
+    cwd: '/cases/2026가합55012',
+    caseNumber: '2026가합55012',
+    caseName: '임대차보증금',
+    profileId: 'office',
+    sshLabel: '사무실 맥미니',
+    status: 'question',
+    attention: true,
+    createdAt: now - 25 * 60000
+  },
+  {
+    tabId: 'tab-idle',
+    title: '일반 질문',
+    kind: 'agent',
+    provider: 'claude',
+    cwd: '/tmp/general-chat',
+    contextKind: 'global',
+    status: 'idle',
+    attention: false,
+    createdAt: now - 40 * 60000
+  }
+]
+
+const workLogDays = [
+  {
+    date: new Date(now).toISOString().slice(0, 10),
+    epoch: now - hour,
+    items: [
+      {
+        sessionId: 'sess-run',
+        cwd: '/cases/2026가단12345',
+        caseNumber: '2026가단12345',
+        caseName: '손해배상',
+        title: '원고 주장 반박 준비서면 작성',
+        workSummary: '갑호증 1~7호 대조 후 과실상계 항변 초안 작성 중',
+        count: 5,
+        lastTs: now - 2 * 60000,
+        status: 'running',
+        files: [{ path: '/cases/2026가단12345/준비서면_초안.md', kind: 'write' }],
+        costUsd: 0.48
+      },
+      {
+        sessionId: 'sess-unfinished',
+        cwd: '/cases/2026가단12345',
+        caseNumber: '2026가단12345',
+        caseName: '손해배상',
+        title: '증거설명서 정리',
+        firstText: '갑 제1호증부터 제12호증까지 입증취지 표 만들어줘',
+        count: 2,
+        lastTs: now - 3 * hour,
+        status: 'unfinished',
+        statusReason: '중지됨',
+        files: [],
+        costUsd: 0.14
+      },
+      {
+        sessionId: 'sess-done-1',
+        cwd: '/cases/2026나7788',
+        caseNumber: '2026나7788',
+        caseName: '대여금 항소심',
+        originDevice: 'android',
+        title: '항소이유서 핵심 판례 조사',
+        workSummary: '대법원 2021다245678 등 소멸시효 중단 관련 판례 4건 정리 완료',
+        count: 6,
+        lastTs: now - 5 * hour,
+        status: 'done',
+        files: [
+          { path: '/cases/2026나7788/판례요약.md', kind: 'write' },
+          { path: '/cases/2026나7788/항소이유서.md', kind: 'edit' }
+        ],
+        costUsd: 0.62
+      }
+    ]
+  }
+]
+
+window.events = []
+window.lt = {
+  sessions: {
+    workLog: async () => workLogDays,
+    transcript: async (sessionId) => ({
+      sessionId,
+      messages: [
+        { id: 'm1', role: 'user', text: '핵심 판례와 입증취지를 정리해 주세요.' },
+        { id: 'm2', role: 'assistant', text: '요청하신 대법원 판례 4건과 증거 대조표를 정리했습니다.' }
+      ]
+    })
+  },
+  js: {
+    listCases: async () => ({
+      ok: true,
+      cases: [{ id: 'c1', caseNumber: '2026가단12345', caseName: '손해배상', court: '서울중앙지방법원', parties: [] }]
+    })
+  }
+}
+
+function App() {
+  const [closed, setClosed] = useState(false)
+  if (closed) return <div className="closed-marker">closed</div>
+  return (
+    <div style={{ height: '100vh', width: '100vw' }}>
+      <SessionBoard
+        liveSessions={liveSessions}
+        sshProfiles={[{ id: 'office', label: '사무실 맥미니', host: '10.0.0.2', port: 22, user: 'lawyer' }]}
+        onClose={() => { window.events.push(['close']); setClosed(true) }}
+        onFocusSession={(tabId) => window.events.push(['focus', tabId])}
+        onCloseSession={(tabId) => window.events.push(['closeTab', tabId])}
+        onResumeSession={(item, opts) => window.events.push(['resume', item.sessionId, !!opts?.newTab])}
+        onOpenFile={(file, profileId) => window.events.push(['openFile', file, profileId || ''])}
+        onStartGeneralChat={() => window.events.push(['generalChat'])}
+        onOpenCase={(c) => window.events.push(['openCase', c.id])}
+        onOpenFolder={() => window.events.push(['openFolder'])}
+      />
+    </div>
+  )
+}
+
+createRoot(document.getElementById('root')).render(<App />)
+
+window.uiCheck = async () => {
+  const wait = async (fn, msg) => {
+    for (let i = 0; i < 100; i++) {
+      if (fn()) return
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    throw new Error('Timeout: ' + msg)
+  }
+  const check = (cond, msg) => { if (!cond) throw new Error(msg) }
+  await wait(() => document.querySelectorAll('.sb-card').length === 5, '5 unified cards (3 live + 2 past, sess-run deduplicated)')
+  check(document.querySelectorAll('.sb-lane').length === 4, '4 status lanes')
+  check(document.querySelectorAll('.sb-lane-running .sb-card').length === 1, '1 running card')
+  check(document.querySelectorAll('.sb-lane-attention .sb-card').length === 2, '2 attention cards (question + unfinished)')
+  check(document.querySelectorAll('.sb-lane-open .sb-card').length === 1, '1 open idle card')
+  check(document.querySelectorAll('.sb-lane-done .sb-card').length === 1, '1 done card')
+
+  // Open detail modal on done card and inspect transcript + file click
+  document.querySelector('.sb-lane-done .sb-card').click()
+  await wait(() => document.querySelector('.sb-dialog[open]')?.textContent.includes('요청하신 대법원 판례'), 'transcript preview rendered')
+  document.querySelector('.sb-dialog .sb-file-chip').click()
+  check(window.events.at(-1)[0] === 'openFile', 'file chip opens file')
+  document.querySelector('.sb-dialog .sb-dialog-head button').click()
+  await wait(() => !document.querySelector('.sb-dialog[open]'), 'detail modal closed')
+
+  // Direct 1-click jump from running live card
+  document.querySelector('.sb-lane-running .sb-card-jump').click()
+  check(window.events.some((e) => e[0] === 'focus' && e[1] === 'tab-run'), 'live card jump focuses tab')
+
+  return { ok: true, cards: document.querySelectorAll('.sb-card').length }
+}
+`
+
+await build({
+  stdin: { contents: source, resolveDir: root, loader: 'tsx' },
+  bundle: true,
+  outfile: path.join(temp, 'ui.js'),
+  platform: 'browser',
+  jsx: 'automatic'
+})
+await fs.writeFile(
+  path.join(temp, 'index.html'),
+  '<html><head><meta charset="utf-8"><link rel="stylesheet" href="app.css"><link rel="stylesheet" href="ui.css"></head><body><div id="root"></div><script src="ui.js"></script></body></html>'
+)
+await fs.writeFile(
+  path.join(temp, 'main.cjs'),
+  `const { app, BrowserWindow } = require('electron')
+const fs = require('fs')
+app.whenReady().then(async () => {
+  const w = new BrowserWindow({ width: 1360, height: 860, show: false, webPreferences: { contextIsolation: true, nodeIntegration: false } })
+  try {
+    await w.loadFile(${JSON.stringify(path.join(temp, 'index.html'))})
+    for (let i = 0; i < 100; i++) {
+      if (await w.webContents.executeJavaScript('typeof window.uiCheck === "function"')) break
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    await w.webContents.executeJavaScript('new Promise(r => setTimeout(r, 120))')
+    fs.writeFileSync(${JSON.stringify(kanbanShot)}, (await w.webContents.capturePage()).toPNG())
+    await w.webContents.executeJavaScript('[...document.querySelectorAll(".sb-view-tabs button")].find(b => b.textContent.trim() === "사건별 보기").click()')
+    await w.webContents.executeJavaScript('new Promise(r => setTimeout(r, 120))')
+    fs.writeFileSync(${JSON.stringify(casesShot)}, (await w.webContents.capturePage()).toPNG())
+    await w.webContents.executeJavaScript('[...document.querySelectorAll(".sb-view-tabs button")].find(b => b.textContent.trim() === "상태별 보드").click()')
+    await w.webContents.executeJavaScript('new Promise(r => setTimeout(r, 80))')
+    const res = await w.webContents.executeJavaScript('window.uiCheck()')
+    console.log('SESSION_BOARD_UI_RESULT ' + JSON.stringify(res))
+    app.exit(0)
+  } catch (err) {
+    console.error(err)
+    app.exit(1)
+  }
+})`
+)
+
+const electron =
+  process.platform === 'darwin'
+    ? path.join(root, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron')
+    : path.join(root, 'node_modules/electron/dist/electron')
+const env = { ...process.env }
+delete env.ELECTRON_RUN_AS_NODE
+
+try {
+  const result = await new Promise((resolve, reject) => {
+    const child = spawn(electron, [path.join(temp, 'main.cjs'), `--user-data-dir=${path.join(temp, 'profile')}`], { env })
+    let output = ''
+    child.stdout.on('data', (d) => (output += d))
+    child.stderr.on('data', (d) => (output += d))
+    child.on('error', reject)
+    child.on('exit', (code) => resolve({ code, output }))
+    setTimeout(() => {
+      child.kill()
+      reject(new Error('SessionBoard UI test timeout'))
+    }, 30000).unref()
+  })
+  assert.equal(result.code, 0, result.output)
+  console.log(result.output.split('\n').filter((line) => line.includes('SESSION_BOARD_UI_RESULT')).join('\n'))
+  console.log('Screenshots:', kanbanShot, casesShot)
+} finally {
+  await fs.rm(temp, { recursive: true, force: true })
+}

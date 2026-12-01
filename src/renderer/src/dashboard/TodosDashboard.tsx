@@ -1106,7 +1106,7 @@ function TodosDashboardContent({
                         )}
                         {onSendToWorkBoard && ['pending', 'in_progress', 'open'].includes(todo.status) && (
                           <button className="todo-small" onClick={() => onSendToWorkBoard(todo)}>
-                            업무 보드에 맡기기
+                            AI 세션 시작
                           </button>
                         )}
                         {['archived', 'closed'].includes(todo.status) && (

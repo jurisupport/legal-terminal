@@ -43,7 +43,7 @@ export default function TodayTodos({ snapshot, caseUi, onChanged, onStartTask, o
         {caseUi && <button className="todo-small" aria-pressed={focusIds.includes(todo.id)} disabled={caseUi.busy || !caseUi.state} onClick={() => toggleFocus(todo.id)}>{focusIds.includes(todo.id) ? '오늘 선택 해제' : '오늘 선택'}</button>}
         <button className="todo-small" onClick={() => setManualNext(todo)}>＋ 다음 할일</button>
         {onAskNextAction && <button className="todo-small" onClick={() => onAskNextAction(todo)}>AI 다음 행동</button>}
-        {onSendToWorkBoard && <button className="todo-small" onClick={() => onSendToWorkBoard(todo)}>업무 보드에 맡기기</button>}
+        {onSendToWorkBoard && <button className="todo-small" onClick={() => onSendToWorkBoard(todo)}>AI 세션 시작</button>}
       </span>
     </span>
   </li>)}</ul>
