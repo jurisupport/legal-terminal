@@ -14,10 +14,13 @@ export function QuickDateChips({
 }): JSX.Element {
   const presets: [string, number][] = [
     ['오늘', 0],
-    ['내일', 1],
-    ['+3일', 3],
-    ['+7일', 7]
+    ['내일', 1]
   ]
+  const increments = [1, 3, 7]
+  const applyIncrement = (days: number): void => {
+    const base = kstDateKey(value) ?? addDaysKst(0)
+    onChange(addDaysKst(days, base))
+  }
   return (
     <span className="todo-quick-dates" role="group" aria-label="빠른 날짜 선택">
       {presets.map(([label, offset]) => {
@@ -34,6 +37,18 @@ export function QuickDateChips({
           </button>
         )
       })}
+      {increments.map((days) => (
+        <button
+          key={`+${days}`}
+          type="button"
+          className="todo-chip"
+          disabled={disabled}
+          title={`현재 날짜에서 ${days}일 추가`}
+          onClick={() => applyIncrement(days)}
+        >
+          +{days}
+        </button>
+      ))}
       {value && (
         <button type="button" className="todo-chip" disabled={disabled} onClick={() => onChange('')}>
           지우기
@@ -57,7 +72,7 @@ export function ManualNextTodoDialog({
   onSaved: (created: JsTodo, opts: { selectAsNext: boolean }) => void
 }): JSX.Element {
   const [title, setTitle] = useState('')
-  const [due, setDue] = useState('')
+  const [due, setDue] = useState(() => addDaysKst(0))
   const [review, setReview] = useState('')
   const [priority, setPriority] = useState('medium')
   const [notes, setNotes] = useState('')
@@ -262,7 +277,7 @@ export default function TodoDetails({ todo, parentTitle, cases = [], capabilitie
   const [error, setError] = useState('')
   const [detail, setDetail] = useState<JsTodo | null>(null)
   const [followup, setFollowup] = useState('')
-  const [followupDue, setFollowupDue] = useState('')
+  const [followupDue, setFollowupDue] = useState(() => addDaysKst(0))
   const [confirmed, setConfirmed] = useState(false)
   const [assignees, setAssignees] = useState<{ id: string; name: string }[] | null>(null)
   const [assigneeId, setAssigneeId] = useState(todo.assigneeId || '')
@@ -321,7 +336,7 @@ export default function TodoDetails({ todo, parentTitle, cases = [], capabilitie
   const createFollowup = (): void => { void run(async () => {
     const r = await window.lt.todo.create({ title: followup.trim(), caseId: todo.caseId || undefined, dueDate: followupDue ? setTodoDate(null, followupDue) : undefined, notes: `후속 업무 · 원 할일: ${todo.title} (${todo.id})` })
     if (!r.ok) throw new Error(r.error || '후속 할일 추가 실패')
-    setFollowup(''); setFollowupDue(''); onChanged()
+    setFollowup(''); setFollowupDue(addDaysKst(0)); onChanged()
   }) }
   return <div className="todo-details" onClick={(e) => e.stopPropagation()}>
     {todo.notes?.trim() && <div className="todo-notes-box">{todo.notes}</div>}
@@ -392,7 +407,7 @@ export default function TodoDetails({ todo, parentTitle, cases = [], capabilitie
       const uri = candidate.uri && /^https?:\/\//i.test(candidate.uri) ? candidate.uri : candidate.uri?.startsWith('/') && !candidate.uri.startsWith('//') ? new URL(candidate.uri, 'https://jurisupport.com').href : todo.caseId ? caseWebUrl(todo.caseId) : null
       if (uri) void window.lt.app.openExternal(uri).catch((e) => setError(String(e)))
       else setError('열 수 있는 원본 주소가 없습니다. 근거 ID를 확인하세요.')
-    }}>{candidate.uri ? '원본 열기' : '사건에서 원본 확인'}</button><button className="todo-small" onClick={() => markEvidence(candidate, 'confirmed')} disabled={!capabilities?.updateFields.includes('evidence')}>근거 확인</button><button className="todo-small" onClick={() => markEvidence(candidate, 'dismissed')} disabled={!capabilities?.updateFields.includes('evidence')}>후보 제외·할일 유지</button></div></div>)}{confirmed && <button className="todo-primary" onClick={onComplete}>확인한 근거로 완료 확인</button>}<label>후속 할일 제안 <input value={followup} onChange={(e) => setFollowup(e.target.value)} placeholder="직접 확인 후 추가할 업무" /></label><label>후속 기한 <input type="date" value={followupDue} onChange={(e) => setFollowupDue(e.target.value)} /></label>{followup && !followupDue && <p className="todo-warning">후속 할일에 기한이 없습니다.</p>}<button className="todo-small" onClick={createFollowup} disabled={!followup.trim()}>후속 할일 추가</button><button className="todo-small" onClick={() => setCandidates(null)}>닫기·할일 유지</button></fieldset>}
+    }}>{candidate.uri ? '원본 열기' : '사건에서 원본 확인'}</button><button className="todo-small" onClick={() => markEvidence(candidate, 'confirmed')} disabled={!capabilities?.updateFields.includes('evidence')}>근거 확인</button><button className="todo-small" onClick={() => markEvidence(candidate, 'dismissed')} disabled={!capabilities?.updateFields.includes('evidence')}>후보 제외·할일 유지</button></div></div>)}{confirmed && <button className="todo-primary" onClick={onComplete}>확인한 근거로 완료 확인</button>}<label>후속 할일 제안 <input value={followup} onChange={(e) => setFollowup(e.target.value)} placeholder="직접 확인 후 추가할 업무" /></label><label>후속 기한 <input type="date" value={followupDue} onChange={(e) => setFollowupDue(e.target.value)} /></label><QuickDateChips value={followupDue} onChange={setFollowupDue} disabled={busy} />{followup && !followupDue && <p className="todo-warning">후속 할일에 기한이 없습니다.</p>}<button className="todo-small" onClick={createFollowup} disabled={!followup.trim()}>후속 할일 추가</button><button className="todo-small" onClick={() => setCandidates(null)}>닫기·할일 유지</button></fieldset>}
     {error && <p className="dash-err" role="alert">{error}</p>}
   </div>
 }

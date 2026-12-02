@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import type { JsCase, JsTodo, TodoCapabilities } from '../env'
-import { kstDateKey, setTodoDate } from '../../../shared/todoSummary'
+import { addDaysKst, kstDateKey, setTodoDate } from '../../../shared/todoSummary'
 import { taskReasons } from '../../../shared/caseManagement'
 import TodoDetails, { ManualNextTodoDialog, QuickDateChips, TodoResolution } from './TodoDetails'
 import CaseTaskReview from './CaseTaskReview'
@@ -19,7 +19,7 @@ export default function CaseTaskPanel({ c, todos, caseUi, capabilities, onChange
   onChanged: () => void
 }): JSX.Element {
   const [title, setTitle] = useState('')
-  const [due, setDue] = useState('')
+  const [due, setDue] = useState(() => addDaysKst(0))
   const [busy, setBusy] = useState(false)
   const saving = useRef(false)
   const [error, setError] = useState('')
@@ -32,7 +32,7 @@ export default function CaseTaskPanel({ c, todos, caseUi, capabilities, onChange
     try {
       const result = await window.lt.todo.create({ caseId: c.id, title: title.trim(), ...(due ? { dueDate: setTodoDate(null, due) } : {}) })
       if (!result.ok || !result.todo) throw new Error(result.error || '할일 추가 결과를 확인하지 못했습니다. 새로 조회한 뒤 확인하세요.')
-      setTitle(''); setDue(''); onChanged()
+      setTitle(''); setDue(addDaysKst(0)); onChanged()
     } catch (e) { setError(String(e)) }
     finally { saving.current = false; setBusy(false) }
   }

@@ -27,6 +27,7 @@ import TodosDashboard from './src/renderer/src/dashboard/TodosDashboard'
 import TodayTodos from './src/renderer/src/dashboard/TodayTodos'
 import TodoSummary from './src/renderer/src/dashboard/TodoSummary'
 import {ToolRow,toolDisplayName,toolStepDisplay} from './src/renderer/src/agent/ToolRow'
+import {addDaysKst,kstDateKey} from './src/shared/todoSummary'
 import './src/renderer/src/styles.css'
 const fileCases = ${JSON.stringify(fileCases)}
 const rows = [
@@ -153,6 +154,22 @@ window.uiCheck = async () => {
  window.setHearingState({summary:null,error:'합성 기일 조회 실패'});await wait(()=>hearingMetric('오늘 기일')==='—');check(hearingMetric('앞으로 7일 기일')==='—','Missing hearing aggregate is not zero');
  window.setHearingState({summary:{todayCount:27,weekCount:42,fetchedAt:'2026-09-12T00:00:00Z'},error:''});await wait(()=>hearingMetric('오늘 기일')==='27');
  check(window.calls.filter(c=>c[0]==='list').length===historyReads,'Open snapshot must not be independently fetched');
+ const createForm=document.querySelector('.todo-create');
+ const createDue=createForm.querySelector('input[type=date]');
+ const todayKey=addDaysKst(0);
+ check(createDue.value===todayKey,'Todo creation defaults due date to today');
+ const quickLabels=[...createForm.querySelectorAll('.todo-quick-dates button')].map(b=>b.textContent.trim());
+ check(JSON.stringify(quickLabels)===JSON.stringify(['오늘','내일','+1','+3','+7','지우기']),'Quick date chips show 오늘/내일/+1/+3/+7/지우기: '+JSON.stringify(quickLabels));
+ await click('+1',createForm);check(createDue.value===addDaysKst(1,todayKey),'+1 increments from today to tomorrow');
+ await click('+3',createForm);check(createDue.value===addDaysKst(4,todayKey),'+3 increments relative to current selected date');
+ await click('+7',createForm);check(createDue.value===addDaysKst(11,todayKey),'+7 increments relative to current selected date');
+ await click('내일',createForm);check(createDue.value===addDaysKst(1,todayKey),'내일 resets to tomorrow');
+ await click('지우기',createForm);check(createDue.value==='','지우기 clears due date');
+ await click('+3',createForm);check(createDue.value===addDaysKst(3,todayKey),'+3 uses today when date is cleared');
+ await click('오늘',createForm);check(createDue.value===todayKey,'오늘 resets to today');
+ await input(createForm.querySelector('.todo-create-input'),'기본 기한 할일');await click('추가',createForm);
+ check(kstDateKey(window.calls.findLast(c=>c[0]==='create')[1].dueDate)===todayKey,'Created todo submits today due date by default');
+ check(createDue.value===todayKey,'Todo creation resets due date back to today after submit');
  await click('기한 없음'); check(document.querySelectorAll('.todo-card').length===1,'Undated filter');
  await click('전체 열린 할일');
  const toggle=document.querySelector('.todo-group-toggle');toggle.click();await new Promise(r=>setTimeout(r,30));check(toggle.getAttribute('aria-expanded')==='false','Group collapse');toggle.click();await new Promise(r=>setTimeout(r,30));

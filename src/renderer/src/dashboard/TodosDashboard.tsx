@@ -246,7 +246,7 @@ function TodosDashboardContent({
   const [availableCases, setAvailableCases] = useState<JsCase[]>([])
   const [newTitle, setNewTitle] = useState('')
   const [newCaseId, setNewCaseId] = useState(initialCaseId || '')
-  const [newDue, setNewDue] = useState('')
+  const [newDue, setNewDue] = useState(() => addDaysKst(0))
   const [newReview, setNewReview] = useState('')
   const [newPriority, setNewPriority] = useState('medium')
   const [newNotes, setNewNotes] = useState('')
@@ -575,7 +575,7 @@ function TodosDashboardContent({
         return
       }
       setNewTitle('')
-      setNewDue('')
+      setNewDue(addDaysKst(0))
       setNewReview('')
       setNewNotes('')
       changed()
