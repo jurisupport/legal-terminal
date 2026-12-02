@@ -81,6 +81,7 @@ const controls = runInNewContext(ts.transpileModule(`${handlerSource}\n;({ ${han
   id: 'quote-regression',
   useCallback: (callback) => callback,
   shouldFollowTimelineRef: follow,
+  savedTimelineScrollTopRef: { current: null },
   timelineUserScrollRef: userScroll,
   timelineUserScrollTimerRef: { current: null },
   scrollRef: { current: timeline },
