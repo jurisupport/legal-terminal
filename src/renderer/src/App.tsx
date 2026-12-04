@@ -172,16 +172,6 @@ type Mode = 'explorer' | 'cases' | 'viewer' | 'todos'
 type DockSide = 'left' | 'right'
 type ResizablePane = 'side' | 'left' | 'evidence'
 type RecentCase = { drafts: string; records?: string; name: string; ts: number }
-type SyncMode = 'full' | 'folders' | 'file'
-type SyncDirection = 'pull' | 'push' | 'bi'
-interface SyncModalInit {
-  profile: SshProfile
-  macFolder: string
-  folderLabel?: string
-  directions?: 'both' | 'pull-only'
-  initialMode?: SyncMode
-  lockMode?: boolean
-}
 
 function isComposingInputKeyEvent(event: ReactKeyboardEvent<HTMLInputElement>): boolean {
   return event.nativeEvent.isComposing || event.key === 'Process' || event.keyCode === 229
@@ -1916,8 +1906,6 @@ export default function App(): JSX.Element {
     termId?: string
     source?: CurrentCase
   } | null>(null)
-  const [syncInit, setSyncInit] = useState<SyncModalInit | null>(null)
-  const [syncMinimized, setSyncMinimized] = useState(false)
   const [workspacePick, setWorkspacePick] = useState<{
     loading: boolean
     entries: WorkspaceEntry[]
@@ -3462,144 +3450,6 @@ export default function App(): JSX.Element {
     } catch {
       return undefined
     }
-  }
-
-  const syncProfileForRemote = (profileId: string): SshProfile =>
-    sshProfiles.find((p) => p.id === profileId) ?? sshProfiles[0]
-
-  const localMirrorPathForSync = (
-    localPath: string,
-    profile: SshProfile,
-    root?: string
-  ): string => {
-    const name = localPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? ''
-    return root ? root.replace(/\/+$/, '') + '/' + name : ''
-  }
-
-  const relativePathForSync = (rootPath: string, filePath: string): string | undefined => {
-    const rootNorm = rootPath.replace(/\\/g, '/').replace(/\/+$/, '')
-    const fileNorm = filePath.replace(/\\/g, '/')
-    if (!rootNorm) return undefined
-    if (fileNorm === rootNorm) return ''
-    return fileNorm.startsWith(rootNorm + '/') ? fileNorm.slice(rootNorm.length + 1) : undefined
-  }
-
-  const joinSyncPath = (basePath: string, relativePath: string): string => {
-    const base = basePath.replace(/\/+$/, '')
-    const rel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '')
-    if (!base) return rel
-    if (!rel) return base
-    if (base === '/') return `/${rel}`
-    return `${base}/${rel}`
-  }
-
-  const localMirrorFilePathForSync = (
-    localFilePath: string,
-    localFolderPath: string,
-    profile: SshProfile,
-    root?: string
-  ): string => {
-    const mirrorFolder = localMirrorPathForSync(localFolderPath, profile, root)
-    if (!mirrorFolder) return ''
-    const relativePath = relativePathForSync(localFolderPath, localFilePath) ?? fileNameFromPath(localFilePath)
-    return joinSyncPath(mirrorFolder, relativePath)
-  }
-
-  // rclone 동기화 모달 열기 — 맥의 작성서류 폴더(원격 경로)를 추정해 프리필.
-  // (클라우드 경유 모델: 맥에서 rclone 실행 → 맥 폴더 ↔ OneDrive 클라우드)
-  const showSync = (init: SyncModalInit): void => {
-    setSyncInit((current) => current ?? init)
-    setSyncMinimized(false)
-  }
-  const openSync = (): void => {
-    if (sshProfiles.length === 0) {
-      void appToast('먼저 설정에서 SSH 접속 프로필을 추가하세요.', 'info')
-      return
-    }
-    const remote = parseRemoteUri(activeDraftsFolder ?? '')
-    if (remote) {
-      // 활성 터미널이 없어도 탐색기에 지정된 원격 경로를 그대로 사용
-      const profile = syncProfileForRemote(remote.profileId)
-      showSync({ profile, macFolder: remote.path })
-    } else {
-      // 활성 사건이 로컬 → 첫 프로필의 원격 작성서류 루트 하위 동일 폴더명으로 추정
-      const localPath = activeDraftsFolder ?? ''
-      const profile = sshProfiles[0]
-      showSync({
-        profile,
-        macFolder: localMirrorPathForSync(localPath, profile, profile.draftsRoot)
-      })
-    }
-  }
-
-  const openFileSync = (path: string, name: string): void => {
-    if (sshProfiles.length === 0) {
-      void appToast('먼저 설정에서 SSH 접속 프로필을 추가하세요.', 'info')
-      return
-    }
-
-    const remote = parseRemoteUri(path)
-    let profile: SshProfile
-    let macFilePath = ''
-    if (remote) {
-      profile = syncProfileForRemote(remote.profileId)
-      macFilePath = remote.path
-    } else {
-      profile = sshProfiles[0]
-      const localRoot =
-        activeDraftsFolder && !isRemotePath(activeDraftsFolder)
-          ? activeDraftsFolder
-          : parentLocalPath(path)
-      if (localRoot) {
-        macFilePath = localMirrorFilePathForSync(path, localRoot, profile, profile.draftsRoot)
-      }
-    }
-
-    if (!macFilePath) {
-      appToast('이 파일의 동기화 대상 경로를 계산하지 못했습니다.', 'error')
-      return
-    }
-    if (!looksLikeOneDrivePath(macFilePath)) {
-      appToast('OneDrive 경로에 있는 파일만 동기화할 수 있습니다.', 'info')
-      return
-    }
-
-    showSync({
-      profile,
-      macFolder: macFilePath,
-      folderLabel: name || '파일',
-      initialMode: 'file',
-      lockMode: true
-    })
-  }
-
-  // 소송기록 폴더는 기록뷰어에서 클라우드 → 맥/로컬 최신화만 제공한다.
-  const openRecordsSync = (): void => {
-    if (sshProfiles.length === 0) {
-      void appToast('먼저 설정에서 SSH 접속 프로필을 추가하세요.', 'info')
-      return
-    }
-    if (!activeRecordsFolder) {
-      void appToast('먼저 소송기록 폴더를 지정하세요.', 'info')
-      return
-    }
-    const remote = parseRemoteUri(activeRecordsFolder)
-    if (remote) {
-      showSync({
-        profile: syncProfileForRemote(remote.profileId),
-        macFolder: remote.path,
-        folderLabel: '소송기록 폴더',
-        directions: 'pull-only'
-      })
-      return
-    }
-    const profile = sshProfiles[0]
-    showSync({
-      profile,
-      macFolder: localMirrorPathForSync(activeRecordsFolder, profile, profile.recordsRoot),
-      folderLabel: '소송기록 폴더',
-      directions: 'pull-only'
-    })
   }
 
   // 📁/＋ 클릭: 저장된 SSH 프로필이 있으면 접속 선택 메뉴, 없으면 바로 로컬 폴더 선택.
@@ -9094,7 +8944,7 @@ export default function App(): JSX.Element {
           />
         ))}
       {tab?.kind === 'diff' && <DiffPreview diff={agentDiffs[tab.diffId ?? '']?.diff} alwaysExpanded />}
-      {tab?.kind === 'settings' && <SettingsView onSync={showSync} />}
+      {tab?.kind === 'settings' && <SettingsView />}
     </>
   )
 
@@ -9141,18 +8991,15 @@ export default function App(): JSX.Element {
       onDelete={deleteEntry}
       onPasteTo={pasteFilesTo}
       onDownload={downloadEntries}
-      onSyncFile={sshProfiles.length > 0 ? openFileSync : undefined}
       onOpenWorkspaceFromFolder={openFolderInNewWorkspace}
       onGoParentFolder={goParentDraftsFolder}
       onPickDrafts={pickDrafts}
       onPickRecords={pickRecords}
-      onSyncRecords={sshProfiles.length > 0 ? openRecordsSync : undefined}
       onApplySuggested={applySuggested}
       onOpenItem={onOpenItem}
       onDropFiles={onDropFiles}
       onNewFolder={newFolder}
       onNewFile={newFile}
-      onSync={sshProfiles.length > 0 ? openSync : undefined}
       onOpenWorkspace={openNewCaseLauncher}
       onOpenCase={openCaseDefault}
       onOpenLocalCase={openCaseWorkspace}
@@ -10266,6 +10113,26 @@ export default function App(): JSX.Element {
   const boardAttentionCount = liveBoardSessions.filter((s) => s.status === 'question' || s.status === 'error').length
   const boardBadgeCount = boardRunningCount + boardAttentionCount
 
+  // PC 실시간 세션 보드 현황과 로컬 오버라이드를 ~/.claude/legal-terminal-board-state.json에 동기화해 모바일과 일치시킨다.
+  useEffect(() => {
+    const saveBoardState = window.lt?.sessions?.saveBoardState
+    if (!saveBoardState) return
+    const timer = window.setTimeout(() => {
+      let localOverrides: Record<string, { state: 'done' | 'review'; at: number }> | undefined
+      try {
+        const raw = window.localStorage.getItem('lt:session-board:overrides:v1')
+        if (raw) {
+          const parsed = JSON.parse(raw)
+          if (parsed && typeof parsed === 'object') localOverrides = parsed
+        }
+      } catch {
+        // ignore
+      }
+      void saveBoardState({ liveSnapshots: liveBoardSessions, overrides: localOverrides }).catch(() => {})
+    }, 1200)
+    return () => window.clearTimeout(timer)
+  }, [liveBoardSessions])
+
   // 메인 작업공간 상단 헤더 진입점: 모든 세션을 총괄하는 '세션 보드'
   const workspaceBoardLinks = (
     <nav className="work-board-links" aria-label="세션 보드">
@@ -10878,7 +10745,6 @@ export default function App(): JSX.Element {
       {remotePick && (
         <RemoteFolderPicker
           profile={remotePick}
-          onSync={showSync}
           onCancel={() => setRemotePick(null)}
           onPick={async (remotePath) => {
             const prof = remotePick
@@ -10893,7 +10759,6 @@ export default function App(): JSX.Element {
       {draftsPick && (
         <RemoteFolderPicker
           profile={draftsPick.profile}
-          onSync={showSync}
           title="작성서류 폴더 선택"
           confirmLabel="이 폴더로 지정"
           startPath={draftsPick.startPath}
@@ -10921,7 +10786,6 @@ export default function App(): JSX.Element {
       {remoteCasePick && (
         <RemoteFolderPicker
           profile={remoteCasePick.profile}
-          onSync={showSync}
           title={`「${remoteCasePick.name}」 작성서류 폴더 선택`}
           onCancel={() => {
             remoteCasePickerResolve.current?.(undefined)
@@ -10950,31 +10814,10 @@ export default function App(): JSX.Element {
         />
       )}
 
-      {/* rclone 동기화 모달 */}
-      {syncInit && (
-        <SyncModal
-          profiles={sshProfiles}
-          init={syncInit}
-          minimized={syncMinimized}
-          onMinimize={() => setSyncMinimized(true)}
-          onRestore={() => setSyncMinimized(false)}
-          onFinished={() => {
-            void window.lt.ssh.clearDirCache()
-              .catch(() => {})
-              .finally(() => setTreeRefresh((n) => n + 1))
-          }}
-          onClose={() => {
-            setSyncInit(null)
-            setTreeRefresh((n) => n + 1)
-          }}
-        />
-      )}
-
       {/* 원격 소송기록 폴더 선택 (기록뷰어) */}
       {recordsPick && (
         <RemoteFolderPicker
           profile={recordsPick.profile}
-          onSync={showSync}
           title="소송기록 폴더 선택"
           confirmLabel="이 폴더로 지정"
           startPath={recordsPick.startPath}
@@ -11695,18 +11538,15 @@ function DocsPanel({
   onDelete,
   onPasteTo,
   onDownload,
-  onSyncFile,
   onOpenWorkspaceFromFolder,
   onGoParentFolder,
   onPickDrafts,
   onPickRecords,
-  onSyncRecords,
   onApplySuggested,
   onOpenItem,
   onDropFiles,
   onNewFolder,
   onNewFile,
-  onSync,
   onOpenWorkspace,
   onOpenCase,
   onOpenLocalCase,
@@ -11741,18 +11581,15 @@ function DocsPanel({
   onDelete: (path: string, name: string, isDir: boolean) => void | Promise<void>
   onPasteTo: (dir: string) => void
   onDownload: (paths: string[]) => void
-  onSyncFile?: (path: string, name: string) => void
   onOpenWorkspaceFromFolder: (path: string, name: string) => void
   onGoParentFolder: () => void
   onPickDrafts: () => void
   onPickRecords: () => void
-  onSyncRecords?: () => void
   onApplySuggested: (path?: string) => void
   onOpenItem: (it: OutlineItem) => void
   onDropFiles: (files: FileList) => void
   onNewFolder: () => void
   onNewFile: () => void
-  onSync?: () => void
   onOpenWorkspace: () => void
   onOpenCase: (c: JsCase) => void
   onOpenLocalCase: (c: JsCase) => void
@@ -11917,16 +11754,6 @@ function DocsPanel({
                 >
                   <IconNewFolder size={15} />
                 </ExplorerToolButton>
-                {onSync && (
-                  <ExplorerToolButton
-                    label="동기화"
-                    tooltip="rclone 동기화 (로컬 ↔ 맥미니)"
-                    disabled={!draftsFolder}
-                    onClick={onSync}
-                  >
-                    <IconSync size={15} />
-                  </ExplorerToolButton>
-                )}
               </span>
             </div>
             <div className="explorer-sort-row">
@@ -11967,16 +11794,6 @@ function DocsPanel({
                     <span aria-hidden="true">⟳</span>
                     <span className="sr-only">소송기록 폴더 새로고침</span>
                   </button>
-                  {onSyncRecords && (
-                    <button
-                      className="tool-btn"
-                      title="소송기록 클라우드에서 최신화"
-                      onClick={onSyncRecords}
-                    >
-                      <IconSync size={15} />
-                      <span className="sr-only">소송기록 최신화</span>
-                    </button>
-                  )}
                   <button className="header-btn" title="소송기록 폴더 변경" onClick={onPickRecords}>
                     변경
                   </button>
@@ -11999,7 +11816,6 @@ function DocsPanel({
               onDelete={onDelete}
               onPasteTo={onPasteTo}
               onDownload={onDownload}
-              onSyncFile={onSyncFile}
               onOpenWorkspaceFromFolder={onOpenWorkspaceFromFolder}
               pendingCreate={pendingCreate}
               sortMode={sortMode}
@@ -14030,7 +13846,7 @@ type UpdateUiState =
   | { status: 'available'; latestVersion: string }
   | { status: 'error'; message: string }
 
-function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JSX.Element {
+function SettingsView(): JSX.Element {
   const [s, setS] = useState<AppSettings>({})
   const [loaded, setLoaded] = useState(false)
   const [appVersion, setAppVersion] = useState('확인 중...')
@@ -14799,33 +14615,12 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
         </div>
       </section>
 
-      <section className="setting-row">
-        <div className="setting-label">
-          OneDrive 자동 올리기{' '}
-          <span className="muted small">
-            — 원격 OneDrive 경로에 파일을 저장하면 그 파일을 rclone으로 바로 클라우드에 올림
-          </span>
-        </div>
-        <div className="setting-value">
-          <label className="setting-checkbox">
-            <input
-              type="checkbox"
-              checked={s.syncAutoPushOnSave === true}
-              onChange={(e) => {
-                void savePatch({ syncAutoPushOnSave: e.currentTarget.checked })
-              }}
-            />
-            <span>저장 후 자동 올리기 (원격 서버에 rclone 필요)</span>
-          </label>
-        </div>
-      </section>
-
       <section className="setting-row col">
         <div className="setting-label">
           SSH 접속 프로필{' '}
           <span className="muted small">— 원격 서버에서 사건·claude 실행 (사건 열기 → 접속 선택)</span>
         </div>
-        <SshProfilesEditor onSync={onSync} />
+        <SshProfilesEditor />
       </section>
     </>
   )
@@ -14840,7 +14635,7 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
         { id: 'ai', label: 'AI · 에이전트', keywords: 'Claude Codex Antigravity Agent 답변 글자 크기 기본 AI', content: aiRows },
         { id: 'integrations', label: '연동 · 음성', keywords: 'OpenAI API 키 음성 받아쓰기 전사 JuriSupport 토큰 MCP', content: integrationRows },
         { id: 'drafting', label: '서면 · 출력', keywords: '사무실 정보 상호 로고 푸터 HWPX PDF 배율 마크다운 폰트 글자 크기', content: draftingRows },
-        { id: 'remote', label: '원격 · 동기화', keywords: 'SSH 접속 프로필 원격 캐시 OneDrive rclone 자동 올리기', content: remoteRows }
+        { id: 'remote', label: '원격 · SSH', keywords: 'SSH 접속 프로필 원격 캐시', content: remoteRows }
       ]}
     />
   )
@@ -14849,7 +14644,7 @@ function SettingsView({ onSync }: { onSync: (init: SyncModalInit) => void }): JS
 // 설정 화면의 SSH 프로필 목록 편집기 (추가/수정/삭제 즉시 저장)
 type SshTestResult = { busy?: boolean; ok?: boolean; message: string }
 
-function SshProfilesEditor({ onSync }: { onSync: (init: SyncModalInit) => void }): JSX.Element {
+function SshProfilesEditor(): JSX.Element {
   const [profiles, setProfiles] = useState<SshProfile[]>([])
   const [testResults, setTestResults] = useState<Record<string, SshTestResult>>({})
   // 루트 '찾아보기' — 해당 ssh에 접속해 원격 폴더를 탐색·선택
@@ -15046,7 +14841,6 @@ function SshProfilesEditor({ onSync }: { onSync: (init: SyncModalInit) => void }
       {picking && (
         <RemoteFolderPicker
           profile={picking.profile}
-          onSync={onSync}
           title={picking.field === 'draftsRoot' ? '작성서류 루트 선택' : '소송기록 루트 선택'}
           confirmLabel="이 폴더로 지정"
           startPath={
@@ -15395,28 +15189,6 @@ function remoteCrumbs(path: string): { label: string; path: string }[] {
   ]
 }
 
-function remotePathParts(path: string): string[] {
-  return path
-    .replace(/\\/g, '/')
-    .split('/')
-    .map((p) => p.trim())
-    .filter(Boolean)
-}
-
-function oneDrivePartIndex(path: string): number {
-  return remotePathParts(path).findIndex((part) => part.toLowerCase().startsWith('onedrive'))
-}
-
-function looksLikeOneDrivePath(path: string): boolean {
-  return oneDrivePartIndex(path) >= 0
-}
-
-function cloudPathFromOneDrivePath(path: string): string {
-  const parts = remotePathParts(path)
-  const i = parts.findIndex((part) => part.toLowerCase().startsWith('onedrive'))
-  return i >= 0 ? parts.slice(i + 1).join('/').normalize('NFC') : ''
-}
-
 interface RemoteStartPoint {
   label: string
   path: string
@@ -15474,7 +15246,6 @@ function RemoteFolderPicker({
   title = '사건(작성서류) 폴더 선택',
   startPath,
   confirmLabel = '이 폴더로 사건 열기',
-  onSync,
   onPick,
   onCancel
 }: {
@@ -15482,7 +15253,6 @@ function RemoteFolderPicker({
   title?: string
   startPath?: string
   confirmLabel?: string
-  onSync?: (init: SyncModalInit) => void
   onPick: (remotePath: string) => void
   onCancel: () => void
 }): JSX.Element {
@@ -15574,9 +15344,6 @@ function RemoteFolderPicker({
   const dirs = sortEntries(entries?.filter((e) => e.isDir) ?? [], sortMode)
   const crumbs = remoteCrumbs(cwd)
   const canUsePathInput = pathInput.trim().length > 0
-  const syncPath = (pathInput.trim() || cwd).trim()
-  const canSyncOneDrive = looksLikeOneDrivePath(syncPath)
-  const syncFolderLabel = title.includes('소송기록') ? '소송기록 폴더' : title.includes('참고') ? '참고 자료 폴더' : '사건폴더'
   const quickStartPoints = profileRemoteStartPoints({ ...profile, quickStartPaths })
   const currentQuickStartSaved = quickStartPaths.some(
     (path) => remoteStartPointKey(path) === remoteStartPointKey(cwd)
@@ -15728,29 +15495,6 @@ function RemoteFolderPicker({
                 </option>
               ))}
             </select>
-            {onSync && <button
-              className="header-btn"
-              type="button"
-              disabled={!canSyncOneDrive}
-              title={
-                canSyncOneDrive
-                  ? '현재 OneDrive 위치를 rclone으로 클라우드에서 최신화'
-                  : 'OneDrive 또는 CloudStorage/OneDrive 폴더로 이동한 뒤 사용하세요'
-              }
-              onClick={() => {
-                onSync({
-                  profile,
-                  macFolder: syncPath,
-                  folderLabel: syncFolderLabel,
-                  directions: 'pull-only',
-                  initialMode: 'folders',
-                  lockMode: true
-                })
-                onCancel()
-              }}
-            >
-              OneDrive 최신화
-            </button>}
           </div>
           <div className="remote-quick">
             <span className="muted small">빠른 시작</span>
@@ -15903,465 +15647,6 @@ function RemoteFolderPicker({
         </div>
       </div>
     </>
-  )
-}
-
-// rclone 동기화 모달 (클라우드 경유) — 맥에서 rclone 실행: 맥 사건폴더 ↔ OneDrive 클라우드.
-// 올리기(맥→클라우드)/내리기(클라우드→맥) 두 버튼. Windows는 자신의 OneDrive 앱으로 받음.
-function SyncModal({
-  profiles,
-  init,
-  minimized,
-  onMinimize,
-  onRestore,
-  onFinished,
-  onClose
-}: {
-  profiles: SshProfile[]
-  init: SyncModalInit
-  minimized: boolean
-  onMinimize: () => void
-  onRestore: () => void
-  onFinished: () => void
-  onClose: () => void
-}): JSX.Element {
-  const [profileId, setProfileId] = useState(init.profile.id)
-  const [macFolder, setMacFolder] = useState(init.macFolder)
-  const [remoteName, setRemoteName] = useState('') // 예: "onedrive:"
-  const [cloudPath, setCloudPath] = useState(cloudPathFromOneDrivePath(init.macFolder))
-  // 사용자가 클라우드 경로를 직접 고치기 전까지는 맥 경로에서 자동 유도한다
-  const [cloudPathEdited, setCloudPathEdited] = useState(false)
-  const [syncMode, setSyncMode] = useState<SyncMode>(init.initialMode ?? 'full')
-  const [info, setInfo] = useState<{ installed: boolean; remotes: string[]; error?: string } | null>(
-    null
-  )
-  const [log, setLog] = useState<string[]>([])
-  const [runningDirection, setRunningDirection] = useState<SyncDirection | null>(null)
-  const [previewing, setPreviewing] = useState(false)
-  const [preview, setPreview] = useState<{
-    direction: 'pull' | 'push'
-    items: { path: string; action: string }[]
-  } | null>(null)
-  const [needResync, setNeedResync] = useState(false)
-  const [result, setResult] = useState('')
-  const cancelRequested = useRef(false)
-  const logRef = useRef<HTMLPreElement>(null)
-  const profile = profiles.find((p) => p.id === profileId) ?? init.profile
-  const running = runningDirection !== null
-  const folderLabel = init.folderLabel ?? '사건폴더'
-  const pullOnly = init.directions === 'pull-only'
-  const modeLocked = !!init.lockMode
-  const runningLabel =
-    runningDirection === 'pull'
-      ? '내리기'
-      : runningDirection === 'push'
-        ? '올리기'
-        : runningDirection === 'bi'
-          ? '양방향 동기화'
-          : ''
-
-  // 진행 로그 구독
-  useEffect(() => window.lt.sync.onProgress((line) => setLog((l) => [...l, line])), [])
-  useEffect(() => {
-    const el = logRef.current
-    if (el) el.scrollTop = el.scrollHeight
-  }, [log, minimized])
-
-  // 프로필 바뀌면 맥 rclone 정보(설치/리모트) 다시 조회
-  const probe = (): void => {
-    setInfo(null)
-    window.lt.sync.remoteInfo(profile).then((r) => {
-      setInfo(r)
-      if (r.installed && r.remotes.length && !remoteName) {
-        setRemoteName(r.remotes.find((x) => /one/i.test(x)) ?? r.remotes[0])
-      }
-    })
-  }
-  useEffect(probe, [profileId]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  const normalizedCloudPath = cloudPath.trim().replace(/^\/+/, '').normalize('NFC')
-  const dest = remoteName ? remoteName + normalizedCloudPath : ''
-  const canRun = Boolean(
-    !running &&
-      info?.installed &&
-      macFolder.trim() &&
-      remoteName &&
-      (syncMode !== 'file' || normalizedCloudPath)
-  )
-  const directionLabel = (direction: SyncDirection): string =>
-    direction === 'pull' ? '내리기' : direction === 'push' ? '올리기' : '양방향 동기화'
-  const run = (direction: SyncDirection, extra?: { resync?: boolean; confirmed?: boolean }): void => {
-    if (!canRun) return
-    const label = directionLabel(direction)
-    const modeLabel = syncMode === 'folders' ? '폴더명만' : syncMode === 'file' ? '파일 1개' : '전체'
-    setPreview(null)
-    setNeedResync(false)
-    setResult('')
-    cancelRequested.current = false
-    setRunningDirection(direction)
-    // 전체/파일 복사는 dry-run으로 변경 목록을 먼저 보여주고 확인 후 실행한다.
-    // 폴더명만 모드는 파일을 건드리지 않고, 양방향은 bisync 자체 안전장치(충돌 보존)에 맡긴다.
-    if (direction !== 'bi' && syncMode !== 'folders' && !extra?.confirmed) {
-      setPreviewing(true)
-      setLog((l) => [...l, `${label} 미리보기 (${modeLabel}): ${dest}`])
-      window.lt.sync
-        .run({ profile, direction, mode: syncMode, macFolder, dest, dryRun: true })
-        .then((r) => {
-          if (!r.ok) {
-            setResult(cancelRequested.current ? '동기화 중단됨' : '미리보기 실패 · 결과 확인')
-            if (r.error) setLog((l) => [...l, '오류: ' + r.error])
-            return
-          }
-          const items = r.changes ?? []
-          if (items.length === 0) {
-            setResult('이미 최신 상태입니다')
-            setLog((l) => [...l, '이미 최신 상태입니다. 복사할 파일이 없습니다.'])
-            return
-          }
-          setPreview({ direction, items })
-        })
-        .catch((e) => {
-          setResult('미리보기 실패 · 결과 확인')
-          setLog((l) => [...l, '오류: ' + String(e)])
-        })
-        .finally(() => {
-          setPreviewing(false)
-          setRunningDirection(null)
-        })
-      return
-    }
-    setLog((l) => [...l, `${label} 시작 (${modeLabel}): ${dest}`])
-    window.lt.sync
-      .run({ profile, direction, mode: syncMode, macFolder, dest, resync: extra?.resync })
-      .then((r) => {
-        setResult(
-          r.ok ? '동기화 완료' : cancelRequested.current ? '동기화 중단됨' : '동기화 실패 · 결과 확인'
-        )
-        if (!r.ok && r.error) {
-          setLog((l) => [...l, '오류: ' + r.error])
-          // bisync 최초 실행은 기준 상태(--resync)가 없어 실패한다 → 안내 후 원클릭 재실행
-          if (direction === 'bi' && /resync/i.test(r.error)) setNeedResync(true)
-        }
-      })
-      .catch((e) => {
-        setResult('동기화 실패 · 결과 확인')
-        setLog((l) => [...l, '오류: ' + String(e)])
-      })
-      .finally(() => {
-        setRunningDirection(null)
-        onFinished()
-      })
-  }
-  const cancelRun = (): void => {
-    if (!running) return
-    cancelRequested.current = true
-    setLog((l) => [...l, `${runningLabel} 중단 요청...`])
-    window.lt.sync.cancel()
-  }
-
-  if (minimized) {
-    return (
-      <div className="sync-status sync-background" aria-label="OneDrive 동기화">
-        <div className="sync-status-main" role="status" aria-live="polite">
-          {running && <span className="sync-spinner" aria-hidden="true" />}
-          <div>
-            <b>
-              {running
-                ? `${runningLabel} ${previewing ? '미리보기' : '진행'} 중…`
-                : preview
-                  ? '변경 목록 확인 필요'
-                  : needResync
-                    ? '첫 동기화 설정 필요'
-                    : result || '동기화 대기'}
-            </b>
-            <span title={macFolder}>{folderLabel} · {macFolder}</span>
-          </div>
-        </div>
-        <button className="header-btn" onClick={onRestore}>
-          진행 상황 보기
-        </button>
-        {running ? (
-          <button className="header-btn danger" onClick={cancelRun}>
-            중단
-          </button>
-        ) : (
-          <button className="header-btn" onClick={onClose}>
-            닫기
-          </button>
-        )}
-      </div>
-    )
-  }
-
-  return (
-    <div className="modal-overlay" onMouseDown={running ? onMinimize : onClose}>
-      <div
-        className="modal sync-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label="OneDrive 동기화"
-        aria-busy={running}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
-        <div className="modal-title">
-          ⇅ 동기화 (맥미니 rclone · {folderLabel}
-          {pullOnly ? ' ← OneDrive 클라우드' : ' ↔ OneDrive 클라우드'})
-        </div>
-
-        <label className="sync-field">
-          접속 프로필 (맥미니)
-          <select
-            className="setting-select"
-            value={profileId}
-            disabled={running}
-            onChange={(e) => setProfileId(e.target.value)}
-          >
-            {profiles.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label} ({p.user}@{p.host})
-              </option>
-            ))}
-          </select>
-        </label>
-
-        {info && !info.installed && (
-          <div className="pad">
-            <p className="muted small">
-              맥미니에서 rclone을 실행할 수 없습니다. (rclone 미설치이거나 SSH 키/agent 인증이
-              아닐 수 있습니다.)
-            </p>
-            {info.error && <pre className="remote-err">{info.error}</pre>}
-            <p className="muted small">
-              맥미니 터미널에서 <code>rclone config</code> 로 OneDrive 리모트를 한 번 만들어 두세요.
-            </p>
-            <button className="empty-action" onClick={probe}>
-              다시 확인
-            </button>
-          </div>
-        )}
-
-        {info?.installed && (
-          <>
-            <label className="sync-field">
-              rclone 리모트 (맥의 OneDrive 설정)
-              <select
-                className="setting-select"
-                value={remoteName}
-                disabled={running}
-                onChange={(e) => setRemoteName(e.target.value)}
-              >
-                {info.remotes.length === 0 && <option value="">(설정된 리모트 없음)</option>}
-                {info.remotes.map((r) => (
-                  <option key={r} value={r}>
-                    {r}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="sync-field">
-              맥 {syncMode === 'file' ? '파일' : folderLabel}
-              <input
-                className="setting-input"
-                value={macFolder}
-                disabled={running}
-                placeholder={
-                  syncMode === 'file'
-                    ? '/Users/me/Library/CloudStorage/OneDrive/진행중사건/사건폴더/서면.pdf'
-                    : '/Users/me/Library/CloudStorage/OneDrive/진행중사건/사건폴더'
-                }
-                onChange={(e) => {
-                  setMacFolder(e.target.value)
-                  setPreview(null)
-                  if (!cloudPathEdited) setCloudPath(cloudPathFromOneDrivePath(e.target.value))
-                }}
-              />
-            </label>
-            <label className="sync-field">
-              클라우드 {syncMode === 'file' ? '파일 ' : ''}경로 (리모트 내부
-              {cloudPathEdited ? '' : ' · 맥 경로에서 자동 계산'})
-              <input
-                className="setting-input"
-                value={cloudPath}
-                disabled={running}
-                placeholder={
-                  syncMode === 'file'
-                    ? '진행중사건/사건폴더/서면.pdf'
-                    : '진행중사건/사건폴더 (비우면 OneDrive 루트)'
-                }
-                onChange={(e) => {
-                  setCloudPath(e.target.value)
-                  setPreview(null)
-                  // 직접 수정하면 자동 계산 중지. 전부 지우면(=OneDrive 루트) 이후 맥 경로
-                  // 변경 시 자동 계산이 다시 켜진다.
-                  setCloudPathEdited(e.target.value.trim() !== '')
-                }}
-              />
-            </label>
-            <div className="sync-field">
-              동기화 범위
-              <div className="sync-mode" role="group" aria-label="동기화 범위">
-                <button
-                  type="button"
-                  className={`sync-mode-btn ${syncMode === 'full' ? 'active' : ''}`}
-                  disabled={running || modeLocked}
-                  onClick={() => {
-                    setSyncMode('full')
-                    setPreview(null)
-                  }}
-                >
-                  전체
-                </button>
-                <button
-                  type="button"
-                  className={`sync-mode-btn ${syncMode === 'folders' ? 'active' : ''}`}
-                  disabled={running || modeLocked}
-                  onClick={() => {
-                    setSyncMode('folders')
-                    setPreview(null)
-                  }}
-                >
-                  폴더명만
-                </button>
-                {syncMode === 'file' && (
-                  <button
-                    type="button"
-                    className="sync-mode-btn active"
-                    disabled
-                  >
-                    파일 1개
-                  </button>
-                )}
-              </div>
-            </div>
-            <p className="muted small">
-              대상: <code>{dest || '(리모트:경로 미정)'}</code> ·{' '}
-              {syncMode === 'file' ? (
-                <>
-                  copyto --update(선택 파일 1개, <b>삭제 전파 안 함</b>)
-                </>
-              ) : syncMode === 'folders' ? (
-                <>
-                  파일 복사 없이 폴더 구조만 생성(<b>삭제 전파 안 함</b>)
-                </>
-              ) : (
-                <>
-                  양방향: bisync(<b>삭제 전파 포함</b>, 충돌 시 최신 파일 우선·진 쪽은 .conflict로
-                  보존) / 올리기·내리기: copy --update(<b>삭제 전파 안 함</b>, 실행 전 미리보기)
-                </>
-              )}
-            </p>
-            <div className="sync-buttons">
-              {!pullOnly && syncMode === 'full' && (
-                <button className="empty-action" disabled={!canRun} onClick={() => run('bi')}>
-                  {runningDirection === 'bi'
-                    ? '양방향 동기화 진행 중...'
-                    : '⇅ 양방향 동기화 (권장)'}
-                </button>
-              )}
-              {!pullOnly && (
-                <button className="empty-action" disabled={!canRun} onClick={() => run('push')}>
-                  {runningDirection === 'push'
-                    ? previewing
-                      ? '올리기 미리보기 중...'
-                      : '올리기 진행 중...'
-                    : '⬆ 올리기 (맥 → 클라우드)'}
-                </button>
-              )}
-              <button className="empty-action" disabled={!canRun} onClick={() => run('pull')}>
-                {runningDirection === 'pull'
-                  ? previewing
-                    ? '내리기 미리보기 중...'
-                    : '내리기 진행 중...'
-                  : '⬇ 내리기 (클라우드 → 맥)'}
-              </button>
-            </div>
-            {needResync && !running && (
-              <div className="sync-status" role="status">
-                <div className="sync-status-main">
-                  <div>
-                    <b>양방향 동기화 첫 실행</b>
-                    <span>
-                      이 폴더 쌍은 기준 상태가 아직 없습니다. 최초 1회 --resync로 양쪽 파일을
-                      합쳐(같은 파일은 맥 쪽 우선) 기준을 만든 뒤부터 삭제·변경이 양방향으로
-                      전파됩니다.
-                    </span>
-                  </div>
-                </div>
-                <button
-                  className="empty-action"
-                  disabled={!canRun}
-                  onClick={() => run('bi', { resync: true, confirmed: true })}
-                >
-                  기준 상태 만들고 동기화
-                </button>
-              </div>
-            )}
-            {preview && !running && (
-              <div className="sync-preview" role="status">
-                <div className="sync-status-main">
-                  <div>
-                    <b>
-                      {directionLabel(preview.direction)} 미리보기 — {preview.items.length}개
-                      {preview.items.length >= 500 ? ' 이상' : ''} 변경 예정
-                    </b>
-                    <span>아래 목록을 확인한 뒤 진행하세요. 진행 전에는 아무것도 복사되지 않았습니다.</span>
-                  </div>
-                </div>
-                <pre className="sync-log sync-preview-list">
-                  {preview.items
-                    .slice(0, 200)
-                    .map((c) => `${c.action === 'copy' ? '복사' : c.action} · ${c.path}`)
-                    .join('\n')}
-                  {preview.items.length > 200 ? `\n... 외 ${preview.items.length - 200}개` : ''}
-                </pre>
-                <div className="sync-buttons">
-                  <button
-                    className="empty-action"
-                    disabled={!canRun}
-                    onClick={() => run(preview.direction, { confirmed: true })}
-                  >
-                    {directionLabel(preview.direction)} 진행
-                  </button>
-                  <button className="header-btn" onClick={() => setPreview(null)}>
-                    취소
-                  </button>
-                </div>
-              </div>
-            )}
-            {running && (
-              <div className="sync-status" role="status" aria-live="polite">
-                <div className="sync-status-main">
-                  <span className="sync-spinner" aria-hidden="true" />
-                  <div>
-                    <b>{runningLabel} 진행 중...</b>
-                    <span>백그라운드에서 계속하면 다른 탭에서 작업할 수 있습니다.</span>
-                  </div>
-                </div>
-                <button className="header-btn danger" onClick={cancelRun}>
-                  중단
-                </button>
-              </div>
-            )}
-            {log.length > 0 && (
-              <pre className="sync-log" ref={logRef}>
-                {log.join('\n')}
-              </pre>
-            )}
-          </>
-        )}
-
-        {!info && <p className="muted pad small">맥미니 rclone 확인 중…</p>}
-
-        <div className="modal-actions">
-          <button className="header-btn" onClick={onMinimize}>
-            {running ? '백그라운드에서 계속' : '접어두기'}
-          </button>
-          <button className="header-btn" onClick={onClose} disabled={running}>
-            닫기
-          </button>
-        </div>
-      </div>
-    </div>
   )
 }
 

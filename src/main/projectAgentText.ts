@@ -1,8 +1,26 @@
-import { extname } from 'node:path'
+import { createRequire } from 'node:module'
+import { dirname, extname, join, sep } from 'node:path'
 import { decodeTextBuffer } from './textEncoding.ts'
 
 const TEXT_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.srt', '.json', '.csv', '.tsv', '.log', '.yml', '.yaml', '.html', '.htm', '.xml', '.js', '.ts', '.tsx', '.jsx', '.css', '.py', '.sh', '.ini', '.toml', '.sql'])
 const MAX_TEXT = 200_000
+
+let cachedPdfJsAssetPaths: { cMapUrl: string; standardFontDataUrl: string } | null | undefined
+
+function pdfJsAssetPaths(): { cMapUrl: string; standardFontDataUrl: string } | null {
+  if (cachedPdfJsAssetPaths !== undefined) return cachedPdfJsAssetPaths
+  try {
+    const req = createRequire(import.meta.url)
+    const pdfjsRoot = dirname(req.resolve('pdfjs-dist/package.json'))
+    cachedPdfJsAssetPaths = {
+      cMapUrl: `${join(pdfjsRoot, 'cmaps')}${sep}`,
+      standardFontDataUrl: `${join(pdfjsRoot, 'standard_fonts')}${sep}`
+    }
+  } catch {
+    cachedPdfJsAssetPaths = null
+  }
+  return cachedPdfJsAssetPaths
+}
 
 export async function projectDocumentText(
   path: string,
@@ -14,7 +32,13 @@ export async function projectDocumentText(
   let truncated = false
   if (ext === '.pdf') {
     const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
-    const task = pdfjs.getDocument({ data: new Uint8Array(bytes), useSystemFonts: true, isEvalSupported: false })
+    const assets = pdfJsAssetPaths()
+    const task = pdfjs.getDocument({
+      data: new Uint8Array(bytes),
+      useSystemFonts: true,
+      isEvalSupported: false,
+      ...(assets ? { cMapUrl: assets.cMapUrl, cMapPacked: true, standardFontDataUrl: assets.standardFontDataUrl } : {})
+    })
     try {
       const document = await task.promise
       const pages: string[] = []

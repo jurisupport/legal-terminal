@@ -1,0 +1,240 @@
+/* Rich-text markdown rendering inside SessionBoard and WorkLogView */
+.sb-md-block {
+  font-size: 12.5px;
+  line-height: 1.58;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.sb-md-block h1,
+.sb-md-block h2,
+.sb-md-block h3,
+.sb-md-block h4,
+.sb-md-block h5,
+.sb-md-block h6 {
+  margin: 0.85em 0 0.35em;
+  color: var(--fg-strong, var(--fg));
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.sb-md-block h1 {
+  font-size: 1.32em;
+  padding-bottom: 0.2em;
+  border-bottom: 1px solid var(--border);
+}
+
+.sb-md-block h2 {
+  font-size: 1.18em;
+  padding-bottom: 0.16em;
+  border-bottom: 1px solid var(--border);
+}
+
+.sb-md-block h3 {
+  font-size: 1.06em;
+}
+
+.sb-md-block h4,
+.sb-md-block h5,
+.sb-md-block h6 {
+  font-size: 1em;
+}
+
+.sb-md-block p {
+  margin: 0.4em 0;
+}
+
+.sb-md-block ul,
+.sb-md-block ol {
+  margin: 0.4em 0;
+  padding-left: 1.45em;
+}
+
+.sb-md-block li {
+  margin: 0.16em 0;
+}
+
+.sb-md-block li > input[type='checkbox'] {
+  margin: 0 5px 0 -1.2em;
+  vertical-align: middle;
+  accent-color: var(--accent);
+}
+
+.sb-md-block strong,
+.sb-md-block b {
+  font-weight: 650;
+  color: var(--fg-strong, var(--fg));
+}
+
+.sb-md-block code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.88em;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+.sb-md-block pre code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
+.sb-md-block .agent-code-block {
+  margin: 0.5em 0;
+  background: var(--bg);
+}
+
+.sb-md-block blockquote {
+  margin: 0.5em 0;
+  padding: 3px 12px;
+  border-left: 3px solid var(--accent);
+  color: var(--fg-muted);
+  background: color-mix(in srgb, var(--bg) 60%, transparent);
+  border-radius: 0 4px 4px 0;
+}
+
+.sb-md-block hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 0.85em 0;
+}
+
+.sb-md-block .sb-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0.55em 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.sb-md-block .sb-table-scroll table {
+  margin: 0;
+  width: 100%;
+  min-width: 0;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.sb-md-block .sb-table-scroll th,
+.sb-md-block .sb-table-scroll td {
+  border: 0;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  padding: 5px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.sb-md-block .sb-table-scroll tr > :last-child {
+  border-right: 0;
+}
+
+.sb-md-block .sb-table-scroll tbody tr:last-child > td {
+  border-bottom: 0;
+}
+
+.sb-md-block .sb-table-scroll th {
+  background: var(--bg);
+  color: var(--fg-strong, var(--fg));
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sb-md-block .sb-table-scroll tbody tr:nth-child(even) {
+  background: color-mix(in srgb, var(--bg) 45%, transparent);
+}
+
+/* Compact rich-text for cards & work-log rows */
+.sb-md-compact {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.sb-md-compact > :first-child {
+  margin-top: 0;
+}
+
+.sb-md-compact > :last-child {
+  margin-bottom: 0;
+}
+
+.sb-md-compact p,
+.sb-md-compact h1,
+.sb-md-compact h2,
+.sb-md-compact h3,
+.sb-md-compact h4,
+.sb-md-compact h5,
+.sb-md-compact h6,
+.sb-md-compact blockquote,
+.sb-md-compact ul,
+.sb-md-compact ol,
+.sb-md-compact pre {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: inherit;
+  line-height: inherit;
+  background: transparent;
+}
+
+.sb-md-compact h1,
+.sb-md-compact h2,
+.sb-md-compact h3,
+.sb-md-compact h4,
+.sb-md-compact h5,
+.sb-md-compact h6,
+.sb-md-compact strong,
+.sb-md-compact b {
+  font-weight: 600;
+  color: var(--fg-strong, var(--fg));
+}
+
+.sb-md-compact ul,
+.sb-md-compact ol {
+  list-style: none;
+}
+
+.sb-md-compact li::before {
+  content: '• ';
+  color: var(--fg-muted);
+}
+
+.sb-md-compact code,
+.sb-md-inline code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.9em;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+
+.sb-md-compact del,
+.sb-md-inline del {
+  text-decoration: line-through;
+  opacity: 0.78;
+}
+
+.sb-md-compact .sb-md-link,
+.sb-md-inline .sb-md-link {
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.sb-md-inline {
+  overflow-wrap: anywhere;
+}
+
+.sb-md-inline strong,
+.sb-md-inline b {
+  font-weight: 700;
+}
+
+.wlog-asked-md {
+  display: inline-block;
+  vertical-align: top;
+  max-width: 100%;
+}

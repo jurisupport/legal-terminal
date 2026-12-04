@@ -11,6 +11,7 @@ const shotDir = path.join(root, '.omx', 'screenshots')
 await fs.mkdir(shotDir, { recursive: true })
 const kanbanShot = path.join(shotDir, 'session-board-kanban.png')
 const casesShot = path.join(shotDir, 'session-board-cases.png')
+const detailShot = path.join(shotDir, 'session-board-detail.png')
 
 const stylesCss = await fs.readFile(path.join(root, 'src/renderer/src/styles.css'), 'utf8')
 await fs.writeFile(path.join(temp, 'app.css'), stylesCss)
@@ -106,8 +107,8 @@ const workLogDays = [
         caseNumber: '2026나7788',
         caseName: '대여금 항소심',
         originDevice: 'android',
-        title: '항소이유서 핵심 판례 조사',
-        workSummary: '대법원 2021다245678 등 소멸시효 중단 관련 판례 4건 정리 완료',
+        title: '항소이유서 **핵심 판례** 조사',
+        workSummary: '**대법원 2021다245678** 등 소멸시효 중단 관련 판례 4건 정리 완료 (\`판례요약.md\` 반영)',
         count: 6,
         lastTs: now - 5 * hour,
         status: 'done',
@@ -128,8 +129,32 @@ window.lt = {
     transcript: async (sessionId) => ({
       sessionId,
       messages: [
-        { id: 'm1', role: 'user', text: '핵심 판례와 입증취지를 정리해 주세요.' },
-        { id: 'm2', role: 'assistant', text: '요청하신 대법원 판례 4건과 증거 대조표를 정리했습니다.' }
+        { id: 'm1', role: 'user', text: '**핵심 판례**와 입증취지를 정리해 주세요. (\`항소이유서.md\` 참고)' },
+        {
+          id: 'm2',
+          role: 'assistant',
+          text: [
+            '## 판례 조사 요약',
+            '',
+            '요청하신 **대법원 판례 4건**과 증거 대조표를 정리했습니다. [판례요약.md](판례요약.md)에도 반영했습니다.',
+            '',
+            '- **소멸시효 중단**: 재판상 청구 및 최고 효력 검토',
+            '- \`항소이유서.md\` 제3장 논거 보강 완료',
+            '',
+            '| 사건번호 | 핵심 쟁점 | 결론 |',
+            '| --- | --- | --- |',
+            '| 대법원 2021다245678 | 소멸시효 중단 범위 | 일부 승소 |',
+            '| 대법원 2019다299800 | 변제충당 순서 | 원심 파기 |',
+            '',
+            '\`\`\`ts',
+            'const interestRate = 0.12',
+            '\`\`\`',
+            '',
+            '> 추가 확인이 필요한 쟁점은 다음 변론기일 전까지 보완하겠습니다.',
+            '',
+            '세부 검토 메모: '.repeat(45)
+          ].join('\\n')
+        }
       ]
     })
   },
@@ -218,9 +243,30 @@ window.uiCheck = async () => {
   document.querySelector('.sb-lane-done .sb-card-reopen-btn').click()
   await wait(() => document.querySelectorAll('.sb-lane-review .sb-card').length === 3 && document.querySelectorAll('.sb-lane-done .sb-card').length === 1, '1-click reopen moves card back to review lane')
 
-  // Open detail modal on done card and inspect transcript + file click
-  document.querySelector('.sb-lane-done .sb-card').click()
+  // Cards render markdown as rich text without raw syntax markers or nested <a>
+  const doneCard = document.querySelector('.sb-lane-done .sb-card')
+  check(doneCard.querySelector('.sb-card-title strong')?.textContent === '핵심 판례', 'card title renders bold markdown')
+  check(doneCard.querySelector('.sb-card-summary strong')?.textContent === '대법원 2021다245678', 'card summary renders bold markdown')
+  check(doneCard.querySelector('.sb-card-summary code')?.textContent === '판례요약.md', 'card summary renders inline code')
+  check(!doneCard.textContent.includes('**'), 'card hides raw markdown markers')
+  check(doneCard.querySelectorAll('a').length === 0, 'card does not nest anchor tags inside clickable card')
+
+  // Open detail modal on done card and inspect rich-text markdown + table + code + file click
+  doneCard.click()
   await wait(() => document.querySelector('.sb-dialog[open]')?.textContent.includes('요청하신 대법원 판례'), 'transcript preview rendered')
+  const dialog = document.querySelector('.sb-dialog[open]')
+  check(dialog.querySelector('.sb-detail-summary strong')?.textContent === '대법원 2021다245678', 'detail summary renders rich markdown')
+  check(dialog.querySelector('.sb-transcript-preview h2')?.textContent === '판례 조사 요약', 'transcript renders markdown heading')
+  check(dialog.querySelector('.sb-transcript-preview .sb-table-scroll table') !== null, 'transcript wraps markdown table in scroll container')
+  check(dialog.querySelector('.sb-transcript-preview .agent-code-block .agent-code-copy-btn') !== null, 'transcript renders highlighted code block with copy button')
+  check(dialog.querySelector('.sb-transcript-preview blockquote') !== null, 'transcript renders blockquote')
+  check(!dialog.querySelector('.sb-transcript-preview').textContent.includes('## '), 'transcript hides raw heading syntax')
+  const toggleBtn = dialog.querySelector('.sb-msg-toggle')
+  check(toggleBtn && toggleBtn.textContent === '전체 보기', 'long message shows expand toggle')
+  toggleBtn.click()
+  await wait(() => dialog.querySelector('.sb-msg-toggle')?.textContent === '접기', 'expand toggle expands full message')
+  dialog.querySelector('.sb-transcript-preview a').click()
+  check(window.events.at(-1)[0] === 'openFile' && window.events.at(-1)[1] === '/cases/2026나7788/판례요약.md', 'markdown file link opens resolved file')
   document.querySelector('.sb-dialog .sb-file-chip').click()
   check(window.events.at(-1)[0] === 'openFile', 'file chip opens file')
   document.querySelector('.sb-dialog .sb-dialog-head button').click()
@@ -263,6 +309,11 @@ app.whenReady().then(async () => {
     await w.webContents.executeJavaScript('new Promise(r => setTimeout(r, 120))')
     fs.writeFileSync(${JSON.stringify(casesShot)}, (await w.webContents.capturePage()).toPNG())
     await w.webContents.executeJavaScript('[...document.querySelectorAll(".sb-view-tabs button")].find(b => b.textContent.trim() === "상태별 보드").click()')
+    await w.webContents.executeJavaScript('new Promise(r => setTimeout(r, 80))')
+    await w.webContents.executeJavaScript('document.querySelector(".sb-lane-done .sb-card").click()')
+    await w.webContents.executeJavaScript('new Promise(r => setTimeout(r, 180))')
+    fs.writeFileSync(${JSON.stringify(detailShot)}, (await w.webContents.capturePage()).toPNG())
+    await w.webContents.executeJavaScript('document.querySelector(".sb-dialog .sb-dialog-head button").click()')
     await w.webContents.executeJavaScript('new Promise(r => setTimeout(r, 80))')
     const res = await w.webContents.executeJavaScript('window.uiCheck()')
     console.log('SESSION_BOARD_UI_RESULT ' + JSON.stringify(res))

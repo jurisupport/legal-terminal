@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import type { SessionTranscript, SshProfile, WorkLogDay, WorkLogFile, WorkLogItem, WorkLogStatus } from '../env'
+import { BoardMarkdown } from './BoardMarkdown'
 
 const WORK_LOG_DAYS = 30
 
@@ -292,10 +293,10 @@ export default function WorkLogView({
                 </div>
                 <div className="wlog-what">
                   <div className="wlog-asked">
-                    {e.firstText || e.title || '(지시 없음)'}
+                    <BoardMarkdown text={e.firstText || e.title || '(지시 없음)'} variant="inline" />
                     {!e.board && e.count > 1 && <span className="wlog-muted"> 외 지시 {e.count - 1}건</span>}
                   </div>
-                  {e.workSummary && <div className="wlog-did">{e.workSummary}</div>}
+                  {e.workSummary && <BoardMarkdown text={e.workSummary} variant="compact" className="wlog-did" />}
                   <FileChips files={e.files} onOpen={openFile?.(e)} />
                   {e.board && e.board.children.length > 0 && (
                     <div className="wlog-children">
@@ -533,7 +534,7 @@ function WorkLogDetail({
       <section>
         <h3>시킨 일</h3>
         {item.board ? (
-          <p>{item.firstText}</p>
+          <BoardMarkdown text={item.firstText || ''} variant="block" cwd={item.cwd} onOpenFile={onOpenFile} />
         ) : transcript === undefined ? (
           <p className="wlog-muted">대화 기록을 읽는 중…</p>
         ) : asked.length ? (
@@ -541,17 +542,23 @@ function WorkLogDetail({
             {asked.map((m) => (
               <li key={m.id}>
                 <span className="wlog-muted">{timeLabel(m.timestamp!)} </span>
-                {m.text.replace(/\s+/g, ' ').slice(0, 300)}
+                <BoardMarkdown text={m.text} variant="compact" className="wlog-asked-md" />
               </li>
             ))}
           </ol>
+        ) : item.firstText ? (
+          <BoardMarkdown text={item.firstText} variant="block" cwd={item.cwd} onOpenFile={onOpenFile} />
         ) : (
-          <p>{item.firstText ?? '(기록 없음)'}</p>
+          <p className="wlog-muted">(기록 없음)</p>
         )}
       </section>
       <section>
         <h3>한 일</h3>
-        <p>{item.workSummary ?? <span className="wlog-muted">요약이 아직 없습니다.</span>}</p>
+        {item.workSummary ? (
+          <BoardMarkdown text={item.workSummary} variant="block" cwd={item.cwd} onOpenFile={onOpenFile} />
+        ) : (
+          <p className="wlog-muted">요약이 아직 없습니다.</p>
+        )}
       </section>
       {item.board && item.board.children.length > 0 && (
         <section>

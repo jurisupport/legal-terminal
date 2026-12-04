@@ -667,7 +667,7 @@
 
 /* 상세 및 새 세션 모달 */
 .sb-dialog {
-  width: min(720px, 92vw);
+  width: min(740px, 92vw);
   max-height: 86vh;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -677,6 +677,10 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+
+.sb-dialog:has(.sb-table-scroll) {
+  width: min(920px, 94vw);
 }
 
 .sb-dialog-compact {
@@ -771,8 +775,7 @@
 .sb-detail-summary {
   margin: 0;
   font-size: 13px;
-  line-height: 1.5;
-  white-space: pre-wrap;
+  line-height: 1.55;
   overflow-wrap: anywhere;
   padding: 10px 12px;
   border-radius: 6px;
@@ -836,9 +839,42 @@
 
 .sb-msg-text {
   font-size: 12.5px;
-  line-height: 1.45;
-  white-space: pre-wrap;
+  line-height: 1.55;
   overflow-wrap: anywhere;
+}
+
+.sb-msg-text.is-clamped {
+  position: relative;
+  max-height: 220px;
+  overflow: hidden;
+}
+
+.sb-msg-text.is-clamped::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 44px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--bg-alt));
+}
+
+.sb-msg-toggle {
+  align-self: flex-start;
+  margin-top: 2px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--link, var(--fg-muted));
+  border-radius: 4px;
+  padding: 2px 9px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.sb-msg-toggle:hover {
+  border-color: var(--accent);
+  color: var(--fg-strong, var(--fg));
 }
 
 .sb-dialog-foot {

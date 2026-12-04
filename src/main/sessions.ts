@@ -1815,3 +1815,233 @@ export async function listWorkLogDepartments(): Promise<WorkLogDepartment[]> {
   for (const team of lists.flat()) if (!byName.has(team.name)) byName.set(team.name, { name: team.name, color: team.color, description: team.description })
   return [...byName.values()]
 }
+
+// ── PC↔모바일 세션 보드 상태(오버라이드 + 실시간 열린 탭 현황) 공용 파일 동기화 ──
+
+function sharedBoardStatePath(): string {
+  return join(homedir(), '.claude', 'legal-terminal-board-state.json')
+}
+
+function extractOverrideSid(key: string): string | undefined {
+  if (key.startsWith('sid:')) return key.slice(4) || undefined
+  if (key.startsWith('session:')) {
+    const idx = key.lastIndexOf(':')
+    if (idx > 'session:'.length) return key.slice(idx + 1) || undefined
+  }
+  return undefined
+}
+
+function sanitizeBoardOverrides(raw: unknown): Record<string, { state: 'done' | 'review'; at: number }> {
+  if (!raw || typeof raw !== 'object') return {}
+  const out: Record<string, { state: 'done' | 'review'; at: number }> = {}
+  const put = (k: string, v: { state: 'done' | 'review'; at: number }): void => {
+    const prev = out[k]
+    if (!prev || v.at >= prev.at) out[k] = v
+  }
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!k || !v || typeof v !== 'object') continue
+    const rec = v as { state?: unknown; at?: unknown }
+    if ((rec.state === 'done' || rec.state === 'review') && typeof rec.at === 'number' && Number.isFinite(rec.at)) {
+      const entry: { state: 'done' | 'review'; at: number } = { state: rec.state, at: Math.trunc(rec.at) }
+      put(k, entry)
+      const sid = extractOverrideSid(k)
+      if (sid) put(`sid:${sid}`, entry)
+    }
+  }
+  return Object.fromEntries(Object.entries(out).sort((a, b) => b[1].at - a[1].at).slice(0, 600))
+}
+
+function mergeBoardOverridesMap(
+  a: Record<string, { state: 'done' | 'review'; at: number }>,
+  b: Record<string, { state: 'done' | 'review'; at: number }>
+): Record<string, { state: 'done' | 'review'; at: number }> {
+  return sanitizeBoardOverrides({ ...a, ...b })
+}
+
+async function readLocalBoardState(): Promise<{
+  version: 1
+  updatedAt: number
+  overrides: Record<string, { state: 'done' | 'review'; at: number }>
+  liveSnapshots?: unknown[]
+}> {
+  try {
+    const raw = JSON.parse(await readFile(sharedBoardStatePath(), 'utf8')) as {
+      version?: number
+      updatedAt?: number
+      overrides?: unknown
+      liveSnapshots?: unknown
+    }
+    return {
+      version: 1,
+      updatedAt: typeof raw?.updatedAt === 'number' ? raw.updatedAt : 0,
+      overrides: sanitizeBoardOverrides(raw?.overrides),
+      liveSnapshots: Array.isArray(raw?.liveSnapshots) ? raw.liveSnapshots : undefined
+    }
+  } catch {
+    return { version: 1, updatedAt: 0, overrides: {} }
+  }
+}
+
+function readRemoteBoardStateOverSsh(ssh: SshConn): Promise<Record<string, { state: 'done' | 'review'; at: number }>> {
+  return new Promise((resolve) => {
+    const cmd = "cat \"$HOME/.claude/legal-terminal-board-state.json\" 2>/dev/null || true"
+    execFile(
+      sshBin,
+      [...buildSshArgs(ssh, { usage: 'oneshot' }), cmd],
+      { timeout: 12_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout.trim()) {
+          resolve({})
+          return
+        }
+        try {
+          const parsed = JSON.parse(stdout.trim()) as { overrides?: unknown }
+          resolve(sanitizeBoardOverrides(parsed?.overrides))
+        } catch {
+          resolve({})
+        }
+      }
+    )
+  })
+}
+
+function pushRemoteBoardStateOverSsh(
+  ssh: SshConn,
+  payload: { overrides: Record<string, { state: 'done' | 'review'; at: number }>; liveSnapshots?: unknown[] }
+): Promise<Record<string, { state: 'done' | 'review'; at: number }>> {
+  return new Promise((resolve) => {
+    const py = [
+      'command -v python3 >/dev/null 2>&1 || exit 0',
+      "python3 - <<'PY'",
+      'import json, os, sys, time',
+      "incoming = json.loads(sys.stdin.read() or '{}')",
+      "path = os.path.expanduser('~/.claude/legal-terminal-board-state.json')",
+      "cur = {'version': 1, 'updatedAt': 0, 'overrides': {}}",
+      'try:',
+      "    with open(path, encoding='utf-8') as fh:",
+      '        loaded = json.load(fh)',
+      '        if isinstance(loaded, dict): cur = loaded',
+      'except Exception: pass',
+      'merged = {}',
+      'def put(k, v):',
+      '    prev = merged.get(k)',
+      "    if not prev or v['at'] >= prev['at']: merged[k] = v",
+      "for src in (cur.get('overrides'), incoming.get('overrides')):",
+      '    if not isinstance(src, dict): continue',
+      '    for k, v in src.items():',
+      '        if not isinstance(k, str) or not k or not isinstance(v, dict): continue',
+      "        st = v.get('state'); at = v.get('at')",
+      "        if st not in ('done', 'review') or not isinstance(at, (int, float)): continue",
+      "        entry = {'state': st, 'at': int(at)}",
+      '        put(k, entry)',
+      "        if k.startswith('session:') and k.rfind(':') > 8: put('sid:' + k[k.rfind(':')+1:], entry)",
+      "top = dict(sorted(merged.items(), key=lambda kv: kv[1]['at'], reverse=True)[:600])",
+      "cur['version'] = 1",
+      "cur['updatedAt'] = int(time.time() * 1000)",
+      "cur['overrides'] = top",
+      "if isinstance(incoming.get('liveSnapshots'), list): cur['liveSnapshots'] = incoming['liveSnapshots'][:300]",
+      'os.makedirs(os.path.dirname(path), exist_ok=True)',
+      "tmp = path + '.' + str(os.getpid()) + '.tmp'",
+      "with open(tmp, 'w', encoding='utf-8') as fh: json.dump(cur, fh, ensure_ascii=False)",
+      'os.replace(tmp, path)',
+      "print(json.dumps({'overrides': top}, ensure_ascii=False))",
+      'PY'
+    ].join('\n')
+    const child = execFile(
+      sshBin,
+      [...buildSshArgs(ssh, { usage: 'oneshot' }), py],
+      { timeout: 15_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout.trim()) {
+          resolve({})
+          return
+        }
+        try {
+          const parsed = JSON.parse(stdout.trim()) as { overrides?: unknown }
+          resolve(sanitizeBoardOverrides(parsed?.overrides))
+        } catch {
+          resolve({})
+        }
+      }
+    )
+    child.stdin?.end(JSON.stringify(payload))
+  })
+}
+
+export async function loadSharedBoardState(): Promise<{
+  version: 1
+  updatedAt: number
+  overrides: Record<string, { state: 'done' | 'review'; at: number }>
+  liveSnapshots?: unknown[]
+}> {
+  const [local, settings] = await Promise.all([
+    readLocalBoardState(),
+    getSettings().catch(() => ({}) as { sshProfiles?: SshProfile[] })
+  ])
+  const profiles = settings.sshProfiles ?? []
+  const remoteOverridesList = await Promise.all(
+    profiles.map((p) => readRemoteBoardStateOverSsh(p).catch(() => ({})))
+  )
+  let merged = local.overrides
+  for (const r of remoteOverridesList) merged = mergeBoardOverridesMap(merged, r)
+  return {
+    version: 1,
+    updatedAt: Math.max(local.updatedAt, Date.now()),
+    overrides: merged,
+    liveSnapshots: local.liveSnapshots
+  }
+}
+
+export async function saveSharedBoardState(patch: {
+  overrides?: Record<string, { state: 'done' | 'review'; at: number }>
+  liveSnapshots?: unknown[]
+}): Promise<{
+  ok: boolean
+  state: {
+    version: 1
+    updatedAt: number
+    overrides: Record<string, { state: 'done' | 'review'; at: number }>
+    liveSnapshots?: unknown[]
+  }
+}> {
+  const [current, settings] = await Promise.all([
+    readLocalBoardState(),
+    getSettings().catch(() => ({}) as { sshProfiles?: SshProfile[] })
+  ])
+  let nextOverrides = patch?.overrides
+    ? mergeBoardOverridesMap(current.overrides, sanitizeBoardOverrides(patch.overrides))
+    : current.overrides
+  const nextLive = Array.isArray(patch?.liveSnapshots) ? patch.liveSnapshots.slice(0, 300) : current.liveSnapshots
+  const profiles = settings.sshProfiles ?? []
+  if (profiles.length) {
+    const remoteMerged = await Promise.all(
+      profiles.map((p) => {
+        const profileLive = nextLive?.filter((item) => {
+          const rec = item as { profileId?: string } | null
+          return !rec?.profileId || rec.profileId === p.id
+        })
+        return pushRemoteBoardStateOverSsh(p, {
+          overrides: nextOverrides,
+          liveSnapshots: profileLive
+        }).catch(() => ({}))
+      })
+    )
+    for (const r of remoteMerged) nextOverrides = mergeBoardOverridesMap(nextOverrides, r)
+  }
+  const next = {
+    version: 1 as const,
+    updatedAt: Date.now(),
+    overrides: nextOverrides,
+    liveSnapshots: nextLive
+  }
+  try {
+    const file = sharedBoardStatePath()
+    await mkdir(dirname(file), { recursive: true })
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+    await writeFile(tmp, JSON.stringify(next, null, 2), 'utf8')
+    await rename(tmp, file)
+    return { ok: true, state: next }
+  } catch {
+    return { ok: false, state: next }
+  }
+}

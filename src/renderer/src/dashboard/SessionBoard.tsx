@@ -4,6 +4,7 @@ import {
   buildSessionBoardItems,
   filterSessionBoardItems,
   groupSessionBoardByCase,
+  mergeSessionBoardOverrides,
   summarizeSessionBoard,
   type LiveSessionSnapshot,
   type SessionBoardCaseRef,
@@ -17,6 +18,7 @@ import {
 } from '../../../shared/sessionBoard'
 import type { JsCase, SessionTranscript, SshConn, SshProfile, WorkLogDay } from '../env'
 import { partyNames as formatJsParties } from './caseUtils'
+import { BoardMarkdown } from './BoardMarkdown'
 import WorkLogView from './WorkLogView'
 import './SessionBoard.css'
 
@@ -207,9 +209,15 @@ function SessionCard({
       <div className="sb-card-case" title={item.caseLabel}>
         {item.caseLabel}
       </div>
-      <div className="sb-card-title">{item.title}</div>
+      <div className="sb-card-title">
+        <BoardMarkdown text={item.title} variant="inline" />
+      </div>
       {(item.summary || item.firstText) && (
-        <p className="sb-card-summary">{item.summary || item.firstText}</p>
+        <BoardMarkdown
+          text={item.summary || item.firstText || ''}
+          variant="compact"
+          className="sb-card-summary"
+        />
       )}
       {item.statusReason && <div className="sb-card-reason">{item.statusReason}</div>}
 
@@ -259,6 +267,38 @@ function SessionCard({
         </div>
       </div>
     </article>
+  )
+}
+
+function TranscriptPreviewMessage({
+  message,
+  cwd,
+  onOpenFile
+}: {
+  message: SessionTranscript['messages'][number]
+  cwd?: string
+  onOpenFile: (path: string) => void
+}): JSX.Element {
+  const [expanded, setExpanded] = useState(false)
+  const isLong = message.text.length > 600 || message.text.split('\n').length > 10
+
+  return (
+    <div className={`sb-msg sb-msg-${message.role}`}>
+      <span className="sb-msg-role">{message.role === 'user' ? '지시' : 'AI'}</span>
+      <div className={`sb-msg-text${isLong && !expanded ? ' is-clamped' : ''}`}>
+        <BoardMarkdown text={message.text} variant="block" cwd={cwd} onOpenFile={onOpenFile} />
+      </div>
+      {isLong && (
+        <button
+          type="button"
+          className="sb-msg-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? '접기' : '전체 보기'}
+        </button>
+      )}
+    </div>
   )
 }
 
@@ -345,7 +385,9 @@ function SessionDetailDialog({
             {item.originDevice === 'android' && <span className="sb-pill sb-pill-mobile">모바일</span>}
             {item.provider && <span className="sb-pill">{item.provider}</span>}
           </div>
-          <h2>{item.title}</h2>
+          <h2>
+            <BoardMarkdown text={item.title} variant="inline" />
+          </h2>
           <div className="sb-dialog-sub">{item.caseLabel}</div>
         </div>
         <button type="button" className="sb-btn" onClick={onClose}>
@@ -380,7 +422,14 @@ function SessionDetailDialog({
         {(item.summary || item.firstText) && (
           <section className="sb-detail-section">
             <h3>작업 요약</h3>
-            <p className="sb-detail-summary">{item.summary || item.firstText}</p>
+            <div className="sb-detail-summary">
+              <BoardMarkdown
+                text={item.summary || item.firstText || ''}
+                variant="block"
+                cwd={item.cwd}
+                onOpenFile={(path) => onOpenFile(path, item.profileId)}
+              />
+            </div>
             {item.statusReason && <p className="sb-card-reason">상태 사유: {item.statusReason}</p>}
           </section>
         )}
@@ -418,13 +467,12 @@ function SessionDetailDialog({
           {previewMessages.length > 0 && (
             <div className="sb-transcript-preview">
               {previewMessages.map((m) => (
-                <div key={m.id} className={`sb-msg sb-msg-${m.role}`}>
-                  <span className="sb-msg-role">{m.role === 'user' ? '지시' : 'AI'}</span>
-                  <div className="sb-msg-text">
-                    {m.text.slice(0, 600)}
-                    {m.text.length > 600 ? '…' : ''}
-                  </div>
-                </div>
+                <TranscriptPreviewMessage
+                  key={m.id}
+                  message={m}
+                  cwd={item.cwd}
+                  onOpenFile={(path) => onOpenFile(path, item.profileId)}
+                />
               ))}
             </div>
           )}
@@ -751,6 +799,29 @@ export default function SessionBoard({
   }, [requiredDays, refreshNonce])
 
   useEffect(() => {
+    const loadBoardState = window.lt?.sessions?.loadBoardState
+    const saveBoardState = window.lt?.sessions?.saveBoardState
+    if (!loadBoardState) return
+    let alive = true
+    void loadBoardState()
+      .then((remote) => {
+        if (!alive || !remote) return
+        setOverrides((prev) => {
+          const merged = mergeSessionBoardOverrides(prev, remote.overrides)
+          saveOverrides(merged)
+          if (JSON.stringify(merged) !== JSON.stringify(remote.overrides ?? {})) {
+            void saveBoardState?.({ overrides: merged }).catch(() => {})
+          }
+          return merged
+        })
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [refreshNonce])
+
+  useEffect(() => {
     const listCases = window.lt?.js?.listCases
     if (!listCases) return
     let alive = true
@@ -811,10 +882,14 @@ export default function SessionBoard({
         ...prev,
         [item.overrideKey]: { state: targetState, at: stamp }
       }
+      if (item.sessionId) {
+        next[`sid:${item.sessionId}`] = { state: targetState, at: stamp }
+      }
       if (item.tabId) {
         next[`tab:${item.tabId}`] = { state: targetState, at: stamp }
       }
       saveOverrides(next)
+      void window.lt?.sessions?.saveBoardState?.({ overrides: next }).catch(() => {})
       return next
     })
   }

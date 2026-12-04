@@ -18,6 +18,61 @@ export interface SessionBoardOverride {
 
 export type SessionBoardOverrides = Record<string, SessionBoardOverride>
 
+export interface SharedBoardState {
+  version: 1
+  updatedAt: number
+  overrides: SessionBoardOverrides
+  liveSnapshots?: LiveSessionSnapshot[]
+}
+
+function extractSessionIdFromOverrideKey(key: string): string | undefined {
+  if (key.startsWith('sid:')) return key.slice(4) || undefined
+  if (key.startsWith('session:')) {
+    const lastColon = key.lastIndexOf(':')
+    if (lastColon > 'session:'.length) return key.slice(lastColon + 1) || undefined
+  }
+  return undefined
+}
+
+export function mergeSessionBoardOverrides(
+  a?: SessionBoardOverrides | null,
+  b?: SessionBoardOverrides | null
+): SessionBoardOverrides {
+  const merged: SessionBoardOverrides = {}
+  const record = (k: string, v: SessionBoardOverride): void => {
+    const existing = merged[k]
+    if (!existing || v.at >= existing.at) merged[k] = { state: v.state, at: v.at }
+  }
+  for (const source of [a, b]) {
+    if (!source || typeof source !== 'object') continue
+    for (const [k, v] of Object.entries(source)) {
+      if (!k || !v || typeof v !== 'object') continue
+      if ((v.state !== 'done' && v.state !== 'review') || typeof v.at !== 'number' || !Number.isFinite(v.at)) continue
+      record(k, v)
+      const sid = extractSessionIdFromOverrideKey(k)
+      if (sid) record(`sid:${sid}`, v)
+    }
+  }
+  return Object.fromEntries(
+    Object.entries(merged)
+      .sort((x, y) => y[1].at - x[1].at)
+      .slice(0, 600)
+  )
+}
+
+function resolveOverride(
+  overrides: SessionBoardOverrides,
+  keys: (string | undefined)[]
+): SessionBoardOverride | undefined {
+  let best: SessionBoardOverride | undefined
+  for (const key of keys) {
+    if (!key) continue
+    const candidate = overrides[key]
+    if (candidate && (!best || candidate.at > best.at)) best = candidate
+  }
+  return best
+}
+
 export interface SessionBoardCaseRef {
   caseNumber?: string | null
   caseName?: string | null
@@ -357,7 +412,12 @@ export function buildSessionBoardItems(
       ? `session:${live.profileId || matchedLog?.profileId || 'local'}:${resolvedSessionId}`
       : `tab:${live.tabId}`
     const lastTs = Math.max(live.createdAt ?? 0, matchedLog?.lastTs ?? 0) || now
-    const override = overrides[overrideKey] ?? overrides[`tab:${live.tabId}`]
+    const override = resolveOverride(overrides, [
+      overrideKey,
+      resolvedSessionId ? `sid:${resolvedSessionId}` : undefined,
+      resolvedSessionId ? `session:local:${resolvedSessionId}` : undefined,
+      `tab:${live.tabId}`
+    ])
     const classified = classifyLiveSession(live, lastTs, override)
     const displayTitle =
       live.sessionTitle?.trim() ||
@@ -422,7 +482,12 @@ export function buildSessionBoardItems(
       isGeneralChat
     })
     const overrideKey = `session:${logKey}`
-    const classified = classifyWorkLogSession(log, overrides[overrideKey])
+    const override = resolveOverride(overrides, [
+      overrideKey,
+      `sid:${log.sessionId}`,
+      `session:local:${log.sessionId}`
+    ])
+    const classified = classifyWorkLogSession(log, override)
     items.push({
       key: `log:${logKey}`,
       overrideKey,

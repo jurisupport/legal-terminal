@@ -49,7 +49,6 @@ import {
   searchRemoteDirs,
   testSshConnection
 } from './ssh'
-import { remoteRcloneInfo, runRemoteSync, cancelSync, type RemoteSyncOpts } from './sync'
 import { disposeSshControlMasters } from './sshOptions'
 import {
   isRemote,
@@ -83,6 +82,8 @@ import {
   listSessionsByCase,
   listWorkLog,
   listWorkLogDepartments,
+  loadSharedBoardState,
+  saveSharedBoardState,
   setSessionDepartment,
   readSessionTranscript,
   rememberSessionMeta,
@@ -979,11 +980,6 @@ ipcMain.handle('ssh:clearDirCache', () => {
   return { ok: true }
 })
 
-// ── rclone 동기화 IPC (클라우드 경유: 맥에서 rclone 실행) ──
-ipcMain.handle('sync:remoteInfo', (_e, profile: SshProfile) => remoteRcloneInfo(profile))
-ipcMain.handle('sync:run', (e, opts: RemoteSyncOpts) => runRemoteSync(opts, e.sender))
-ipcMain.on('sync:cancel', () => cancelSync())
-
 // 사건 cwd의 현재 claude 세션 제목(transcript ai-title). since 이후 세션만.
 ipcMain.handle('sessions:current', (_e, p: { cwd: string; since?: number; ssh?: SshProfile }) =>
   currentSession(p.cwd, p.since ?? 0, p.ssh)
@@ -1012,6 +1008,8 @@ setBoardWorkLogReader(async (team) => {
   return departmentDayDigest(days, team, dateKeyLocal(Date.now()))
 })
 ipcMain.handle('sessions:workLogDepartments', () => listWorkLogDepartments())
+ipcMain.handle('sessions:loadBoardState', () => loadSharedBoardState())
+ipcMain.handle('sessions:saveBoardState', (_e, patch: Parameters<typeof saveSharedBoardState>[0]) => saveSharedBoardState(patch))
 ipcMain.handle('sessions:setDepartment', (_e, input: Parameters<typeof setSessionDepartment>[0]) => setSessionDepartment(input))
 ipcMain.handle('sessions:workLog', async (_e, p: { days?: number; quick?: boolean } | undefined) => {
   const days = p?.days ?? 30

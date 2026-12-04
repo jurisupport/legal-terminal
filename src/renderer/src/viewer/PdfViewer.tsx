@@ -268,7 +268,16 @@ export default function PdfViewer({
         worker = new pdfjs.PDFWorker({
           port: workerPort
         } as unknown as ConstructorParameters<typeof pdfjs.PDFWorker>[0])
-        loadingTask = pdfjs.getDocument({ data: new Uint8Array(ab), worker })
+        const baseHref = typeof window !== 'undefined' ? window.location?.href : undefined
+        const cMapUrl = baseHref ? new URL('./pdfjs/cmaps/', baseHref).href : undefined
+        const standardFontDataUrl = baseHref ? new URL('./pdfjs/standard_fonts/', baseHref).href : undefined
+        loadingTask = pdfjs.getDocument({
+          data: new Uint8Array(ab),
+          worker,
+          ...(cMapUrl ? { cMapUrl, cMapPacked: true } : {}),
+          ...(standardFontDataUrl ? { standardFontDataUrl } : {}),
+          useWorkerFetch: false
+        })
         loadingTask.onPassword = (updatePassword: (password: string) => void, reason: number) => {
           if (cancelled) return
           passwordCallbackRef.current = (password: string): void => {

@@ -24,7 +24,7 @@ const NAV_ITEMS: { id: SettingsCategoryId; label: string }[] = [
   { id: 'ai', label: 'AI · 에이전트' },
   { id: 'integrations', label: '연동 · 음성' },
   { id: 'drafting', label: '서면 · 출력' },
-  { id: 'remote', label: '원격 · 동기화' }
+  { id: 'remote', label: '원격 · SSH' }
 ]
 
 interface SettingsShellProps {

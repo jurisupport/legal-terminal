@@ -1271,32 +1271,6 @@ const api = {
     clearDirCache: (): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke('ssh:clearDirCache')
   },
-  sync: {
-    remoteInfo: (
-      profile: SshProfile
-    ): Promise<{ installed: boolean; remotes: string[]; error?: string }> =>
-      ipcRenderer.invoke('sync:remoteInfo', profile),
-    run: (opts: {
-      profile: SshProfile
-      direction: 'pull' | 'push' | 'bi'
-      mode?: 'full' | 'folders' | 'file'
-      macFolder: string
-      dest: string
-      dryRun?: boolean
-      resync?: boolean
-    }): Promise<{
-      ok: boolean
-      code: number | null
-      error?: string
-      changes?: { path: string; action: string }[]
-    }> => ipcRenderer.invoke('sync:run', opts),
-    cancel: (): void => ipcRenderer.send('sync:cancel'),
-    onProgress: (cb: (line: string) => void): (() => void) => {
-      const listener = (_e: unknown, line: string): void => cb(line)
-      ipcRenderer.on('sync:progress', listener)
-      return () => ipcRenderer.removeListener('sync:progress', listener)
-    }
-  },
   sessions: {
     current: (
       cwd: string,
@@ -1320,6 +1294,17 @@ const api = {
     workLog: (days?: number, options?: { quick?: boolean }): Promise<WorkLogDay[]> =>
       ipcRenderer.invoke('sessions:workLog', { days, quick: options?.quick }),
     workLogDepartments: (): Promise<WorkLogDepartment[]> => ipcRenderer.invoke('sessions:workLogDepartments'),
+    loadBoardState: (): Promise<{
+      version: 1
+      updatedAt: number
+      overrides: Record<string, { state: 'done' | 'review'; at: number }>
+      liveSnapshots?: unknown[]
+    }> => ipcRenderer.invoke('sessions:loadBoardState'),
+    saveBoardState: (patch: {
+      overrides?: Record<string, { state: 'done' | 'review'; at: number }>
+      liveSnapshots?: unknown[]
+    }): Promise<{ ok: boolean; state: { version: 1; updatedAt: number; overrides: Record<string, { state: 'done' | 'review'; at: number }>; liveSnapshots?: unknown[] } }> =>
+      ipcRenderer.invoke('sessions:saveBoardState', patch),
     setDepartment: (input: SessionDepartmentInput): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke('sessions:setDepartment', input),
     byFolder: (q: CaseActivityQuery): Promise<FolderActivity[]> =>

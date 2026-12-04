@@ -1019,9 +1019,15 @@ async function extractFolderAttachmentContent(path: string): Promise<ExtractedAt
 
 async function extractPdfAttachmentText(path: string): Promise<ExtractedAttachmentContent> {
   const ab = await window.lt.fs.readBytes(path)
+  const baseHref = typeof window !== 'undefined' ? window.location?.href : undefined
+  const cMapUrl = baseHref ? new URL('./pdfjs/cmaps/', baseHref).href : undefined
+  const standardFontDataUrl = baseHref ? new URL('./pdfjs/standard_fonts/', baseHref).href : undefined
   const loadingTask = pdfjs.getDocument({
     data: new Uint8Array(ab),
-    worker: createAgentPdfWorker()
+    worker: createAgentPdfWorker(),
+    ...(cMapUrl ? { cMapUrl, cMapPacked: true } : {}),
+    ...(standardFontDataUrl ? { standardFontDataUrl } : {}),
+    useWorkerFetch: false
   })
   let doc: PDFDocumentProxy | null = null
   try {

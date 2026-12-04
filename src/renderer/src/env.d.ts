@@ -596,7 +596,6 @@ export interface AppSettings {
   remotePickerSortMode?: string
   remoteDirectoryCache?: boolean
   remoteFileCache?: boolean
-  syncAutoPushOnSave?: boolean
   sshProfiles?: SshProfile[]
 }
 
@@ -1182,27 +1181,6 @@ export interface LtApi {
     ) => Promise<{ ok: true; cwd: string } | { ok: false; error: string }>
     clearDirCache: () => Promise<{ ok: boolean; error?: string }>
   }
-  sync: {
-    remoteInfo: (
-      profile: SshProfile
-    ) => Promise<{ installed: boolean; remotes: string[]; error?: string }>
-    run: (opts: {
-      profile: SshProfile
-      direction: 'pull' | 'push' | 'bi'
-      mode?: 'full' | 'folders' | 'file'
-      macFolder: string
-      dest: string
-      dryRun?: boolean
-      resync?: boolean
-    }) => Promise<{
-      ok: boolean
-      code: number | null
-      error?: string
-      changes?: { path: string; action: string }[]
-    }>
-    cancel: () => void
-    onProgress: (cb: (line: string) => void) => () => void
-  }
   sessions: {
     current: (
       cwd: string,
@@ -1220,6 +1198,24 @@ export interface LtApi {
     byCase: (q: CaseActivityQuery) => Promise<Record<string, CaseActivity>>
     workLog: (days?: number, options?: { quick?: boolean }) => Promise<WorkLogDay[]>
     workLogDepartments: () => Promise<WorkLogDepartment[]>
+    loadBoardState: () => Promise<{
+      version: 1
+      updatedAt: number
+      overrides: Record<string, { state: 'done' | 'review'; at: number }>
+      liveSnapshots?: unknown[]
+    }>
+    saveBoardState: (patch: {
+      overrides?: Record<string, { state: 'done' | 'review'; at: number }>
+      liveSnapshots?: unknown[]
+    }) => Promise<{
+      ok: boolean
+      state: {
+        version: 1
+        updatedAt: number
+        overrides: Record<string, { state: 'done' | 'review'; at: number }>
+        liveSnapshots?: unknown[]
+      }
+    }>
     setDepartment: (input: SessionDepartmentInput) => Promise<{ ok: boolean; error?: string }>
     byFolder: (q: CaseActivityQuery) => Promise<FolderActivity[]>
   }
