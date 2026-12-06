@@ -84,6 +84,9 @@ function runApp({ root, temp, screenshot }) {
     if (channel === 'todo:capabilities') return { ok: true, capabilities: {} }
     if (['fs:list', 'fs:listPdfs'].includes(channel)) return []
     if (channel === 'fs:listDocumentDrafts') return { ok: true, entries: [] }
+    if (channel === 'case:pairingsForCase') return []
+    if (channel === 'sessions:saveBoardState') return { ok: true }
+    if (channel === 'sessions:loadBoardState') return { version: 1, updatedAt: 0, overrides: {} }
     if (['case:getPairing', 'case:getJsPairing', 'sessions:current'].includes(channel)) return null
     if (channel === 'sessions:remember') return { ok: true }
     if (channel === 'sessions:list') {

@@ -8,6 +8,7 @@ import * as mcp from '../src/main/agent/agentMcp.ts'
 import * as projectMcp from '../src/main/agent/projectMcpConfig.ts'
 import * as executionLock from '../src/main/agent/agentExecutionLock.ts'
 import * as media from '../src/shared/media.ts'
+import * as caseWorkFolder from '../src/shared/caseWorkFolder.ts'
 const token = 'synthetic-agent-jurisupport-secret-20260914'
 const connection = { token, epoch: 1, tools: ['list_tasks', 'get_task', 'update_task', 'create_task', 'delete_case', 'send_email'] }
 const full = (name) => `mcp__${mcp.MANAGED_MCP}__${name}`
@@ -59,6 +60,8 @@ const ctx={exports:serviceExports,console,process,Buffer,AbortController,URL,URL
       constructor(options){launches.push([options.sshBin,[...options.sshArgs,options.command]]);return nextProcess??new FakeProcess()}
     }}
     if(name==='../../shared/media')return media
+    if(name==='../../shared/caseWorkFolder')return caseWorkFolder
+    if(name==='./claudeTranscriptMove')return {moveClaudeTranscript:async()=>({ok:true,moved:false})}
     if(name==='./agentPrompt')return{currentAgentContext:async()=>'',prependAgentContext:(_context,prompt)=>prompt}
     if(name==='../sessions')return{rememberSessionMeta:async()=>{},readSessionTokenUsage:async()=>null}
     if(name==='./agentProgress')return{codexTurnRunStatus:()=> 'idle',codexWorkStepStatus:()=> 'completed'}

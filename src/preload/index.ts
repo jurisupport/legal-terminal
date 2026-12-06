@@ -719,6 +719,43 @@ interface AgentSessionSnapshotResult extends AgentCommandResult {
   session?: AgentSessionSnapshot
 }
 
+interface AgentTranscriptMoveInput {
+  sessionId: string
+  cwd: string
+  ssh?: { host: string; user: string; port?: number; identityFile?: string }
+  // true: 옮기지 않고 기록이 cwd의 기록 폴더에 있는지(needsMove)와 처음 cwd만 확인
+  check?: boolean
+}
+
+// 홈 폴더에서 시작한 사건 세션 일괄 이동(설정 > AI · 에이전트)
+interface HomeSessionMoveItem {
+  key: string
+  sessionId: string
+  caseId: string
+  caseNumber?: string
+  caseName?: string
+  title?: string
+  cwd: string
+  mtime: number
+  profileId?: string
+  location: string
+  target?: string
+  reason?: 'noFolder' | 'noConnection'
+}
+
+interface HomeSessionMoveResult {
+  key: string
+  sessionId: string
+  profileId?: string
+  target?: string
+  status: 'moved' | 'already' | 'missing' | 'busy' | 'skipped' | 'failed'
+  error?: string
+}
+
+type AgentTranscriptMoveResult =
+  | { ok: true; moved: boolean; needsMove?: boolean; recordedCwd?: string }
+  | { ok: false; error: string }
+
 interface AgentModelOption {
   id: string
   model: string
@@ -945,6 +982,8 @@ const api = {
     },
     confirm: (message: string): Promise<boolean> =>
       ipcRenderer.invoke('dialog:message', 'confirm', message),
+    choose: (input: { message: string; detail?: string; buttons: string[]; cancelIndex?: number }): Promise<number> =>
+      ipcRenderer.invoke('dialog:choose', input),
     openCase: (): Promise<{ path: string; name: string } | null> =>
       ipcRenderer.invoke('dialog:openCase'),
     pickFolder: (opts?: {
@@ -1171,6 +1210,14 @@ const api = {
       ipcRenderer.invoke('case:getJsPairing', id),
     setJsPairing: (id: string, drafts: string, records?: string): Promise<void> =>
       ipcRenderer.invoke('case:setJsPairing', { id, drafts, records }),
+    pairingsForCase: (
+      caseId: string
+    ): Promise<{ key: string; drafts: string; records?: string; updatedAt: string }[]> =>
+      ipcRenderer.invoke('case:pairingsForCase', caseId),
+    previewHomeSessionMoves: (): Promise<{ ok: true; items: HomeSessionMoveItem[] } | { ok: false; error: string }> =>
+      ipcRenderer.invoke('caseSessions:previewHomeMoves'),
+    runHomeSessionMoves: (keys: string[]): Promise<{ ok: true; results: HomeSessionMoveResult[] } | { ok: false; error: string }> =>
+      ipcRenderer.invoke('caseSessions:runHomeMoves', keys),
     history: (): Promise<
       { drafts: string; records?: string; name: string; ts: number }[]
     > => ipcRenderer.invoke('case:history'),
@@ -1315,6 +1362,8 @@ const api = {
       ipcRenderer.invoke('agent:create', opts),
     snapshot: (sessionId: string): Promise<AgentSessionSnapshotResult> =>
       ipcRenderer.invoke('agent:snapshot', sessionId),
+    moveTranscript: (input: AgentTranscriptMoveInput): Promise<AgentTranscriptMoveResult> =>
+      ipcRenderer.invoke('agent:moveTranscript', input),
     worktreeFork: (input: AgentWorktreeForkInput): Promise<AgentWorktreeForkResult> =>
       ipcRenderer.invoke('agent:worktreeFork', input),
     send: (sessionId: string, input: AgentSendInput): Promise<AgentCommandResult> =>

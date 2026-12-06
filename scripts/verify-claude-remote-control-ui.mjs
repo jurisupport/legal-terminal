@@ -62,6 +62,9 @@ function runApp({ root, temp, screenshotDir }) {
     if (channel === 'fs:loadDocumentDraft') return { ok: true, draft: null }
     if (channel === 'fs:listDocumentDrafts') return { ok: true, entries: [] }
     if (channel === 'fs:stat') return { ok: true, isDir: true, size: 0 }
+    if (channel === 'case:pairingsForCase') return []
+    if (channel === 'sessions:saveBoardState') return { ok: true }
+    if (channel === 'sessions:loadBoardState') return { version: 1, updatedAt: 0, overrides: {} }
     if (['case:getPairing', 'case:getJsPairing', 'sessions:current'].includes(channel)) return null
     if (channel === 'sessions:remember') return { ok: true }
     if (channel === 'workspace:autoList') return { ok: true, snapshots: [] }

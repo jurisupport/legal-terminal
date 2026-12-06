@@ -74,7 +74,9 @@ function runApp({ root, temp, chosenDir, screenshot }) {
     if (channel === 'todo:capabilities') return { ok: true, capabilities: { queryFields: ['fields', 'includeClosed'], createFields: ['reviewAt', 'priority', 'parentId'], updateFields: ['reviewAt', 'priority', 'parentId', 'evidence'], statusFields: ['childDispositions'], evidenceSuggestions: true } }
     if (channel === 'dialog:pickFolder') { if (picker==='cancel') return null; if(picker==='hold') await new Promise(resolve=>{releasePicker=resolve}); return {path:chosenDir,name:'existing-work'} }
     if (channel === 'dialog:message') return true
-    if (channel === 'case:history' || channel === 'fs:list' || channel === 'fs:listPdfs' || channel === 'sessions:list') return []
+    if (channel === 'sessions:saveBoardState') return { ok: true }
+    if (channel === 'sessions:loadBoardState') return { version: 1, updatedAt: 0, overrides: {} }
+    if (channel === 'case:history' || channel === 'case:pairingsForCase' || channel === 'fs:list' || channel === 'fs:listPdfs' || channel === 'sessions:list') return []
     if (channel === 'fs:listDocumentDrafts') return { ok: true, entries: [] }
     if (channel === 'sessions:current' || channel === 'case:getPairing' || channel === 'case:getJsPairing') return null
     if (channel === 'case:addHistory') return []

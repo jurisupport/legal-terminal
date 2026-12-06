@@ -5,6 +5,7 @@ import ts from 'typescript'
 import { closeTab, closeTabs } from '../src/renderer/src/tabSelection.ts'
 import { resolveAgentContextKind } from '../src/shared/agentWorkspaceContext.ts'
 import { isGeneralChatDirectory } from '../src/shared/generalChat.ts'
+import { cwdInsideFolder, isHomeLikeFolder } from '../src/shared/caseWorkFolder.ts'
 
 const app = readFileSync(new URL('../src/renderer/src/App.tsx', import.meta.url), 'utf8')
 const parsed = ts.createSourceFile('App.tsx', app, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
@@ -70,7 +71,8 @@ assert.notEqual(actual.caseTabFromCurrentCase(globalCase).id, actual.caseTabFrom
 assert.equal(actual.upsertCaseTab([actual.caseTabFromCurrentCase(globalCase)], actual.caseTabFromCurrentCase(folderCase)).length, 2,
   'global work and a folder case using the same cwd must remain separate')
 let resumed
-const resumeHandlers = loadHandlers(['currentCaseFromTerm', 'openPastSession'], {
+const resumeHandlers = loadHandlers(['currentCaseFromTerm', 'openPastSessionNow', 'openPastSession'], {
+  cwdInsideFolder, isHomeLikeFolder,
   currentCase: linkedCase,
   caseTabsRef: { current: [] },
   termTabs: [{ id: 'wrong-existing', kind: 'agent', cwd: folderCase.drafts, resumeSessionId: 'same-session', jsId: 'case-1', caseNumber: '2026가단1' }],

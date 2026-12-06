@@ -3,8 +3,8 @@ import type { IpcMain, WebContents } from 'electron'
 import { createHash, randomUUID } from 'crypto'
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'child_process'
 import { existsSync } from 'fs'
-import { mkdir, realpath } from 'fs/promises'
-import { tmpdir } from 'os'
+import { mkdir, realpath, stat } from 'fs/promises'
+import { homedir, tmpdir } from 'os'
 import { createRequire } from 'module'
 import { basename, dirname, join, relative } from 'path'
 import { readSessionTokenUsage, rememberSessionMeta, sessionDepartment } from '../sessions'
@@ -50,6 +50,7 @@ import type {
 } from './agent-types'
 import { currentAgentContext, prependAgentContext } from './agentPrompt'
 import type { AgentWorkspaceContext } from '../../shared/agentWorkspaceContext'
+import { isHomeLikeFolder } from '../../shared/caseWorkFolder'
 import { listTodos, getAgentMcpConnection, agentMcpAccountEpoch, onAgentMcpAccountChange } from '../jurisupport'
 import { MANAGED_MCP, MANAGED_MCP_ENV, managedToolName, managedToolDecision, managedMcpApproval, managedDisallowedTools, claudeManagedServers, codexManagedConfig, redactManagedSecrets, type ManagedMcpConnection } from './agentMcp'
 import { acquireProjectMcp, releaseProjectMcp, disposeProjectMcp, getProjectAgentContext, getProjectWorkspace, forwardProjectMcp } from '../projectAgent'
@@ -57,6 +58,7 @@ import { PROJECT_MCP, PROJECT_MCP_ENV, projectToolName, projectToolDecision, pro
 import { ANTIGRAVITY_LOGIN_MESSAGE, ANTIGRAVITY_REMOTE_LOGIN_MESSAGE, antigravityExecutable, remoteAntigravityCommand, runAntigravityTurn, runRemoteAntigravityTurn } from './antigravity'
 import { codexTurnRunStatus, codexWorkStepStatus } from './agentProgress'
 import { AGENT_BUSY_MESSAGE, agentExecutionArgs, agentExecutionCommand } from './agentExecutionLock'
+import { moveClaudeTranscript, type TranscriptMoveInput } from './claudeTranscriptMove'
 import { RemoteAgentTransport, probeRemoteAgentRun, type RemoteAgentOptions, type RemoteAgentRunInfo } from './remoteAgentTransport'
 import {
   buildSshArgs as buildAgentSshArgs,
@@ -113,6 +115,8 @@ interface ClaudeTask {
 interface AgentSession {
   id: string
   cwd: string
+  // 사건 작업폴더가 바뀌어 다음 턴부터 적용할 cwd. 대화 기록 이동이 끝나야 cwd가 바뀐다.
+  pendingCwd?: string
   title?: string
   provider: AgentProvider
   model?: string
@@ -492,7 +496,12 @@ function restoreRemoteSession(session: AgentSession, retryDelay = 3000): void {
         prefetchClaudeSlashCommands(session)
         return
       }
-      if (meta.cwd !== session.cwd) throw new Error('저장된 원격 작업의 폴더가 현재 작업과 다릅니다.')
+      if (typeof meta.cwd === 'string' && meta.cwd && !sameCwd(meta.cwd, session.cwd)) {
+        // 작업폴더가 바뀐 뒤 다시 연 대화: 저장된 실행은 원래 폴더 기준으로 복원하고,
+        // 다음 턴 전에 대화 기록을 새 작업폴더로 옮긴다(applyPendingCwd).
+        session.pendingCwd = session.cwd
+        session.cwd = meta.cwd
+      }
       if (meta.managedFingerprint) {
         const connection = await getAgentMcpConnection()
         if (!connection || managedFingerprint(connection) !== meta.managedFingerprint) {
@@ -598,6 +607,65 @@ function shq(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`
 }
 
+const CASE_HOME_CWD_ERROR = '사건 작업폴더가 홈 폴더로 되어 있어 실행하지 않았습니다. 사건 화면에서 작업폴더를 지정한 뒤 다시 보내 주세요.'
+
+function sameCwd(a: string, b: string): boolean {
+  const trim = (value: string): string => value.length > 1 ? value.replace(/[\\/]+$/, '') : value
+  return trim(a) === trim(b)
+}
+
+// 사건 대화는 원격 홈 폴더에서 실행하지 않는다 — cd 뒤 실제 경로를 홈과 비교한다.
+function remoteCaseHomeGuard(session: AgentSession): string {
+  if (session.workspaceContext?.kind !== 'case') return ''
+  return `[ "$(pwd -P)" != "$(cd "$HOME" && pwd -P)" ] || { echo ${shq(CASE_HOME_CWD_ERROR)} >&2; exit 64; }`
+}
+
+async function assertCaseCwdNotHome(session: AgentSession): Promise<void> {
+  if (session.workspaceContext?.kind !== 'case') return
+  if (session.source === 'ssh') {
+    if (isHomeLikeFolder(session.cwd)) throw new Error(CASE_HOME_CWD_ERROR)
+    return
+  }
+  const [cwd, home] = await Promise.all([realpath(session.cwd).catch(() => session.cwd), realpath(homedir()).catch(() => homedir())])
+  if (isHomeLikeFolder(cwd, home)) throw new Error(CASE_HOME_CWD_ERROR)
+}
+
+// 작업폴더 변경을 다음 턴 전에 적용한다. Claude 대화는 기록(jsonl)을 새 cwd의 projects 폴더로
+// 옮긴 뒤에만 cwd를 바꾼다 — 옮기지 못하면 옛 cwd로 이어 실행하지 않고 오류로 알린다.
+async function applyPendingCwd(session: AgentSession): Promise<void> {
+  const next = session.pendingCwd
+  if (!next) return
+  if (sameCwd(next, session.cwd)) {
+    session.pendingCwd = undefined
+    return
+  }
+  if (session.source !== 'ssh' && !(await stat(next).catch(() => null))?.isDirectory()) {
+    throw new Error(`새 작업폴더(${next})를 이 컴퓨터에서 찾을 수 없습니다. 다른 컴퓨터의 폴더라면 그 컴퓨터에서 새 대화를 열어 주세요.`)
+  }
+  if (session.provider === 'claude' && session.resumeSessionId) {
+    const moved = await moveClaudeTranscript({
+      sessionId: session.resumeSessionId,
+      cwd: next,
+      ssh: session.source === 'ssh' ? session.ssh : undefined
+    })
+    // 아직 기록이 저장되지 않은 새 대화는 옮길 것이 없다.
+    const nothingYet = !moved.ok && moved.code === 'notfound' && session.claudeFreshConversation
+    if (!moved.ok && !nothingYet) throw new Error(`이 대화를 새 작업폴더(${next})로 옮기지 못했습니다. ${moved.error}`)
+  }
+  if (session.pendingCwd !== next) return
+  if (session.provider === 'codex' && session.codexProcess) {
+    await stopCodexProcess(session)
+    session.codexThreadReady = false
+    session.codexMcpMode = undefined
+  }
+  session.cwd = next
+  session.pendingCwd = undefined
+  session.remoteRunMetadata = undefined
+  session.slashCommands = undefined
+  if (session.workspaceContext) session.workspaceContext = { ...session.workspaceContext, cwd: next }
+  emit(session, { type: 'session:init', sessionId: session.id, title: session.title, cwd: session.cwd, provider: session.provider, source: session.source })
+}
+
 function resolveWindowsOpenSsh(): string | undefined {
   const winDir = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
   const candidate = join(winDir, 'System32', 'OpenSSH', 'ssh.exe')
@@ -683,11 +751,12 @@ function remoteClaudeCommand(session: AgentSession): string {
     unsetClaudeAuthEnvCommand(),
     'export CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true',
     `cd ${shq(session.cwd)} || exit`,
+    remoteCaseHomeGuard(session),
     'claude_bin=$(command -v claude 2>/dev/null || true)',
     'if [ -z "$claude_bin" ]; then echo "claude command not found on remote PATH" >&2; exit 127; fi',
     'command -v python3 >/dev/null 2>&1 || { echo "동시 실행 보호를 위해 서버에 Python 3가 필요합니다." >&2; exit 127; }',
     `exec ${agentExecutionCommand(session)} "$claude_bin" ${flags}`
-  ].join('; ')
+  ].filter(Boolean).join('; ')
   return `exec $SHELL -ilc ${shq(inner)}`
 }
 
@@ -732,11 +801,12 @@ function remoteCodexCommand(session: AgentSession, protectExecution = false): st
   const inner = [
     'PATH="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$PATH"',
     `cd ${shq(session.cwd)} || exit`,
+    remoteCaseHomeGuard(session),
     'codex_bin=$(command -v codex 2>/dev/null || true)',
     'if [ -z "$codex_bin" ]; then echo "codex command not found on remote PATH" >&2; exit 127; fi',
     ...(protectExecution ? ['command -v python3 >/dev/null 2>&1 || { echo "동시 실행 보호를 위해 서버에 Python 3가 필요합니다." >&2; exit 127; }'] : []),
     launch
-  ].join('; ')
+  ].filter(Boolean).join('; ')
   return `exec $SHELL -ilc ${shq(inner)}`
 }
 
@@ -5088,6 +5158,38 @@ function prefetchClaudeSlashCommands(session: AgentSession): void {
   })()
 }
 
+// 열린 대화의 작업폴더가 바뀌었을 때(사건 작업폴더 재지정 등): 같은 컴퓨터면 다음 턴부터
+// 새 폴더에서 실행하도록 예약한다. 예전에는 컨텍스트의 draftsFolder만 바뀌고 실행 cwd는
+// 처음 폴더(예: 홈)에 남았다.
+function requestSessionCwdChange(session: AgentSession, opts: AgentCreateOptions): string | undefined {
+  if (!opts.cwd || session.workspaceContext?.kind === 'project' || opts.workspaceContext?.kind === 'project') return undefined
+  const target = opts.cwd
+  if (sameCwd(target, session.pendingCwd ?? session.cwd)) return undefined
+  const nextSource = opts.source ?? 'local'
+  const current = session.ssh
+  const expected = nextSource === 'ssh' ? opts.ssh : undefined
+  if (session.source !== nextSource || Boolean(current) !== Boolean(expected) ||
+    (current && expected && (current.host !== expected.host || current.user !== expected.user || (current.port ?? 22) !== (expected.port ?? 22)))) {
+    return '다른 컴퓨터의 작업폴더로는 이 대화를 옮길 수 없습니다. 새 대화를 열어 주세요.'
+  }
+  session.pendingCwd = sameCwd(target, session.cwd) ? undefined : target
+  return undefined
+}
+
+// 일괄 이동(caseSessionMigration): 이 대화가 지금 실행 중이면 기록을 옮기지 않는다.
+export function agentResumeSessionBusy(resumeSessionId: string): boolean {
+  return [...sessions.values()].some((session) => session.resumeSessionId === resumeSessionId &&
+    Boolean(session.running || session.remoteRestoring || session.remoteProcess || session.queue.length))
+}
+
+// 일괄 이동 뒤 열려 있는 같은 대화는 다음 턴부터 옮긴 폴더에서 이어 실행한다.
+export function retargetAgentSessionsByResume(resumeSessionId: string, cwd: string): void {
+  for (const session of sessions.values()) {
+    if (session.resumeSessionId !== resumeSessionId || session.workspaceContext?.kind === 'project') continue
+    session.pendingCwd = sameCwd(cwd, session.cwd) ? undefined : cwd
+  }
+}
+
 export function createAgentSession(opts: AgentCreateOptions, webContents: WebContents): AgentCommandResult {
   const existing = sessions.get(opts.id)
   if (projectWorkspaceUpdating(existing ?? opts)) return { ok: false, error: PROJECT_WORKSPACE_UPDATING }
@@ -5103,6 +5205,8 @@ export function createAgentSession(opts: AgentCreateOptions, webContents: WebCon
   const projectError = projectSessionError(existing ?? { source: opts.source ?? 'local', workspaceContext: opts.workspaceContext }, opts.workspaceContext)
   if (projectError) return { ok: false, error: projectError }
   if (existing) {
+    const cwdChangeError = requestSessionCwdChange(existing, opts)
+    if (cwdChangeError) return { ok: false, error: cwdChangeError }
     existing.context = opts.context?.trim() || existing.context
     if (opts.workspaceContext) existing.workspaceContext = opts.workspaceContext
     attach(existing, webContents)
@@ -5879,6 +5983,13 @@ function startAgentTurn(session: AgentSession, input: AgentSendInput, codexComma
   })
   emit(session, { type: 'status', sessionId, status: 'working' })
 
+  // 열린 대화 탭의 작업폴더가 바뀐 경우(탭은 create를 다시 보내지 않는다): 보내온 컨텍스트의
+  // cwd를 다음 실행 폴더로 예약한다. 예전에는 draftsFolder만 바뀌고 실행 cwd는 처음 폴더에 남았다.
+  const nextCwd = input.workspaceContext?.cwd
+  if (nextCwd && input.workspaceContext?.kind !== 'project' && session.workspaceContext?.kind !== 'project' &&
+    !sameCwd(nextCwd, session.pendingCwd ?? session.cwd)) {
+    session.pendingCwd = sameCwd(nextCwd, session.cwd) ? undefined : nextCwd
+  }
   const workspaceContext = input.workspaceContext ?? session.workspaceContext
   if (workspaceContext) session.workspaceContext = workspaceContext
   void (async () => {
@@ -5893,6 +6004,8 @@ function startAgentTurn(session: AgentSession, input: AgentSendInput, codexComma
     const codexExecution: { process?: AgentProcess } = {}
     try {
       await session.usageHydration
+      await applyPendingCwd(session)
+      await assertCaseCwdNotHome(session)
       assertManagedAccount(session)
       const projectContext = workspaceContext?.kind === 'project' ? await prepareProjectContext(session) : undefined
       if (workspaceContext?.todoManagement && !session.managedMcp) {
@@ -6446,6 +6559,7 @@ export function reconnectAgentSessions(): void {
 export function registerAgentIpc(ipcMain: IpcMain): void {
   ipcMain.handle('agent:create', (e, opts: AgentCreateOptions) => createAgentSession(opts, e.sender))
   ipcMain.handle('agent:snapshot', (_e, sessionId: string) => getAgentSessionSnapshot(sessionId))
+  ipcMain.handle('agent:moveTranscript', (_e, input: TranscriptMoveInput) => moveClaudeTranscript(input))
   ipcMain.handle('agent:worktreeFork', (_e, input: AgentWorktreeForkInput) =>
     createAgentWorktreeFork(input)
   )

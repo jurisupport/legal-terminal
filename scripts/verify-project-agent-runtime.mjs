@@ -12,6 +12,7 @@ import * as managed from '../src/main/agent/agentMcp.ts'
 import * as projectMcp from '../src/main/agent/projectMcpConfig.ts'
 import * as executionLock from '../src/main/agent/agentExecutionLock.ts'
 import * as media from '../src/shared/media.ts'
+import * as caseWorkFolder from '../src/shared/caseWorkFolder.ts'
 
 const cwd = await mkdtemp(join(tmpdir(), 'lt-project-runtime-'))
 const token = 'synthetic-local-project-token'
@@ -99,6 +100,8 @@ vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.Mo
     if (name === './agentExecutionLock') return executionLock
     if (name === './remoteAgentTransport') return { RemoteAgentTransport: FakeRemoteProcess, probeRemoteAgentRun: async () => remoteRunInfo }
     if (name === '../../shared/media') return media
+    if (name === '../../shared/caseWorkFolder') return caseWorkFolder
+    if (name === './claudeTranscriptMove') return { moveClaudeTranscript: async () => ({ ok: true, moved: false }) }
     if (name === './agentPrompt') return { currentAgentContext: async () => 'base-context', prependAgentContext: (context, text) => context + '\n' + text }
     if (name === '../jurisupport') return { onAgentMcpAccountChange() {}, agentMcpAccountEpoch: () => 1, getAgentMcpConnection: () => { throw new Error('Project must not request account auth') } }
     if (name === '../sessions') return { rememberSessionMeta: async () => {}, readSessionTokenUsage: async () => null }

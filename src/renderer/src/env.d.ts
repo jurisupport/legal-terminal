@@ -669,6 +669,43 @@ export interface AgentSessionSnapshotResult extends AgentCommandResult {
   session?: AgentSessionSnapshot
 }
 
+export interface AgentTranscriptMoveInput {
+  sessionId: string
+  cwd: string
+  ssh?: { host: string; user: string; port?: number; identityFile?: string }
+  // true: 옮기지 않고 기록이 cwd의 기록 폴더에 있는지(needsMove)와 처음 cwd만 확인
+  check?: boolean
+}
+
+// 홈 폴더에서 시작한 사건 세션 일괄 이동(설정 > AI · 에이전트)
+export interface HomeSessionMoveItem {
+  key: string
+  sessionId: string
+  caseId: string
+  caseNumber?: string
+  caseName?: string
+  title?: string
+  cwd: string
+  mtime: number
+  profileId?: string
+  location: string
+  target?: string
+  reason?: 'noFolder' | 'noConnection'
+}
+
+export interface HomeSessionMoveResult {
+  key: string
+  sessionId: string
+  profileId?: string
+  target?: string
+  status: 'moved' | 'already' | 'missing' | 'busy' | 'skipped' | 'failed'
+  error?: string
+}
+
+export type AgentTranscriptMoveResult =
+  | { ok: true; moved: boolean; needsMove?: boolean; recordedCwd?: string }
+  | { ok: false; error: string }
+
 export interface AgentModelOption {
   id: string
   model: string
@@ -1000,6 +1037,8 @@ export interface LtApi {
   dialog: {
     alert: (message: string) => Promise<void>
     confirm: (message: string) => Promise<boolean>
+    // 버튼 중 하나를 고른다. 반환값은 버튼 순번(창을 닫으면 cancelIndex, 기본은 마지막 버튼).
+    choose: (input: { message: string; detail?: string; buttons: string[]; cancelIndex?: number }) => Promise<number>
     openCase: () => Promise<{ path: string; name: string } | null>
     pickFolder: (opts?: {
       title?: string
@@ -1153,6 +1192,11 @@ export interface LtApi {
     setPairing: (drafts: string, records: string) => Promise<void>
     getJsPairing: (id: string) => Promise<{ drafts: string; records?: string } | undefined>
     setJsPairing: (id: string, drafts: string, records?: string) => Promise<void>
+    // 같은 사건의 모든 폴더 지정(이 기기 + 모든 SSH 프로필), 최신순.
+    pairingsForCase: (caseId: string) => Promise<{ key: string; drafts: string; records?: string; updatedAt: string }[]>
+    // 홈 폴더에서 시작한 사건 세션: 대상 미리보기와 일괄 이동(key는 미리보기 항목의 key)
+    previewHomeSessionMoves: () => Promise<{ ok: true; items: HomeSessionMoveItem[] } | { ok: false; error: string }>
+    runHomeSessionMoves: (keys: string[]) => Promise<{ ok: true; results: HomeSessionMoveResult[] } | { ok: false; error: string }>
     history: () => Promise<{ drafts: string; records?: string; name: string; ts: number }[]>
     addHistory: (entry: {
       drafts: string
@@ -1222,6 +1266,8 @@ export interface LtApi {
   agent: {
     create: (opts: AgentCreateOptions) => Promise<AgentCommandResult>
     snapshot: (sessionId: string) => Promise<AgentSessionSnapshotResult>
+    // Claude 대화 기록을 cwd의 projects 폴더로 옮긴다(cwd가 바뀐 과거 세션을 이어 열 때).
+    moveTranscript: (input: AgentTranscriptMoveInput) => Promise<AgentTranscriptMoveResult>
     worktreeFork: (input: AgentWorktreeForkInput) => Promise<AgentWorktreeForkResult>
     send: (sessionId: string, input: AgentSendInput) => Promise<AgentCommandResult>
     models: (sessionId: string) => Promise<AgentModelListResult>

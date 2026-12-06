@@ -64,6 +64,21 @@ export function mergeCaseEntries(
   return { entries, changed }
 }
 
+// 같은 사건(caseId)의 모든 폴더 지정 — 이 기기 항목('<caseId>')과 모든 SSH 프로필 항목
+// ('remote:<프로필id>:<caseId>'). 최신 지정이 앞에 온다. 다른 프로필·기기에서 지정한
+// 작업폴더를 이 프로필에서 다시 쓰기 위한 조회다.
+export function casePairingsForCase(entries: CasePairingRecord[], caseId: string): CasePairingRecord[] {
+  if (!caseId) return []
+  return entries
+    .filter((entry) => {
+      if (entry.key === caseId) return true
+      if (!entry.key.startsWith('remote:')) return false
+      const sep = entry.key.indexOf(':', 'remote:'.length)
+      return sep > 'remote:'.length && entry.key.slice(sep + 1) === caseId
+    })
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+}
+
 // ssh://<프로필id>/<경로> URI 또는 plain 절대경로를 원격 호스트 기준 plain 경로로.
 // 이 프로필의 경로가 아니면(다른 프로필 URI·상대경로 등) undefined.
 function remotePlainPath(value: string | undefined, profileId: string): string | undefined {

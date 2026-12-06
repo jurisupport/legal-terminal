@@ -221,3 +221,48 @@
     padding: 14px;
   }
 }
+
+/* 홈 폴더에서 시작한 사건 대화 정리 */
+.home-session-moves-list {
+  margin-top: 8px;
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.home-session-moves-list table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.home-session-moves-list th,
+.home-session-moves-list td {
+  padding: 6px 8px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+.home-session-moves-list th {
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+  font-weight: 600;
+}
+.home-session-moves-list tr.disabled td {
+  opacity: 0.6;
+}
+.home-session-moves-list input[type='checkbox'] {
+  flex: none;
+  min-width: 0;
+}
+.home-session-moves-list code {
+  overflow-wrap: anywhere;
+}
+.home-session-moves-status.failed,
+.home-session-moves-error {
+  color: var(--danger, #c0392b);
+}
+.home-session-moves-status.moved,
+.home-session-moves-status.already {
+  color: var(--success, #2e7d32);
+}

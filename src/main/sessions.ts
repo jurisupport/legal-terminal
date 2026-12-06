@@ -315,6 +315,11 @@ function mergeLegacyIndexOnce(): Promise<void> {
   return legacyMergePromise
 }
 
+// 홈 폴더 사건 세션 일괄 이동(caseSessionMigration)용: 인덱스 항목 전체.
+export async function readSessionIndexEntries(): Promise<SessionMetaInput[]> {
+  return readSessionIndex()
+}
+
 // 주의: withIndexLock 안에서는 이 함수를 부르지 말 것(락 재진입 불가 — readIndexFile을 직접 사용).
 async function readSessionIndex(): Promise<SessionMeta[]> {
   await mergeLegacyIndexOnce().catch(() => {})

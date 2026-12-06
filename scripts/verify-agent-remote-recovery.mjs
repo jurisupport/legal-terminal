@@ -11,6 +11,7 @@ import * as execution from '../src/main/agent/agentExecutionLock.ts'
 import * as progress from '../src/main/agent/agentProgress.ts'
 import * as mcp from '../src/main/agent/agentMcp.ts'
 import * as projectMcp from '../src/main/agent/projectMcpConfig.ts'
+import * as caseWorkFolder from '../src/shared/caseWorkFolder.ts'
 
 // Exercise the real service, broker, execution lock and native message protocols.
 // Only the provider executables, SSH host, auth probes and optional summaries are fake.
@@ -171,6 +172,8 @@ function freshApp(usageHydration) {
       if (name === '../jurisupport') return { getAgentMcpConnection: async () => undefined, agentMcpAccountEpoch: () => 1, onAgentMcpAccountChange: () => {} }
       if (name === './agentPrompt') return { prependAgentContext: (_context, text) => text }
       if (name === '../../shared/media') return {}
+      if (name === '../../shared/caseWorkFolder') return caseWorkFolder
+      if (name === './claudeTranscriptMove') return { moveClaudeTranscript: async () => ({ ok: true, moved: false }) }
       if (name === '@anthropic-ai/claude-agent-sdk') return { query: () => { throw new Error('Unexpected real model query') } }
       if (name === 'child_process') return {
         spawn: () => { throw new Error('Unexpected unmanaged subprocess') },

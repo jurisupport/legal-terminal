@@ -104,6 +104,9 @@ function runApp({ root, temp, screenshotDir, provider, mode, remote, restart }) 
     if (channel === 'fs:listDocumentDrafts') return { ok: true, entries: [] }
     if (channel === 'fs:stat') return { ok: true, isDir: true, size: 0 }
     if (channel === 'fs:readText') return { ext: 'rst', kind: 'text', text: '질문과 함께 확인할 참고 문서입니다.' }
+    if (channel === 'case:pairingsForCase') return []
+    if (channel === 'sessions:saveBoardState') return { ok: true }
+    if (channel === 'sessions:loadBoardState') return { version: 1, updatedAt: 0, overrides: {} }
     if (['case:getPairing', 'case:getJsPairing', 'sessions:current'].includes(channel)) return null
     if (channel === 'sessions:remember') return { ok: true }
     if (channel === 'workspace:autoList') return { ok: true, snapshots: [] }

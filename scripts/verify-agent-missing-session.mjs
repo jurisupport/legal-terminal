@@ -8,6 +8,7 @@ import * as execution from '../src/main/agent/agentExecutionLock.ts'
 import * as progress from '../src/main/agent/agentProgress.ts'
 import * as mcp from '../src/main/agent/agentMcp.ts'
 import * as projectMcp from '../src/main/agent/projectMcpConfig.ts'
+import * as caseWorkFolder from '../src/shared/caseWorkFolder.ts'
 
 // Run the real session lifecycle and protocol handlers without SSH or a model.
 const source = await readFile(new URL('../src/main/agent/agent-service.ts', import.meta.url), 'utf8')
@@ -90,6 +91,8 @@ function freshApp(scenarios, restoreInfo) {
       if (name === '../jurisupport') return { getAgentMcpConnection: async () => undefined, agentMcpAccountEpoch: () => 1, onAgentMcpAccountChange: () => {} }
       if (name === './agentPrompt') return { prependAgentContext: (_context, text) => text }
       if (name === '../../shared/media') return {}
+      if (name === '../../shared/caseWorkFolder') return caseWorkFolder
+      if (name === './claudeTranscriptMove') return { moveClaudeTranscript: async () => ({ ok: true, moved: false }) }
       if (name === '@anthropic-ai/claude-agent-sdk') return { query: () => { throw new Error('Unexpected real model query') } }
       if (name === 'child_process') return { spawn: () => { throw new Error('Unexpected subprocess') } }
       if (name.startsWith('.')) throw new Error(`Unexpected dependency ${name}`)

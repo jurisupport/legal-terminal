@@ -113,9 +113,17 @@ function buildPtySshArgs(opts: CreatePtyOptions): string[] {
   return args
 }
 
+const NO_CWD_AGENT_NOTICE =
+  '\r\n\x1b[33m[작업폴더가 지정되지 않아 AI를 자동 실행하지 않았습니다. 홈 폴더에서 시작하면 대화 기록이 홈 폴더에 쌓이고, 이후 작업폴더를 지정해도 홈 폴더로 이어집니다. 사건 작업폴더를 지정한 뒤 다시 열어 주세요.]\x1b[0m\r\n'
+
 export function createPty(opts: CreatePtyOptions, webContents: WebContents): void {
   const { id, cols, rows, ssh } = opts
-  const cwd = opts.cwd && opts.cwd.length > 0 ? opts.cwd : os.homedir()
+  const hasCwd = !!opts.cwd && opts.cwd.length > 0
+  // 작업폴더 없이 AI(claude 등)를 자동 실행하면 홈 폴더에서 세션이 시작된다 — 셸만 연다.
+  const agentBlocked = !hasCwd && !!agentLaunchCommand(opts)
+  if (agentBlocked) opts = { ...opts, autoLaunchAgent: undefined, autoLaunchClaude: false, resumeSessionId: undefined }
+  // 셸만 여는 터미널은 홈 폴더에서 시작해도 된다(대화 기록이 생기지 않음).
+  const cwd = hasCwd ? opts.cwd! : os.homedir()
 
   const existing = sessions.get(id)
   if (existing) {
@@ -149,7 +157,7 @@ export function createPty(opts: CreatePtyOptions, webContents: WebContents): voi
     }
     return
   }
-  const session: Session = { proc, viewers: new Map(), buffer: '' }
+  const session: Session = { proc, viewers: new Map(), buffer: agentBlocked ? NO_CWD_AGENT_NOTICE : '' }
   sessions.set(id, session)
   attachPty(id, webContents)
 

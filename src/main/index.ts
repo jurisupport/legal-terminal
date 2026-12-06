@@ -34,9 +34,11 @@ import {
   addHistory,
   getJsPairing,
   allJsPairings,
+  casePairingsFor,
   setJsPairing
 } from './caseStore'
 import { ProjectStore } from './projectStore'
+import { previewHomeCaseSessionMoves, runHomeCaseSessionMoves } from './caseSessionMigration'
 import { configureProjectAgent, getProjectWorkspace, disposeProjectMcp } from './projectAgent'
 import type { ProjectFolderLink, ProjectInput } from '../shared/project'
 import * as js from './jurisupport'
@@ -499,6 +501,30 @@ ipcMain.handle('dialog:message', async (event, kind: 'alert' | 'confirm', messag
       noLink: true
     })
     return !win.isDestroyed() && (kind === 'alert' || response === 1)
+  } finally {
+    focusWindowInput(win)
+  }
+})
+
+// 버튼 여러 개 중 하나를 고르는 안내 창. 반환값은 고른 버튼 순번, 창을 닫으면 cancelIndex.
+ipcMain.handle('dialog:choose', async (event, input: { message?: unknown; detail?: unknown; buttons?: unknown; cancelIndex?: unknown }) => {
+  const win = BrowserWindow.fromWebContents(event.sender)
+  if (!win || win.isDestroyed() || event.senderFrame !== event.sender.mainFrame) return -1
+  const buttons = Array.isArray(input?.buttons) ? input.buttons.filter((b): b is string => typeof b === 'string' && !!b).slice(0, 4) : []
+  if (!buttons.length || typeof input?.message !== 'string') return -1
+  const cancelId = typeof input.cancelIndex === 'number' && input.cancelIndex >= 0 && input.cancelIndex < buttons.length
+    ? input.cancelIndex : buttons.length - 1
+  try {
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'question',
+      message: input.message || ' ',
+      detail: typeof input.detail === 'string' ? input.detail : undefined,
+      buttons,
+      defaultId: 0,
+      cancelId,
+      noLink: true
+    })
+    return win.isDestroyed() ? cancelId : response
   } finally {
     focusWindowInput(win)
   }
@@ -1111,6 +1137,10 @@ ipcMain.handle('case:setJsPairing', async (_e, p: { id: string; drafts: string; 
   await setJsPairing(p.id, { drafts: p.drafts, records: p.records })
   void scheduleCasePairingPush(p.id)
 })
+ipcMain.handle('caseSessions:previewHomeMoves', () => previewHomeCaseSessionMoves())
+ipcMain.handle('caseSessions:runHomeMoves', (_e, keys: string[]) => runHomeCaseSessionMoves(keys))
+ipcMain.handle('case:pairingsForCase', (_e, caseId: string) =>
+  casePairingsFor(String(caseId ?? '')).catch(() => []))
 ipcMain.handle('case:history', () => listHistory())
 ipcMain.handle('case:addHistory', (_e, entry: { drafts: string; records?: string; name: string }) =>
   addHistory(entry)

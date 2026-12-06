@@ -55,6 +55,8 @@ function runApp({ root, temp }) {
     if (channel === 'fs:stat') return { ok: true, isDir: !String(args[0]).endsWith('.html'), size: 100, mtimeMs: 0 }
     if (['fs:list', 'fs:listPdfs', 'case:history', 'case:addHistory', 'sessions:list', 'sessions:byFolder', 'sessions:workLog'].includes(channel)) return []
     if (channel === 'sessions:byCase') return {}
+    if (channel === 'sessions:saveBoardState') return { ok: true }
+    if (channel === 'sessions:loadBoardState') return { version: 1, updatedAt: 0, overrides: {} }
     if (channel === 'sessions:transcript' || channel === 'sessions:current') return null
     if (channel === 'js:tokenStatus') return { hasToken: false, error: null }
     if (channel === 'js:hasToken') return false

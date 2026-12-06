@@ -90,6 +90,9 @@ const resumeApi = vm.runInNewContext(ts.transpileModule(
     '\n({resumeCaseSession, resumePathSession})', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
 ).outputText, {
   setMode: () => {}, findSshProfile: async () => ({ id: 'office' }),
+  window: { lt: { case: { getJsPairing: async () => undefined } } },
+  remoteJsPairingKey: (profileId, caseId) => `remote:${profileId}:${caseId}`,
+  isHomeLikeFolder: () => false, parseRemoteUri: () => null,
   openCaseRemote: async () => ({ source: {} }), openCaseWorkspace: async () => ({ drafts: '/cases/one' }),
   openRemoteCaseContext: () => ({ id: 'case', title: '작업', source: {} }), resolveRemoteRecordsLater: () => {},
   openPastSession: (...args) => { dashboardResume = args }

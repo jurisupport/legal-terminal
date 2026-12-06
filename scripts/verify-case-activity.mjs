@@ -404,7 +404,8 @@ function dateKey(ts) {
   const resume = app.slice(start, end)
   assert.match(resume, /if \(s\.profileId\)/)
   assert.match(resume, /if \(!s\.cwd\)[\s\S]*return/)
-  assert.match(resume, /openCaseRemote\(c, profile, s\.cwd\)/)
+  // 원격 세션은 사건 작업폴더 연결을 기준으로 열고, 연결이 없을 때만 홈이 아닌 세션 cwd를 쓴다.
+  assert.match(resume, /openCaseRemote\(c, profile, pairedPath \?\? \(isHomeLikeFolder\(s\.cwd\) \? undefined : s\.cwd\)\)/)
   assert.match(resume, /openPastSession\([\s\S]*opened\.source[\s\S]*return/)
   assert.doesNotMatch(dashboard, /onResumePath && e\.cwd && !e\.profileId/)
   assert.match(dashboard, /onResumePath\(e\.sessionId, e\.cwd, e\.title, e\.profileId, options\?\.newTab, e\.originDevice\)/)

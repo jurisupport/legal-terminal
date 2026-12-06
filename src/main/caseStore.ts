@@ -9,6 +9,7 @@ import {
   type CaseStore
 } from './caseStoreData'
 import {
+  casePairingsForCase,
   CASE_PAIRING_FILE_VERSION,
   MAX_CASE_PAIRING_ENTRIES,
   legacyJsPairingsToRecords,
@@ -161,6 +162,10 @@ export async function setJsPairing(
     }
     await writePairingFile([next, ...entries.filter((e) => e.key !== id)])
   })
+}
+
+export async function casePairingsFor(caseId: string): Promise<CasePairingRecord[]> {
+  return casePairingsForCase(await readPairingRecords(), caseId)
 }
 
 // 원격 동기화(sessions.ts)용: 전체 항목 읽기 + 풀 항목 병합 저장.

@@ -20,6 +20,7 @@ import NotificationHistory from './NotificationHistory'
 import SessionBoard from './dashboard/SessionBoard'
 import type { LiveSessionSnapshot, SessionBoardView } from '../../shared/sessionBoard'
 import SettingsShell from './settings/SettingsShell'
+import HomeSessionMoves, { CASE_SESSIONS_MOVED_EVENT, type CaseSessionsMovedDetail } from './settings/HomeSessionMoves'
 import AppFeedbackHost, { appToast } from './ui/AppFeedback'
 import { THEME_OPTIONS, applyAppTheme, nextQuickTheme, normalizeAppTheme, readCachedTheme, resolveAppTheme } from './theme'
 import { notificationTitle, notificationBody, NOTIFICATION_HISTORY_KEY, limitNotificationHistory, notificationEventId, readNotificationHistory, writeNotificationHistory, readNotificationOutbox, saveNotificationOperation, removeNotificationOperation, type NotificationEntry } from './notificationHistoryStore'
@@ -37,6 +38,7 @@ import InlineSelectionCommand from './agent/InlineSelectionCommand'
 import { preloadSessionTranscripts } from './agent/transcriptCache'
 import { ClaudeRemoteControlPanel } from './agent/ClaudeRemoteControlPanel'
 import type { RemoteControlConnection } from '../../shared/claudeRemoteControl'
+import { cwdInsideFolder, isHomeLikeFolder, sameSshMachine } from '../../shared/caseWorkFolder'
 import {
   expandSessionSearchLimit,
   matchesSearch,
@@ -536,6 +538,7 @@ const remoteUri = (profileId: string, p: string): string =>
 
 const isRemotePath = (p?: string): p is string => !!p && p.startsWith('ssh://')
 const remoteJsPairingKey = (profileId: string, caseId: string): string => `remote:${profileId}:${caseId}`
+
 const REMOTE_FILE_CHANGED_EVENT = 'lt:remote-file-changed'
 const parseRemoteUri = (uri: string): { profileId: string; path: string } | null => {
   if (!isRemotePath(uri)) return null
@@ -3486,7 +3489,93 @@ export default function App(): JSX.Element {
   }
 
   // 과거 claude 세션 이어서 열기 (claude --resume). 지정한 cwd/사건 컨텍스트에서.
+  // 사건 세션을 이어 열기 전에 대화 기록이 현재 사건 작업폴더 기준으로 저장돼 있는지 확인한다.
+  // 다른 폴더(예: 홈 폴더)에서 시작한 대화면 「작업폴더로 옮겨서 열기」·「새 세션으로 시작」을 고르게 한다.
+  // 사건이 아닌 대화, 작업폴더 하위 폴더에서 시작한 대화, Claude가 아닌 대화(기록 없음)는 그대로 연다.
   const openPastSession = (
+    sessionId: string,
+    cwd: string,
+    title?: string,
+    source?: TermTab,
+    side: DockSide = termSide(source),
+    fallbackCase?: OpenedCase,
+    forceNew = false,
+    originDevice?: TermTab['originDevice'],
+    timestamps?: SidebarActivityTimestamps
+  ): void => {
+    const caseSource = source ? currentCaseFromTerm(source) : fallbackCase
+    const folder = caseSource ? (caseSource.ssh ? caseSource.remotePath : caseSource.drafts) : undefined
+    const isCase = !!caseSource?.meta?.jsId && caseSource.meta.contextKind !== 'project'
+    const open = (openCwd: string): void =>
+      openPastSessionNow(sessionId, openCwd, title, source, side, fallbackCase, forceNew, originDevice, timestamps)
+    const existing = !forceNew && termTabs.find((t) => isAgentTab(t) && t.resumeSessionId === sessionId &&
+      t.profileId === caseSource?.profileId && t.jsId === caseSource?.meta?.jsId)
+    if (!isCase || !folder || isHomeLikeFolder(folder) || existing ||
+      (folder !== cwd && !isHomeLikeFolder(cwd) && cwdInsideFolder(cwd, folder))) {
+      open(cwd)
+      return
+    }
+    const ssh = caseSource?.ssh
+    void (async () => {
+      const check = await window.lt.agent.moveTranscript({ sessionId, cwd: folder, ssh, check: true })
+        .catch((error: unknown) => ({ ok: false as const, error: String(error) }))
+      if (!check.ok) {
+        // 기록을 찾지 못한 대화(Codex 등): 홈 폴더 대신 사건 작업폴더로 연다.
+        open(isHomeLikeFolder(cwd) ? folder : cwd)
+        return
+      }
+      if (!check.needsMove) {
+        open(folder)
+        return
+      }
+      const recorded = check.recordedCwd || cwd
+      if (recorded !== folder && !isHomeLikeFolder(recorded) && cwdInsideFolder(recorded, folder)) {
+        open(recorded)
+        return
+      }
+      const choice = await window.lt.dialog.choose({
+        message: '이 대화는 사건 작업폴더가 아닌 폴더에서 시작했습니다.',
+        detail: `대화를 시작한 폴더: ${recorded}\n현재 사건 작업폴더: ${folder}\n\n` +
+          '「작업폴더로 옮겨서 열기」는 대화 기록을 작업폴더 쪽으로 옮긴 뒤 이어서 엽니다.\n' +
+          '「새 세션으로 시작」은 작업폴더에서 새 대화를 엽니다(기존 대화는 그대로 둡니다).',
+        buttons: ['작업폴더로 옮겨서 열기', '새 세션으로 시작', '취소'],
+        cancelIndex: 2
+      })
+      if (choice === 0) {
+        const moved = await window.lt.agent.moveTranscript({ sessionId, cwd: folder, ssh })
+          .catch((error: unknown) => ({ ok: false as const, error: String(error) }))
+        if (!moved.ok) {
+          await window.lt.dialog.alert(`대화 기록을 작업폴더로 옮기지 못했습니다.\n${moved.error}`)
+          return
+        }
+        open(folder)
+        return
+      }
+      if (choice === 1 && caseSource) startNewCaseSession(caseSource, side)
+    })()
+  }
+
+  // 사건 작업폴더에서 새 AI 대화를 연다(과거 대화 이어 열기 대신).
+  const startNewCaseSession = (target: CurrentCase, side: DockSide): void => {
+    if (target.ssh && target.profileId && target.remotePath) {
+      const saved = sshProfiles.find((p) => p.id === target.profileId)
+      const profile: SshProfile = saved ?? {
+        id: target.profileId,
+        label: target.sshLabel ?? target.profileId,
+        host: target.ssh.host,
+        user: target.ssh.user,
+        port: target.ssh.port,
+        identityFile: target.ssh.identityFile
+      }
+      createRemoteCase(profile, target.remotePath, target.name, target.meta, target.records, side)
+    } else {
+      createCase(target.drafts, target.name, target.records, target.suggestedRecords, target.meta, side,
+        target.suggestedRecordOptions)
+    }
+    setMode('explorer')
+  }
+
+  const openPastSessionNow = (
     sessionId: string,
     cwd: string,
     title?: string,
@@ -3497,8 +3586,10 @@ export default function App(): JSX.Element {
     originDevice?: TermTab['originDevice'],
     timestamps?: SidebarActivityTimestamps
   ): void => {
+    // 작업폴더 하위 폴더에서 시작한 대화도 그 사건의 대화로 연다.
     const matchesCwd = (c?: CurrentCase | null): boolean =>
-      !!c && (c.drafts === cwd || c.remotePath === cwd)
+      !!c && (c.drafts === cwd || c.remotePath === cwd ||
+        (!!c.remotePath && cwdInsideFolder(cwd, c.remotePath)) || (!c.ssh && cwdInsideFolder(cwd, c.drafts)))
     const base = source
       ? currentCaseFromTerm({ ...source, cwd })
       : matchesCwd(fallbackCase)
@@ -4520,6 +4611,10 @@ export default function App(): JSX.Element {
       defaultPath: source.drafts || draftsRoot
     })
     if (!picked) return
+    if (source.meta?.jsId && isHomeLikeFolder(picked.path)) {
+      await window.lt.dialog.alert('홈 폴더는 사건 작업폴더로 지정할 수 없습니다. 사건 작성서류 폴더를 골라 주세요.')
+      return
+    }
     await applyDraftsFolder(
       { term: cur, source },
       { drafts: picked.path, cwd: picked.path, name: picked.name || pathLeaf(picked.path) || '사건' }
@@ -6115,6 +6210,21 @@ export default function App(): JSX.Element {
     // automaticWorkspaceSignature is the deliberately small persistence surface.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [automaticWorkspaceSignature])
+
+  // 설정의 일괄 정리로 대화 기록을 사건 작업폴더로 옮겼으면, 그 대화를 연 탭도 그 폴더에서 이어 실행한다.
+  useEffect(() => {
+    const onMoved = (event: Event): void => {
+      const moved = (event as CustomEvent<CaseSessionsMovedDetail>).detail?.sessions ?? []
+      if (!moved.length) return
+      setTermTabs((tabs) => tabs.map((tab) => {
+        if (!isAgentTab(tab) || !tab.resumeSessionId) return tab
+        const hit = moved.find((item) => item.sessionId === tab.resumeSessionId && (item.profileId ?? '') === (tab.profileId ?? ''))
+        return hit && hit.cwd !== tab.cwd ? { ...tab, cwd: hit.cwd } : tab
+      }))
+    }
+    window.addEventListener(CASE_SESSIONS_MOVED_EVENT, onMoved)
+    return () => window.removeEventListener(CASE_SESSIONS_MOVED_EVENT, onMoved)
+  }, [])
 
   // A blank agent gets its resumable conversation ID only after its first request.
   // Persist that transition even when no tab is opened, selected or closed afterwards.
@@ -8265,6 +8375,44 @@ export default function App(): JSX.Element {
     return result?.ok && result.isDir ? candidate : folder
   }
 
+  // 이 기기(또는 이 SSH 프로필)에 사건 폴더 연결이 없을 때, 같은 사건을 다른 프로필·기기에서
+  // 지정한 작업폴더를 찾는다. 같은 컴퓨터면 경로를 그대로, 다른 컴퓨터면 작성서류 루트의
+  // 폴더 이름을 기준으로 상대경로를 옮겨(rebaseCaseFolderToRoot) 실제로 있는 폴더만 쓴다.
+  // 반환값: 원격이면 plain 경로, 로컬이면 로컬 경로.
+  const findCaseFolderElsewhere = async (
+    caseId: string,
+    target: { profile?: SshProfile; root?: string }
+  ): Promise<string | undefined> => {
+    const ownKey = target.profile ? remoteJsPairingKey(target.profile.id, caseId) : caseId
+    const pairings = await window.lt.case.pairingsForCase(caseId).catch(() => [])
+    const tried = new Set<string>()
+    for (const pairing of pairings) {
+      if (pairing.key === ownKey || isHomeLikeFolder(pairing.drafts)) continue
+      const remote = parseRemoteUri(pairing.drafts)
+      const keyProfileId = pairing.key.startsWith('remote:') ? pairing.key.split(':')[1] : undefined
+      const sourceProfileId = remote?.profileId ?? keyProfileId
+      const path = remote?.path ?? pairing.drafts
+      const sourceProfile = sourceProfileId ? await findSshProfile(sourceProfileId) : undefined
+      const candidates: string[] = []
+      if (target.root) {
+        const rebased = rebaseCaseFolderToRoot(path, target.root)
+        if (rebased !== path) candidates.push(rebased)
+      }
+      const sameMachine = target.profile
+        ? !!sourceProfile && sameSshMachine(sourceProfile, target.profile)
+        : !sourceProfileId
+      if (sameMachine) candidates.push(path)
+      for (const candidate of candidates) {
+        if (tried.has(candidate) || isHomeLikeFolder(candidate)) continue
+        tried.add(candidate)
+        const uri = target.profile ? remoteUri(target.profile.id, candidate) : candidate
+        const st = await window.lt.fs.stat(uri).catch(() => null)
+        if (st?.ok && st.isDir) return candidate
+      }
+    }
+    return undefined
+  }
+
   // 좌클릭: 사건 작업환경 열기 (폴더 매칭 → 없으면 직접 지정 → 사건 컨텍스트 연결)
   const openCaseWorkspace = async (
     c: JsCase,
@@ -8277,9 +8425,16 @@ export default function App(): JSX.Element {
     if (!detailLoaded) c = await loadCaseDetail(c)
     if (account !== todoAccountGeneration.current) return null
     const saved = c.id ? await window.lt.case.getJsPairing(c.id) : undefined
-    let drafts = saved?.drafts ? await canonicalLocalDrafts(saved.drafts) : undefined
-    let records = saved?.records
+    // 홈 폴더를 가리키는 연결은 없는 것으로 본다(홈 폴더로 세션을 열지 않는다).
+    const savedDrafts = saved?.drafts && !isHomeLikeFolder(saved.drafts) ? saved.drafts : undefined
+    let drafts = savedDrafts ? await canonicalLocalDrafts(savedDrafts) : undefined
+    let records = savedDrafts ? saved?.records : undefined
     let recordSuggestions: FolderMatchSuggestion[] = []
+    if (!drafts && c.id) {
+      const elsewhere = await findCaseFolderElsewhere(c.id, { root: draftsRoot || undefined })
+      if (account !== todoAccountGeneration.current) return null
+      if (elsewhere) drafts = elsewhere
+    }
     if (draftsRoot) {
       const matched = await matchCaseFolder(draftsRoot, c)
       if (!drafts || (matched && !pathBelongsToCaseFolder(drafts, matched))) drafts = matched ?? drafts
@@ -8292,12 +8447,19 @@ export default function App(): JSX.Element {
     if (account !== todoAccountGeneration.current) return null
     if (!drafts) {
       // 자동 매칭 실패 → 사용자가 직접 작성서류 폴더 지정
-      const picked = await window.lt.dialog.pickFolder({
-        title: `「${caseRef(c)}」 작성서류 폴더 선택`,
-        defaultPath: draftsRoot
-      })
-      if (!picked) return null
-      drafts = await canonicalLocalDrafts(picked.path)
+      // 고를 때까지 세션을 시작하지 않는다. 홈 폴더는 작업폴더로 받지 않는다.
+      for (;;) {
+        const picked = await window.lt.dialog.pickFolder({
+          title: `「${caseRef(c)}」 작성서류 폴더 선택`,
+          defaultPath: draftsRoot
+        })
+        if (!picked) return null
+        if (!isHomeLikeFolder(picked.path)) {
+          drafts = await canonicalLocalDrafts(picked.path)
+          break
+        }
+        await window.lt.dialog.alert('홈 폴더는 사건 작업폴더로 지정할 수 없습니다. 사건 작성서류 폴더를 골라 주세요.')
+      }
     }
     if (account !== todoAccountGeneration.current) return null
     if (c.id) await window.lt.case.setJsPairing(c.id, drafts, records)
@@ -8399,7 +8561,12 @@ export default function App(): JSX.Element {
         await window.lt.dialog.alert('이 세션에 연결된 SSH 프로필을 찾을 수 없습니다. 설정에서 SSH 프로필을 확인하세요.')
         return
       }
-      const opened = await openCaseRemote(c, profile, s.cwd)
+      // 사건 작업폴더(연결)를 기준으로 연다. 세션 기록 cwd가 다르면 openPastSession이 안내한다.
+      // 연결이 없을 때만 세션 cwd를 쓰고, 그것도 홈 폴더면 연결·자동 매칭·폴더 선택으로 정한다.
+      const saved = c.id ? await window.lt.case.getJsPairing(remoteJsPairingKey(profile.id, c.id)).catch(() => undefined) : undefined
+      const savedRemote = saved?.drafts && !isHomeLikeFolder(saved.drafts) ? parseRemoteUri(saved.drafts) : null
+      const pairedPath = savedRemote?.profileId === profile.id ? savedRemote.path : undefined
+      const opened = await openCaseRemote(c, profile, pairedPath ?? (isHomeLikeFolder(s.cwd) ? undefined : s.cwd))
       if (!opened) return
       openPastSession(s.sessionId, s.cwd, s.title, undefined, undefined, opened.source, forceNew, s.originDevice)
       return
@@ -8564,12 +8731,24 @@ export default function App(): JSX.Element {
     }
     const saved = c.id ? await window.lt.case.getJsPairing(remoteJsPairingKey(profile.id, c.id)) : undefined
     if (account !== todoAccountGeneration.current) return undefined
-    const savedRemote = saved?.drafts ? parseRemoteUri(saved.drafts) : null
+    const savedRemote = saved?.drafts && !isHomeLikeFolder(saved.drafts) ? parseRemoteUri(saved.drafts) : null
     const savedRecords = saved?.records
     if (savedRemote?.profileId === profile.id) {
       const opened = openRemoteCaseContext(profile, savedRemote.path, name, meta, savedRecords)
       if (!savedRecords) resolveRemoteRecordsLater(opened.id, profile, savedRemote.path, opened.title, c)
       return opened
+    }
+    // 이 프로필에 연결이 없으면 다른 프로필·기기에서 지정한 같은 사건의 작업폴더를 쓴다.
+    if (c.id) {
+      const elsewhere = await findCaseFolderElsewhere(c.id, { profile, root: profile.draftsRoot })
+      if (account !== todoAccountGeneration.current) return undefined
+      if (elsewhere) {
+        await window.lt.case.setJsPairing(remoteJsPairingKey(profile.id, c.id), remoteUri(profile.id, elsewhere))
+        if (account !== todoAccountGeneration.current) return undefined
+        const opened = openRemoteCaseContext(profile, elsewhere, name, meta)
+        resolveRemoteRecordsLater(opened.id, profile, elsewhere, opened.title, c)
+        return opened
+      }
     }
     // 원격 작성서류 루트에서 폴더명(사건번호/당사자) 자동 매칭
     let matchedUri: string | undefined
@@ -10762,6 +10941,7 @@ export default function App(): JSX.Element {
           title="작성서류 폴더 선택"
           confirmLabel="이 폴더로 지정"
           startPath={draftsPick.startPath}
+          rejectHome={!!draftsPick.source?.meta?.jsId}
           onCancel={() => setDraftsPick(null)}
           onPick={(remotePath) => {
             const profile = draftsPick.profile
@@ -10787,6 +10967,7 @@ export default function App(): JSX.Element {
         <RemoteFolderPicker
           profile={remoteCasePick.profile}
           title={`「${remoteCasePick.name}」 작성서류 폴더 선택`}
+          rejectHome
           onCancel={() => {
             remoteCasePickerResolve.current?.(undefined)
             remoteCasePickerResolve.current = null
@@ -14573,6 +14754,8 @@ function SettingsView(): JSX.Element {
           <span className="muted small">px</span>
         </div>
       </section>
+
+      <HomeSessionMoves />
     </>
   )
 
@@ -14632,7 +14815,7 @@ function SettingsView(): JSX.Element {
       groups={[
         { id: 'general', label: '일반 · 폴더', keywords: '버전 업데이트 작성서류 소송기록 루트 사건 기본 열기 로컬 원격', content: <>{versionRow}{folderRows}</> },
         { id: 'appearance', label: '화면 · 알림', keywords: '테마 다크 라이트 세피아 알림음 볼륨 완료 알림 터미널 폰트 글자 크기', content: appearanceRows },
-        { id: 'ai', label: 'AI · 에이전트', keywords: 'Claude Codex Antigravity Agent 답변 글자 크기 기본 AI', content: aiRows },
+        { id: 'ai', label: 'AI · 에이전트', keywords: 'Claude Codex Antigravity Agent 답변 글자 크기 기본 AI 홈 폴더 사건 대화 세션 정리 작업폴더 옮기기', content: aiRows },
         { id: 'integrations', label: '연동 · 음성', keywords: 'OpenAI API 키 음성 받아쓰기 전사 JuriSupport 토큰 MCP', content: integrationRows },
         { id: 'drafting', label: '서면 · 출력', keywords: '사무실 정보 상호 로고 푸터 HWPX PDF 배율 마크다운 폰트 글자 크기', content: draftingRows },
         { id: 'remote', label: '원격 · SSH', keywords: 'SSH 접속 프로필 원격 캐시', content: remoteRows }
@@ -15246,6 +15429,7 @@ function RemoteFolderPicker({
   title = '사건(작성서류) 폴더 선택',
   startPath,
   confirmLabel = '이 폴더로 사건 열기',
+  rejectHome = false,
   onPick,
   onCancel
 }: {
@@ -15253,11 +15437,15 @@ function RemoteFolderPicker({
   title?: string
   startPath?: string
   confirmLabel?: string
+  // 사건 작업폴더 선택: 원격 홈 폴더는 고를 수 없다(홈 폴더로 세션을 시작하지 않는다).
+  rejectHome?: boolean
   onPick: (remotePath: string) => void
   onCancel: () => void
 }): JSX.Element {
   const initial = (startPath ?? profile.draftsRoot)?.trim() || '~'
   const [cwd, setCwd] = useState<string>(initial)
+  const [homePath, setHomePath] = useState<string>('')
+  const [pickErr, setPickErr] = useState<string>('')
   const [entries, setEntries] = useState<RemoteEntry[] | null>(null)
   const [err, setErr] = useState<string>('')
   const [loading, setLoading] = useState(false)
@@ -15294,6 +15482,8 @@ function RemoteFolderPicker({
         if (loadSeq.current !== seq) return
         setLoading(false)
         if (r.ok) {
+          if (nextPath === '~') setHomePath(r.cwd)
+          setPickErr('')
           setCwd(r.cwd)
           setPathInput(r.cwd)
           setEntries(r.entries)
@@ -15352,6 +15542,14 @@ function RemoteFolderPicker({
   const folderQueryText = folderQuery.trim()
   const canCreateFolder = !loading && !err && !!cwd.trim() && !!newFolderName.trim() && !creatingFolder
   const canPickCurrentFolder = !loading && !folderSearching && !err && !!cwd.trim()
+  const pick = (path: string): void => {
+    const trimmed = path.trim().replace(/\/+$/, '')
+    if (rejectHome && (isHomeLikeFolder(trimmed) || (!!homePath && trimmed === homePath.replace(/\/+$/, '')))) {
+      setPickErr('홈 폴더는 사건 작업폴더로 지정할 수 없습니다. 사건 작성서류 폴더로 이동한 뒤 선택해 주세요.')
+      return
+    }
+    onPick(path)
+  }
   const clearFolderSearch = (): void => {
     folderSearchSeq.current++
     setFolderQuery('')
@@ -15545,7 +15743,7 @@ function RemoteFolderPicker({
               className="header-btn"
               type="button"
               disabled={!canUsePathInput}
-              onClick={() => canUsePathInput && onPick(pathInput.trim())}
+              onClick={() => canUsePathInput && pick(pathInput.trim())}
             >
               입력 경로 선택
             </button>
@@ -15629,13 +15827,14 @@ function RemoteFolderPicker({
                 </button>
               ))}
           </div>
+          {pickErr && <p className="remote-err" role="alert">{pickErr}</p>}
           <div className="modal-actions">
             <button
               className="empty-action"
               type="button"
               disabled={!canPickCurrentFolder}
               onClick={() => {
-                if (canPickCurrentFolder) onPick(cwd)
+                if (canPickCurrentFolder) pick(cwd)
               }}
             >
               {loading ? '불러오는 중' : confirmLabel}
