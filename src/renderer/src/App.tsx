@@ -145,6 +145,13 @@ import {
 import { agentTabsOnly, isAgentTabClosed } from '../../shared/workspaceAgentTabs'
 import type { SharedUiActivity, SharedUiOperation, SharedUiState, SharedUiTab } from '../../shared/sharedUiState'
 import { isGeneralChatDirectory } from '../../shared/generalChat'
+import {
+  parseTodoFolderRemote,
+  sameTodoFolderPath,
+  todoFolderDisplayName,
+  todoFolderGroupKey,
+  todoFolderLeafName
+} from '../../shared/todoFolder'
 import type {
   AppSettings,
   AgentAttachment,
@@ -153,6 +160,8 @@ import type {
   CaseSessionSummary,
   JsCase,
   JsHearing,
+  TodoFolderInput,
+  TodoFolderLink,
   TodoTerminalContext,
   SessionListEntry,
   SessionRememberInput,
@@ -7203,6 +7212,107 @@ export default function App(): JSX.Element {
   const caseUi = useCaseManagementUi(todoSnapshot)
   const taskStartPending = useRef(false)
   const [todoCaseFilter, setTodoCaseFilter] = useState('')
+  const [todoFolderLinks, setTodoFolderLinks] = useState<Record<string, TodoFolderLink>>({})
+  const todoFolderLinksRef = useRef<Record<string, TodoFolderLink>>({})
+  todoFolderLinksRef.current = todoFolderLinks
+  const [todoFolderConnPick, setTodoFolderConnPick] = useState<{
+    title: string
+    defaultPath?: string
+    profiles: SshProfile[]
+  } | null>(null)
+  const [todoFolderRemotePick, setTodoFolderRemotePick] = useState<{
+    profile: SshProfile
+    title: string
+    startPath?: string
+  } | null>(null)
+  const todoFolderPickerResolve = useRef<((folder: TodoFolderLink | null) => void) | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    void window.lt.todo?.listFolderLinks?.().then((r) => {
+      if (alive && r?.ok && r.links) {
+        todoFolderLinksRef.current = r.links
+        setTodoFolderLinks(r.links)
+      }
+    }).catch(() => {})
+    const unsubscribe = window.lt.todo?.onFolderLinksChanged?.((links) => {
+      todoFolderLinksRef.current = links
+      setTodoFolderLinks(links)
+    })
+    return () => {
+      alive = false
+      unsubscribe?.()
+    }
+  }, [])
+
+  const setTodoFolderLink = useCallback(async (todoId: string, folder: TodoFolderInput | null): Promise<boolean> => {
+    const r = await window.lt.todo?.setFolderLink?.(todoId, folder)
+    if (!r?.ok) {
+      throw new Error(r?.error || '관련 폴더를 저장하지 못했습니다.')
+    }
+    if (r.links) {
+      todoFolderLinksRef.current = r.links
+      setTodoFolderLinks(r.links)
+    }
+    return true
+  }, [])
+
+  const pickLocalTodoFolder = useCallback(async (title: string, defaultPath?: string): Promise<TodoFolderLink | null> => {
+    const picked = await window.lt.dialog.pickFolder({
+      title,
+      defaultPath: defaultPath && !parseRemoteUri(defaultPath) ? defaultPath : draftsRoot || undefined
+    })
+    if (!picked) return null
+    return { path: picked.path, name: picked.name || todoFolderLeafName(picked.path) }
+  }, [draftsRoot])
+
+  const pickTodoFolder = useCallback(async (opts?: { title?: string; currentPath?: string }): Promise<TodoFolderLink | null> => {
+    const title = opts?.title ?? '할일 관련 폴더 선택'
+    let profiles = sshProfiles
+    try {
+      const s = await window.lt.settings.get()
+      profiles = s.sshProfiles ?? []
+      setSshProfiles(profiles)
+    } catch {
+      // 현재 렌더 상태 사용
+    }
+    if (profiles.length === 0) {
+      return pickLocalTodoFolder(title, opts?.currentPath)
+    }
+    todoFolderPickerResolve.current?.(null)
+    return new Promise<TodoFolderLink | null>((resolve) => {
+      todoFolderPickerResolve.current = resolve
+      setTodoFolderConnPick({ title, defaultPath: opts?.currentPath, profiles })
+    })
+  }, [sshProfiles, pickLocalTodoFolder])
+
+  const suggestedTodoFolders = useMemo<TodoFolderLink[]>(() => {
+    const byKey = new Map<string, TodoFolderLink>()
+    const add = (path?: string, name?: string, records?: string): void => {
+      if (!path) return
+      const remote = parseTodoFolderRemote(path)
+      if (isGeneralChatDirectory(remote ? remote.remotePath : path)) return
+      const key = todoFolderGroupKey(path)
+      if (byKey.has(key)) return
+      byKey.set(key, {
+        path,
+        name: name?.trim() || todoFolderLeafName(path),
+        ...(records ? { records } : {})
+      })
+    }
+    for (const tab of caseTabs) {
+      if (tab.meta?.jsId || tab.meta?.contextKind === 'project') continue
+      add(tab.drafts, tab.name, tab.records)
+    }
+    for (const link of Object.values(todoFolderLinks)) {
+      add(link.path, link.name, link.records)
+    }
+    for (const entry of recent) {
+      add(entry.drafts, entry.name, entry.records)
+    }
+    return [...byKey.values()]
+  }, [caseTabs, todoFolderLinks, recent])
+
   const [upcomingHearings, setUpcomingHearings] = useState<JsUpcomingHearing[] | undefined>()
   const [hearingsComplete, setHearingsComplete] = useState(false)
   const [nextActionRequest, setNextActionRequest] = useState<NextActionRequest | null>(null)
@@ -7216,11 +7326,24 @@ export default function App(): JSX.Element {
       return id && todoSnapshot.todos!.some((todo) => todo.id === id && todo.caseId === caseId &&
         todo.type !== 'memo' && ['pending', 'in_progress'].includes(todo.status)) ? id : undefined
     }
-    setTermTabs((tabs) => tabs.some((tab) => tab.selectedTaskId !== selectionFor(tab.jsId))
-      ? tabs.map((tab) => ({ ...tab, selectedTaskId: selectionFor(tab.jsId) })) : tabs)
-    setCaseTabs((tabs) => tabs.some((tab) => tab.selectedTaskId !== selectionFor(tab.meta?.jsId))
-      ? tabs.map((tab) => ({ ...tab, selectedTaskId: selectionFor(tab.meta?.jsId) })) : tabs)
-  }, [caseUi.state, todoSnapshot.todos, todoSnapshot.error, termTabs, caseTabs])
+    const folderSelectionFor = (existingTaskId?: string, folderPath?: string): string | undefined => {
+      if (!existingTaskId || !folderPath) return undefined
+      const linked = todoFolderLinks[existingTaskId]
+      if (!linked || !sameTodoFolderPath(linked.path, folderPath)) return undefined
+      return todoSnapshot.todos!.some((todo) => todo.id === existingTaskId && !todo.caseId &&
+        todo.type !== 'memo' && ['pending', 'in_progress'].includes(todo.status)) ? existingTaskId : undefined
+    }
+    const nextTermSelection = (tab: TermTab): string | undefined =>
+      tab.jsId
+        ? selectionFor(tab.jsId)
+        : folderSelectionFor(tab.selectedTaskId, tab.ssh && tab.profileId ? remoteUri(tab.profileId, tab.cwd) : tab.cwd)
+    const nextCaseSelection = (tab: CaseWorkspaceTab): string | undefined =>
+      tab.meta?.jsId ? selectionFor(tab.meta.jsId) : folderSelectionFor(tab.selectedTaskId, tab.drafts)
+    setTermTabs((tabs) => tabs.some((tab) => tab.selectedTaskId !== nextTermSelection(tab))
+      ? tabs.map((tab) => ({ ...tab, selectedTaskId: nextTermSelection(tab) })) : tabs)
+    setCaseTabs((tabs) => tabs.some((tab) => tab.selectedTaskId !== nextCaseSelection(tab))
+      ? tabs.map((tab) => ({ ...tab, selectedTaskId: nextCaseSelection(tab) })) : tabs)
+  }, [caseUi.state, todoSnapshot.todos, todoSnapshot.error, todoFolderLinks, termTabs, caseTabs])
   const [todoFilter, setTodoFilter] = useState<TodoFilter>('open')
   const [todoFilterNonce, setTodoFilterNonce] = useState(0)
   const [contextAppVersion, setContextAppVersion] = useState<string>()
@@ -7334,6 +7457,7 @@ export default function App(): JSX.Element {
     setMode('todos')
   }
   const sendTodoToWorkBoard = (todo: JsTodo): void => {
+    const linkedFolder = todoFolderLinksRef.current[todo.id]
     const caseInfo = [todo.court, todo.caseNumber, todo.caseName, todo.client].filter(Boolean).join(' · ')
     const recentProgress = todo.progress?.at(-1)?.text
     const lines = [
@@ -7341,6 +7465,7 @@ export default function App(): JSX.Element {
       ``,
       `- 할일: ${todo.title}`,
       caseInfo ? `- 사건: ${caseInfo}` : '',
+      linkedFolder ? `- 관련 폴더: ${todoFolderDisplayName(linkedFolder)} (${linkedFolder.path})` : '',
       todo.dueDate ? `- 기한: ${kstDateKey(todo.dueDate) || todo.dueDate}` : '',
       todo.waitingFor ? `- 대기 사항: ${todo.waitingFor}` : '',
       todo.notes?.trim() ? `- 메모:\n${todo.notes.trim()}` : '',
@@ -7357,7 +7482,13 @@ export default function App(): JSX.Element {
     }
     const existingCaseTab = todo.caseId
       ? termTabsRef.current.find((t) => isAgentTab(t) && t.jsId === todo.caseId)
-      : undefined
+      : linkedFolder
+        ? termTabsRef.current.find((t) => {
+            if (!isAgentTab(t) || t.jsId || t.contextKind === 'project' || t.contextKind === 'global') return false
+            const tabPath = t.ssh && t.profileId ? remoteUri(t.profileId, t.cwd) : t.cwd
+            return sameTodoFolderPath(tabPath, linkedFolder.path)
+          })
+        : undefined
     if (existingCaseTab) {
       const targetCase = existingCaseTab.caseTabId
         ? caseTabsRef.current.find((c) => c.id === existingCaseTab.caseTabId)
@@ -7367,12 +7498,14 @@ export default function App(): JSX.Element {
       seedIntoTab(existingCaseTab)
       return
     }
-    if (todo.caseId) {
+    if (todo.caseId || linkedFolder) {
       void openTaskWorkspace(todo).then((opened) => {
         if (!opened) return
         const { tab } = opened
         const source = currentCaseFromCaseTab(tab)
-        let agent = termTabsRef.current.find((term) => isAgentTab(term) && term.jsId === todo.caseId && caseIdForTerm(term) === tab.id)
+        let agent = termTabsRef.current.find(
+          (term) => isAgentTab(term) && caseIdForTerm(term) === tab.id && (!todo.caseId || term.jsId === todo.caseId)
+        )
         if (!agent) {
           if (source.ssh && source.profileId && source.remotePath) {
             const profile = sshProfiles.find((item) => item.id === source.profileId)
@@ -7382,7 +7515,7 @@ export default function App(): JSX.Element {
           }
         }
         seedIntoTab(agent)
-      })
+      }).catch((error) => { void window.lt.dialog.alert(String(error)) })
       return
     }
     openGeneralChat()
@@ -7391,16 +7524,37 @@ export default function App(): JSX.Element {
       seedIntoTab(general)
     }, 60)
   }
-  const selectedWorkspaceTask = todoSnapshot.todos?.find((todo) => todo.id ===
-    caseUi.state?.ui.selectedTaskByCase[currentCase?.meta?.jsId ?? ''] &&
-    todo.caseId === currentCase?.meta?.jsId && todo.type !== 'memo' && ['pending', 'in_progress'].includes(todo.status))
+  const activeCaseWorkspaceTab = activeCaseTabId ? caseTabs.find((tab) => tab.id === activeCaseTabId) : undefined
+  const selectedWorkspaceTask = (() => {
+    const todos = todoSnapshot.todos
+    if (!todos) return undefined
+    if (currentCase?.meta?.jsId) {
+      const id = caseUi.state?.ui.selectedTaskByCase[currentCase.meta.jsId]
+      return todos.find((todo) => todo.id === id && todo.caseId === currentCase.meta!.jsId &&
+        todo.type !== 'memo' && ['pending', 'in_progress'].includes(todo.status))
+    }
+    if (currentCase?.drafts && !currentCase.meta?.jsId && currentCase.meta?.contextKind !== 'project') {
+      const selectedId = activeCaseWorkspaceTab?.selectedTaskId
+      if (selectedId) {
+        const picked = todos.find((todo) => todo.id === selectedId && !todo.caseId &&
+          todo.type !== 'memo' && ['pending', 'in_progress'].includes(todo.status) &&
+          sameTodoFolderPath(todoFolderLinks[todo.id]?.path, currentCase.drafts))
+        if (picked) return picked
+      }
+    }
+    return undefined
+  })()
   const todoSummary = <><TodoSummary snapshot={todoSnapshot} onFilter={openTodoSummary}
     onTodoCreated={() => setTodoNonce((n) => n + 1)}
+    todoFolderLinks={todoFolderLinks}
     hearingSummary={hearingSummary}
     upcomingHearings={upcomingHearings} hearingsComplete={hearingsComplete}
     onOpenCase={(c) => void openCaseDefault(c)}
     hearingsLoading={summaryHearingsLoading} hearingsError={summaryHearingsError} />
     <TodayTodos snapshot={todoSnapshot} caseUi={caseUi} hideSnapshotState
+      todoFolderLinks={todoFolderLinks}
+      onPickTodoFolder={pickTodoFolder}
+      onSetTodoFolder={setTodoFolderLink}
       onChanged={() => setTodoNonce((n) => n + 1)}
       onStartTask={startCaseTask} onAskNextAction={askNextAction}
       onSendToWorkBoard={sendTodoToWorkBoard} onOpenTodos={() => openTodoSummary()} />
@@ -7415,6 +7569,10 @@ export default function App(): JSX.Element {
       remoteCasePickerResolve.current?.(undefined)
       remoteCasePickerResolve.current = null
       setRemoteCasePick(null)
+      todoFolderPickerResolve.current?.(null)
+      todoFolderPickerResolve.current = null
+      setTodoFolderConnPick(null)
+      setTodoFolderRemotePick(null)
       setTermTabs((tabs) => tabs.map((term) => ({ ...term, selectedTaskId: undefined,
         ...(term.contextKind === 'global' && (term.todoManagement || term.title === '전체 할일 정리') ? { todoManagement: false } : {}) })))
       setCaseTabs((tabs) => tabs.map((tab) => ({ ...tab, selectedTaskId: undefined })))
@@ -8794,6 +8952,73 @@ export default function App(): JSX.Element {
     return openCaseWorkspace(c)
   }
 
+  async function openFolderWorkspaceForTask(
+    folder: TodoFolderLink,
+    task?: JsTodo
+  ): Promise<CaseWorkspaceTab | null> {
+    const account = todoAccountGeneration.current
+    const remote = parseRemoteUri(folder.path)
+    let tab = caseTabsRef.current.find((item) => {
+      if (item.meta?.jsId || item.meta?.contextKind === 'project') return false
+      return sameTodoFolderPath(item.drafts, folder.path)
+    })
+    if (tab) {
+      openCaseTab(tab)
+      await autoRestoreWorkspaceRef.current(currentCaseFromCaseTab(tab))
+      if (account !== todoAccountGeneration.current) return null
+      tab = caseTabsRef.current.find((item) => item.id === tab!.id) ?? tab
+    } else if (remote) {
+      let profiles = sshProfiles
+      try {
+        const s = await window.lt.settings.get()
+        profiles = s.sshProfiles ?? []
+        setSshProfiles(profiles)
+      } catch {
+        // 현재 렌더의 프로필 목록 사용
+      }
+      if (account !== todoAccountGeneration.current) return null
+      const profile = profiles.find((p) => p.id === remote.profileId)
+      if (!profile) {
+        throw new Error('이 할일에 연결된 원격 SSH 프로필을 찾을 수 없습니다. 설정에서 SSH 프로필을 확인하거나 관련 폴더를 다시 지정해 주세요.')
+      }
+      const records = folder.records ?? (await window.lt.case.getPairing(folder.path).catch(() => undefined))
+      const title = folder.name || pathLeaf(remote.path) || profile.label
+      const opened = openRemoteCaseContext(profile, remote.path, title, { contextKind: 'folder' }, records)
+      await autoRestoreWorkspaceRef.current(opened.source)
+      if (account !== todoAccountGeneration.current) return null
+      tab = caseTabsRef.current.find((item) => item.id === opened.id)
+    } else {
+      const stat = await window.lt.fs.stat(folder.path).catch(() => null)
+      if (account !== todoAccountGeneration.current) return null
+      if (stat && (!stat.ok || stat.isDir === false)) {
+        throw new Error(`연결된 폴더를 찾을 수 없습니다 (${folder.path}). 폴더 위치를 확인하거나 관련 폴더를 다시 지정해 주세요.`)
+      }
+      const paired = folder.records ?? (await window.lt.case.getPairing(folder.path).catch(() => undefined))
+      const title = folder.name || pathLeaf(folder.path) || '폴더'
+      const source: CurrentCase = {
+        drafts: folder.path,
+        records: paired,
+        name: title,
+        meta: { contextKind: 'folder' }
+      }
+      const openedTab = openCaseContext(source)
+      await autoRestoreWorkspaceRef.current(source)
+      if (account !== todoAccountGeneration.current) return null
+      tab = caseTabsRef.current.find((item) => item.id === openedTab.id) ?? openedTab
+    }
+    if (!tab) throw new Error('폴더 작업환경을 확인하지 못했습니다.')
+    openCaseTab(tab)
+    if (task) {
+      setCaseTabs((tabs) => tabs.map((item) => item.id === tab!.id ? { ...item, selectedTaskId: task.id } : item))
+      setTermTabs((tabs) => tabs.map((item) => caseIdForTerm(item) === tab!.id ? { ...item, selectedTaskId: task.id } : item))
+    }
+    return tab
+  }
+
+  async function openTodoFolderWorkspace(folder: TodoFolderLink, todo?: JsTodo): Promise<void> {
+    await openFolderWorkspaceForTask(folder, todo)
+  }
+
   async function openTaskWorkspace(todo: JsTodo): Promise<{ tab: CaseWorkspaceTab; task: JsTodo } | null> {
     if (taskStartPending.current) return null
     const account = todoAccountGeneration.current
@@ -8807,7 +9032,16 @@ export default function App(): JSX.Element {
         todoSnapshot.refresh()
         throw new Error('이미 처리되었거나 변경된 할일입니다. 목록을 다시 확인해 주세요.')
       }
-      if (!task.caseId) throw new Error('이 할일에 사건이 연결되어 있지 않습니다. 사건을 연결한 뒤 작업환경을 열어 주세요.')
+      const linkedFolder = todoFolderLinksRef.current[task.id]
+      if (!task.caseId) {
+        if (!linkedFolder) {
+          throw new Error('이 할일에 사건이나 관련 폴더가 연결되어 있지 않습니다. 사건 또는 관련 폴더를 지정한 뒤 작업환경을 열어 주세요.')
+        }
+        const folderTab = await openFolderWorkspaceForTask(linkedFolder, task)
+        if (!folderTab || account !== todoAccountGeneration.current) return null
+        todoSnapshot.refresh()
+        return { tab: folderTab, task }
+      }
       if (todo.caseId && todo.caseId !== task.caseId) throw new Error('할일의 연결 사건이 변경되었습니다. 목록을 다시 확인해 주세요.')
       const current = await window.lt.js.getCase(task.caseId)
       if (account !== todoAccountGeneration.current) return null
@@ -8855,8 +9089,9 @@ export default function App(): JSX.Element {
       if (!opened || account !== todoAccountGeneration.current) return
       const { tab, task } = opened
       const source = currentCaseFromCaseTab(tab)
-      let agent = termTabsRef.current.find((term) => isAgentTab(term) && term.jsId === todo.caseId &&
-        caseIdForTerm(term) === tab.id)
+      const linkedFolder = !task.caseId ? todoFolderLinksRef.current[task.id] : undefined
+      let agent = termTabsRef.current.find((term) => isAgentTab(term) &&
+        caseIdForTerm(term) === tab.id && (!task.caseId || term.jsId === task.caseId))
       if (!agent) {
         if (source.ssh && source.profileId && source.remotePath) {
           const profile = sshProfiles.find((item) => item.id === source.profileId)
@@ -8864,7 +9099,7 @@ export default function App(): JSX.Element {
           agent = createRemoteCase(profile, source.remotePath, source.name, source.meta, source.records, 'right')
         } else agent = createCase(source.drafts, source.name, source.records, undefined, source.meta, 'right')
       }
-      const request = { id: newId(), task, sessionId: agent.id }
+      const request: NextActionRequest = { id: newId(), task, sessionId: agent.id, ...(linkedFolder ? { folder: linkedFolder } : {}) }
       setNextActionRequest(request)
       const text = [`[next-action:${request.id}]`, todoAgentPrompt([task]), '',
         '이 할일에서 지금 시작할 수 있는 작은 다음 행동 하나만 제안해줘. 완료나 저장은 하지 마.',
@@ -9194,6 +9429,7 @@ export default function App(): JSX.Element {
         <TodoSidebar
           snapshot={todoSnapshot}
           caseUi={caseUi}
+          todoFolderLinks={todoFolderLinks}
           activeFilter={activeTodoFilter}
           activeCaseId={todoCaseFilter}
           onSelectFilter={openTodoSummary}
@@ -9479,6 +9715,11 @@ export default function App(): JSX.Element {
           <TodosDashboard
             snapshot={todoSnapshot}
             caseUi={caseUi}
+            todoFolderLinks={todoFolderLinks}
+            suggestedFolders={suggestedTodoFolders}
+            onPickTodoFolder={pickTodoFolder}
+            onSetTodoFolder={setTodoFolderLink}
+            onOpenFolderWorkspace={openTodoFolderWorkspace}
             hideSnapshotState={todoSummaryOpen}
             initialCaseId={todoCaseFilter}
             onStartTask={startCaseTask}
@@ -10453,23 +10694,32 @@ export default function App(): JSX.Element {
       <div className="workspace-todo-header">
         {workspaceBoardLinks}
         <TodoHeaderBadge snapshot={todoSnapshot} onOpen={() => openTodoSummary('overdue')} />
-        {selectedWorkspaceTask && <div className="todo-actions" aria-label="현재 사건의 다음 행동">
+        {selectedWorkspaceTask && <div className="todo-actions" aria-label={selectedWorkspaceTask.caseId ? '현재 사건의 다음 행동' : '현재 폴더의 다음 행동'}>
           <span>내 다음 행동: {selectedWorkspaceTask.title}</span>
           <span className="muted small">{selectedWorkspaceTask.dueDate ? `기한 ${kstDateKey(selectedWorkspaceTask.dueDate) || '날짜 확인 필요'} · ` : ''}
             {selectedWorkspaceTask.waitingFor ? `대기 · ${selectedWorkspaceTask.waitingFor}` : ''}
             {selectedWorkspaceTask.reviewAt ? ` · 재확인 ${kstDateKey(selectedWorkspaceTask.reviewAt) || '날짜 확인 필요'}` : ''}</span>
-          <button className="todo-small" onClick={() => openCaseTodos(selectedWorkspaceTask.caseId!)}>사건 업무</button>
+          {selectedWorkspaceTask.caseId ? (
+            <button className="todo-small" onClick={() => openCaseTodos(selectedWorkspaceTask.caseId!)}>사건 업무</button>
+          ) : todoFolderLinks[selectedWorkspaceTask.id] ? (
+            <button className="todo-small" onClick={() => openCaseTodos(todoFolderGroupKey(todoFolderLinks[selectedWorkspaceTask.id].path))}>폴더 업무</button>
+          ) : null}
           <button className="todo-small" onClick={() => setManualNextTodo(selectedWorkspaceTask)}>＋ 다음 할일</button>
           <button className="todo-small" onClick={() => askNextAction(selectedWorkspaceTask)}>다음 행동 제안</button>
         </div>}
         {manualNextTodo && (
           <ManualNextTodoDialog
             sourceTodo={manualNextTodo}
+            sourceFolder={todoFolderLinks[manualNextTodo.id]}
             canSelectAsNext={!!caseUi.state}
             onClose={() => setManualNextTodo(null)}
             onSaved={(created, opts) => {
               if (opts.selectAsNext && created.caseId && caseUi.state) {
                 void caseUi.update({ selectedTaskByCase: { ...caseUi.state.ui.selectedTaskByCase, [created.caseId]: created.id } })
+              }
+              const inheritedFolder = todoFolderLinksRef.current[manualNextTodo.id]
+              if (inheritedFolder && created.id) {
+                void setTodoFolderLink(created.id, inheritedFolder).catch(() => {})
               }
               setManualNextTodo(null)
               setTodoNonce((value) => value + 1)
@@ -10477,8 +10727,15 @@ export default function App(): JSX.Element {
           />
         )}
         {nextActionRequest && <NextActionProposal key={nextActionRequest.id} request={nextActionRequest}
-          activeCaseId={currentCase?.meta?.jsId} onClose={() => setNextActionRequest(null)}
-          onSaved={() => setTodoNonce((value) => value + 1)} />}
+          activeCaseId={currentCase?.meta?.jsId}
+          activeFolderPath={currentCase?.drafts}
+          onClose={() => setNextActionRequest(null)}
+          onSaved={(created, inheritedFolder) => {
+            if (inheritedFolder && created.id) {
+              void setTodoFolderLink(created.id, inheritedFolder).catch(() => {})
+            }
+            setTodoNonce((value) => value + 1)
+          }} />}
         <div className="layout-preset-group" role="group" aria-label="화면 레이아웃 프리셋">
           <button
             type="button"
@@ -10917,6 +11174,70 @@ export default function App(): JSX.Element {
             openSettings()
           }}
           onClose={() => setConnMenu(false)}
+        />
+      )}
+
+      {/* 할일 관련 폴더 선택 — 로컬 / SSH 선택 */}
+      {todoFolderConnPick && (
+        <ConnMenu
+          title={todoFolderConnPick.title}
+          localDescription="이 컴퓨터의 로컬 폴더 선택"
+          profiles={todoFolderConnPick.profiles}
+          onLocal={() => {
+            const pick = todoFolderConnPick
+            const resolve = todoFolderPickerResolve.current
+            todoFolderPickerResolve.current = null
+            setTodoFolderConnPick(null)
+            void pickLocalTodoFolder(pick.title, pick.defaultPath)
+              .then((folder) => resolve?.(folder))
+              .catch(() => resolve?.(null))
+          }}
+          onRemote={(p) => {
+            const pick = todoFolderConnPick
+            const parsed = pick.defaultPath ? parseRemoteUri(pick.defaultPath) : null
+            setTodoFolderConnPick(null)
+            setTodoFolderRemotePick({
+              profile: p,
+              title: pick.title,
+              startPath: parsed && parsed.profileId === p.id ? parsed.path : p.draftsRoot
+            })
+          }}
+          onManage={() => {
+            todoFolderPickerResolve.current?.(null)
+            todoFolderPickerResolve.current = null
+            setTodoFolderConnPick(null)
+            openSettings()
+          }}
+          onClose={() => {
+            todoFolderPickerResolve.current?.(null)
+            todoFolderPickerResolve.current = null
+            setTodoFolderConnPick(null)
+          }}
+        />
+      )}
+
+      {/* 할일 관련 원격 폴더 선택 */}
+      {todoFolderRemotePick && (
+        <RemoteFolderPicker
+          profile={todoFolderRemotePick.profile}
+          title={todoFolderRemotePick.title}
+          confirmLabel="이 폴더로 지정"
+          startPath={todoFolderRemotePick.startPath}
+          onCancel={() => {
+            todoFolderPickerResolve.current?.(null)
+            todoFolderPickerResolve.current = null
+            setTodoFolderRemotePick(null)
+          }}
+          onPick={(remotePath) => {
+            const profile = todoFolderRemotePick.profile
+            const resolve = todoFolderPickerResolve.current
+            todoFolderPickerResolve.current = null
+            setTodoFolderRemotePick(null)
+            resolve?.({
+              path: remoteUri(profile.id, remotePath),
+              name: pathLeaf(remotePath) || profile.label
+            })
+          }}
         />
       )}
 

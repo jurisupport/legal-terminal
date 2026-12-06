@@ -1,9 +1,11 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { addDaysKst, filterTodos, kstDateKey, setTodoDate, summarizeTodos, type TodoFilter } from '../../../shared/todoSummary'
-import type { JsCase, JsUpcomingHearing } from '../env'
+import { todoFolderDisplayName } from '../../../shared/todoFolder'
+import type { JsCase, JsUpcomingHearing, TaskRecurrence, TodoCapabilities, TodoFolderLink } from '../env'
 import { formatHearingLabel } from './hearings'
 import type { TodoSnapshot } from './useTodoSnapshot'
 import { QuickDateChips, TodoDialog } from './TodoDetails'
+import RecurrenceEditor, { RecurrenceBadge } from './RecurrenceEditor'
 
 function HearingPrepDialog({
   hearing,
@@ -23,10 +25,20 @@ function HearingPrepDialog({
   const hearingLabel = formatHearingLabel(hearing.case, hearing)
   const [title, setTitle] = useState(`[${hearingLabel}] 준비서면·자료 점검`)
   const [due, setDue] = useState(clampDate(-3))
+  const [recurrence, setRecurrence] = useState<TaskRecurrence | null>(null)
+  const [capabilities, setCapabilities] = useState<TodoCapabilities | null>(null)
   const [notes, setNotes] = useState(`기일 일시: ${new Date(hearing.dateTime).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })} (${hearingLabel})`)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const saving = useRef(false)
+
+  useEffect(() => {
+    let alive = true
+    void window.lt.todo.capabilities?.().then((r) => {
+      if (alive && r?.ok && r.capabilities) setCapabilities(r.capabilities)
+    }).catch(() => {})
+    return () => { alive = false }
+  }, [])
 
   const presets: { label: string; title: string; due: string }[] = [
     { label: '준비서면 제출 (D-3)', title: `[${hearingLabel}] 준비서면 제출`, due: clampDate(-3) },
@@ -47,6 +59,7 @@ function HearingPrepDialog({
         caseNumber: hearing.case.caseNumber ?? undefined,
         caseName: hearing.case.caseName ?? undefined,
         dueDate: due ? setTodoDate(null, due) : undefined,
+        ...(capabilities?.createFields.includes('recurrence') && recurrence ? { recurrence } : {}),
         notes: notes.trim() || undefined
       })
       if (!r.ok || !r.todo) throw new Error(r.error || '기일 준비 할일을 추가하지 못했습니다.')
@@ -98,6 +111,9 @@ function HearingPrepDialog({
           <input type="date" value={due} disabled={busy} onChange={(e) => setDue(e.target.value)} />
         </label>
         <QuickDateChips value={due} onChange={setDue} disabled={busy} />
+        {capabilities?.createFields.includes('recurrence') && (
+          <RecurrenceEditor value={recurrence} onChange={setRecurrence} dueDate={due} disabled={busy} />
+        )}
         <label>
           메모
           <textarea rows={2} maxLength={2000} value={notes} disabled={busy} onChange={(e) => setNotes(e.target.value)} />
@@ -131,8 +147,9 @@ export function TodoHeaderBadge({ snapshot, onOpen }: { snapshot: TodoSnapshot; 
   </button>
 }
 
-export default function TodoSummary({ snapshot, onFilter, hearingSummary, hearingsLoading, hearingsError, upcomingHearings, hearingsComplete, onOpenCase, onTodoCreated }: {
+export default function TodoSummary({ snapshot, todoFolderLinks = {}, onFilter, hearingSummary, hearingsLoading, hearingsError, upcomingHearings, hearingsComplete, onOpenCase, onTodoCreated }: {
   snapshot: TodoSnapshot
+  todoFolderLinks?: Record<string, TodoFolderLink>
   upcomingHearings?: JsUpcomingHearing[]
   hearingsComplete?: boolean
   onOpenCase?: (c: JsCase) => void
@@ -174,7 +191,7 @@ export default function TodoSummary({ snapshot, onFilter, hearingSummary, hearin
     </details>}
     <TodoSnapshotState snapshot={snapshot} />
     {counts && counts.openCount === 0 && !snapshot.error && !snapshot.loading && <p className="muted">처리할 할일이 없습니다.</p>}
-    {overdue.length > 0 && <div className="todo-summary-overdue"><strong>오래된 도과 할일 · 전체 {counts?.overdueCount}건</strong><ul>{overdue.slice(0, 5).map((todo) => <li key={todo.id}><span>{kstDateKey(todo.dueDate)} · {todo.title}</span><small>{todo.caseNumber || todo.caseName || '사건 미연결'}</small></li>)}</ul><button className="todo-small" onClick={() => onFilter?.('overdue')} disabled={!onFilter}>전체 보기</button></div>}
+    {overdue.length > 0 && <div className="todo-summary-overdue"><strong>오래된 도과 할일 · 전체 {counts?.overdueCount}건</strong><ul>{overdue.slice(0, 5).map((todo) => <li key={todo.id}><span>{kstDateKey(todo.dueDate)} · {todo.title} <RecurrenceBadge recurrence={todo.recurrence} occurrence={todo.recurrenceOccurrence} /></span><small>{todo.caseNumber || todo.caseName || (todoFolderLinks[todo.id] ? `📁 ${todoFolderDisplayName(todoFolderLinks[todo.id])}` : '사건·폴더 미연결')}</small></li>)}</ul><button className="todo-small" onClick={() => onFilter?.('overdue')} disabled={!onFilter}>전체 보기</button></div>}
     {prepHearing && (
       <HearingPrepDialog
         hearing={prepHearing}

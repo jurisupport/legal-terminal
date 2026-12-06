@@ -9,6 +9,9 @@ import type { MediaApi, MediaSelection, MediaViewState } from '../../shared/medi
 import type { AgentWorkspaceContext } from '../../shared/agentWorkspaceContext'
 import type { SendClaudeOptions } from '../../shared/claudeAsk'
 import type { Project, ProjectFolderLink, ProjectInput } from '../../shared/project'
+import type { RecurringTasksNotice, TaskRecurrence, TaskRecurrenceFrequency } from '../../shared/todoSummary'
+import type { TodoFolderInput, TodoFolderLink } from '../../shared/todoFolder'
+export type { RecurringTasksNotice, TaskRecurrence, TaskRecurrenceFrequency, TodoFolderInput, TodoFolderLink }
 
 export type SetupItemState = 'ok' | 'warn' | 'missing' | 'off'
 
@@ -828,6 +831,7 @@ export interface TodoEvidence {
 export interface TodoStatusOptions {
   childDispositions?: { id: string; action: 'complete' | 'close' | 'keep'; reason?: string }[]
   version?: number
+  stopRecurrence?: boolean
 }
 export interface CaseTaskDisposition {
   id: string
@@ -851,6 +855,7 @@ export interface TodoCapabilities {
   statusFields: string[]
   evidenceSuggestions: boolean
   caseClosure: boolean
+  caseEngagement?: boolean
   taskAssignees?: boolean
 }
 export interface JsTodo {
@@ -865,6 +870,11 @@ export interface JsTodo {
   children?: { id: string; title: string; status: string }[]
   evidence?: TodoEvidence[]
   version?: number
+  recurrence?: TaskRecurrence | null
+  recurrenceSeriesId?: string | null
+  recurrenceOccurrence?: number | null
+  recurrenceSourceTaskId?: string | null
+  nextTask?: JsTodo | null
   id: string
   title: string
   status: string
@@ -896,6 +906,7 @@ export interface ListTodosParams {
   sortBy?: 'dueDate' | 'createdAt' | 'updatedAt'
   sortOrder?: 'asc' | 'desc'
   includeClosed?: boolean
+  recurrenceSeriesId?: string
   page?: number
   limit?: number
   search?: string
@@ -906,6 +917,7 @@ export interface ListTodosParams {
 
 export interface TodoMutationInput extends TodoStatusOptions {
   type?: 'todo' | 'memo'
+  startDate?: string | null
   reviewAt?: string | null
   waitingFor?: string | null
   assigneeId?: string | null
@@ -913,6 +925,7 @@ export interface TodoMutationInput extends TodoStatusOptions {
   teamId?: number | null
   parentId?: string | null
   evidence?: TodoEvidence[]
+  recurrence?: TaskRecurrence | null
   title?: string
   status?: string
   priority?: string
@@ -977,8 +990,8 @@ export interface LtApi {
     }) => Promise<{ ok: boolean; cases?: JsCase[]; error?: string }>
     getCase: (id: string) => Promise<{ ok: boolean; case?: JsCase; error?: string }>
     caseClosurePreview: (id: string) => Promise<{ ok: boolean; preview?: CaseClosurePreview; error?: string }>
-    updateCaseStatus: (id: string, status: string, taskDispositions?: CaseTaskDisposition[], version?: number) => Promise<{ ok: boolean; case?: JsCase | null; error?: string }>
-    updateCaseEngagement: (id: string, engagementStatus: string, taskDispositions?: CaseTaskDisposition[], version?: number) => Promise<{ ok: boolean; case?: JsCase | null; error?: string }>
+    updateCaseStatus: (id: string, status: string, taskDispositions?: CaseTaskDisposition[], version?: number) => Promise<{ ok: boolean; case?: JsCase | null; recurringTasksNotice?: RecurringTasksNotice | null; error?: string }>
+    updateCaseEngagement: (id: string, engagementStatus: string, taskDispositions?: CaseTaskDisposition[], version?: number) => Promise<{ ok: boolean; case?: JsCase | null; recurringTasksNotice?: RecurringTasksNotice | null; error?: string }>
   }
   todo: {
     assignees: (params: TodoAssigneesParams) => Promise<{ ok: boolean; assignees?: { id: string; name: string }[]; error?: string }>
@@ -990,13 +1003,13 @@ export interface LtApi {
     update: (
       id: string,
       patch: TodoMutationInput
-    ) => Promise<{ ok: boolean; todo?: JsTodo | null; error?: string }>
+    ) => Promise<{ ok: boolean; todo?: JsTodo | null; nextTask?: JsTodo | null; error?: string }>
     complete: (
       id: string,
       progressText?: string,
       context?: TodoTerminalContext,
       options?: TodoStatusOptions
-    ) => Promise<{ ok: boolean; todo?: JsTodo | null; error?: string }>
+    ) => Promise<{ ok: boolean; todo?: JsTodo | null; nextTask?: JsTodo | null; error?: string }>
     archive: (id: string, options?: TodoStatusOptions) => Promise<{ ok: boolean; todo?: JsTodo | null; error?: string }>
     appendProgress: (
       id: string,
@@ -1007,6 +1020,12 @@ export interface LtApi {
       command: string,
       context?: TodoTerminalContext
     ) => Promise<TodoTerminalResult>
+    listFolderLinks: () => Promise<{ ok: boolean; links?: Record<string, TodoFolderLink>; error?: string }>
+    setFolderLink: (
+      todoId: string,
+      folder: TodoFolderInput | null
+    ) => Promise<{ ok: boolean; links?: Record<string, TodoFolderLink>; error?: string }>
+    onFolderLinksChanged: (callback: (links: Record<string, TodoFolderLink>) => void) => () => void
   }
   app: {
     info: () => Promise<{

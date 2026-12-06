@@ -12,7 +12,7 @@ export interface TodoSnapshot {
   /** Applies an in-flight optimistic status override keyed by opId across all views sharing this snapshot. */
   setOptimisticStatus?: (id: string, status: string, opId: number) => void
   /** Marks an optimistic status override as committed on the server; cleared once a fresh list load settles. */
-  commitOptimisticStatus?: (id: string, opId: number, updated?: JsTodo | null) => void
+  commitOptimisticStatus?: (id: string, opId: number, updated?: JsTodo | null, nextTask?: JsTodo | null) => void
   /** Reverts a failed or cancelled optimistic status override immediately. */
   revertOptimisticStatus?: (id: string, opId: number) => void
 }
@@ -115,7 +115,7 @@ export function useTodoSnapshot(nonce = 0): TodoSnapshot {
       return { ...prev, [id]: { status, opId } }
     })
   }, [])
-  const commitOptimisticStatus = useCallback((id: string, opId: number, updated?: JsTodo | null): void => {
+  const commitOptimisticStatus = useCallback((id: string, opId: number, updated?: JsTodo | null, nextTask?: JsTodo | null): void => {
     const clearAfterSeq = loadSeq.current + 1
     setOptimistic((prev) => {
       const existing = prev[id]
@@ -124,13 +124,19 @@ export function useTodoSnapshot(nonce = 0): TodoSnapshot {
       if (!status) return prev
       return { ...prev, [id]: { status, opId, clearAfterSeq } }
     })
-    if (updated) {
+    const createdNext = nextTask ?? updated?.nextTask ?? null
+    if (updated || createdNext) {
       setState((old) => {
         if (!old.todos) return old
-        const idx = old.todos.findIndex((t) => t.id === id)
-        if (idx === -1) return old
-        const nextTodos = old.todos.slice()
-        nextTodos[idx] = { ...nextTodos[idx], ...updated }
+        let nextTodos = old.todos.slice()
+        if (updated) {
+          const { nextTask: _ignored, ...cleanUpdated } = updated
+          const idx = nextTodos.findIndex((t) => t.id === id)
+          if (idx !== -1) nextTodos[idx] = { ...nextTodos[idx], ...cleanUpdated }
+        }
+        if (createdNext && !nextTodos.some((t) => t.id === createdNext.id)) {
+          nextTodos = [createdNext, ...nextTodos]
+        }
         return { ...old, todos: nextTodos }
       })
     }

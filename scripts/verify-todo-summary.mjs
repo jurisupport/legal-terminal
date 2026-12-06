@@ -310,3 +310,176 @@ while(!releaseHearing)await new Promise(resolve=>setImmediate(resolve))
 await transport.api.setToken('changed-during-summary');releaseHearing()
 await assert.rejects(()=>oldHearing,/계정/)
 console.log('case pagination fails honestly; authoritative KST seven-day hearing summary validates contract, zeroes and account isolation')
+
+// M13 recurrence + M14 timezone/date-only compatibility checks.
+const { formatTaskRecurrence, formatNextTaskNotice, todoDDay } = summary
+for (const sample of ['2026-12-11T00:00:00+09:00', '2026-12-10T15:00:00Z', '2026-12-11']) {
+  assert.equal(kstDateKey(sample), '2026-12-11', `M14 KST date key for ${sample}`)
+  assert.deepEqual(todoDDay(sample, '2026-12-11T09:00:00+09:00'), { text: '오늘 마감', tone: 'today' }, `M14 D-day today for ${sample}`)
+  assert.deepEqual(todoDDay(sample, '2026-12-08T09:00:00+09:00'), { text: 'D-3', tone: 'soon' }, `M14 D-day soon for ${sample}`)
+}
+assert.equal(formatTaskRecurrence({ frequency: 'weekly', interval: 1, daysOfWeek: [5] }, 2), '매주 금요일 · 2회차')
+assert.equal(formatTaskRecurrence({ frequency: 'monthly', interval: 3, dayOfMonth: 15, count: 4 }, 1), '분기마다 15일 · 1/4회차')
+assert.equal(formatNextTaskNotice({ dueDate: '2026-12-18T14:59:00.000Z', recurrenceOccurrence: 2 }), '완료 처리되었습니다. 다음 회차(2026-12-18 · 2회차) 할일이 생성되었습니다.')
+
+const recurrenceTools = [
+  schema('list_tasks', ['type', 'status', 'caseId', 'page', 'limit', 'fields', 'includeClosed', 'recurrenceSeriesId']),
+  ...['create_task', 'update_task'].map(n => schema(n, ['type', 'title', 'content', 'dueDate', 'startDate', 'priority', 'reviewAt', 'parentId', 'evidence', 'version', 'recurrence'])),
+  schema('update_task_status', ['status', 'childDispositions', 'version', 'stopRecurrence']),
+  schema('get_case_closure_preview', ['id']),
+  schema('update_case_status', ['status', 'taskDispositions', 'version']),
+  schema('update_case', ['engagementStatus', 'taskDispositions', 'version'])
+]
+
+const weeklyFri = { frequency: 'weekly', interval: 1, daysOfWeek: [5] }
+transport = adapter((name, args) => {
+  if (name === 'create_task') {
+    return {
+      data: {
+        id: 'rec-1',
+        title: args.title,
+        status: 'pending',
+        caseId: args.caseId,
+        dueDate: args.dueDate,
+        version: 1,
+        recurrence: args.recurrence,
+        recurrenceSeriesId: 'series-1',
+        recurrenceOccurrence: 1,
+        recurrenceSourceTaskId: null
+      }
+    }
+  }
+  if (name === 'update_task_status') {
+    if (args.stopRecurrence) {
+      return {
+        data: {
+          id: args.id,
+          title: '주간 보고',
+          status: 'completed',
+          caseId: 'case-1',
+          version: 2,
+          recurrence: null,
+          recurrenceSeriesId: 'series-1',
+          recurrenceOccurrence: 1
+        }
+      }
+    }
+    return {
+      data: {
+        id: args.id,
+        title: '주간 보고',
+        status: 'completed',
+        caseId: 'case-1',
+        dueDate: '2026-12-11T14:59:00.000Z',
+        version: 2,
+        recurrence: weeklyFri,
+        recurrenceSeriesId: 'series-1',
+        recurrenceOccurrence: 1
+      },
+      nextTask: {
+        id: 'rec-2',
+        title: '주간 보고',
+        status: 'pending',
+        caseId: 'case-1',
+        dueDate: '2026-12-18T14:59:00.000Z',
+        version: 1,
+        recurrence: weeklyFri,
+        recurrenceSeriesId: 'series-1',
+        recurrenceOccurrence: 2,
+        recurrenceSourceTaskId: 'rec-1'
+      }
+    }
+  }
+  if (name === 'update_task') {
+    return {
+      data: {
+        id: args.id,
+        title: '주간 보고',
+        status: 'pending',
+        caseId: 'case-1',
+        version: 2,
+        recurrence: args.recurrence,
+        recurrenceSeriesId: 'series-1',
+        recurrenceOccurrence: 1
+      }
+    }
+  }
+  if (name === 'list_tasks') {
+    return {
+      data: [
+        { id: 'rec-1', title: '주간 보고', status: 'completed', recurrenceSeriesId: args.recurrenceSeriesId, recurrenceOccurrence: 1 },
+        { id: 'rec-2', title: '주간 보고', status: 'pending', recurrence: weeklyFri, recurrenceSeriesId: args.recurrenceSeriesId, recurrenceOccurrence: 2, recurrenceSourceTaskId: 'rec-1' }
+      ],
+      pagination: { total: 2, totalPages: 1 }
+    }
+  }
+  if (name === 'get_case_closure_preview') {
+    return {
+      data: {
+        id: args.id,
+        version: 5,
+        status: 'active',
+        engagementStatus: 'retained',
+        blocked: false,
+        tasks: [{ id: 'rec-2', title: '주간 보고', status: 'pending', recurrence: weeklyFri, recurrenceOccurrence: 2, version: 1 }]
+      }
+    }
+  }
+  if (name === 'update_case_status' || name === 'update_case') {
+    return {
+      data: { id: args.id, status: args.status ?? 'active', parties: [], hearings: [] },
+      recurringTasksNotice: {
+        action: 'stopped',
+        stoppedCount: 1,
+        stoppedTaskIds: ['rec-2'],
+        transferredCount: 0,
+        transferredTaskIds: [],
+        message: '열린 반복 할일 1건의 반복 설정이 중단되었습니다.'
+      }
+    }
+  }
+  return {}
+}, recurrenceTools)
+
+const createdRec = await transport.api.createTodo({ title: '주간 보고', caseId: 'case-1', dueDate: '2026-12-11', recurrence: weeklyFri })
+assert.deepEqual(createdRec.recurrence, weeklyFri)
+assert.equal(createdRec.recurrenceSeriesId, 'series-1')
+assert.equal(createdRec.recurrenceOccurrence, 1)
+
+const completedRec = await transport.api.completeTodo('rec-1', undefined, undefined, { version: 1 })
+assert.equal(completedRec.status, 'completed')
+assert.equal(completedRec.nextTask?.id, 'rec-2')
+assert.equal(completedRec.nextTask?.caseId, 'case-1')
+assert.equal(completedRec.nextTask?.recurrenceOccurrence, 2)
+assert.equal(completedRec.nextTask?.recurrenceSourceTaskId, 'rec-1')
+assert.equal(kstDateKey(completedRec.nextTask?.dueDate), '2026-12-18')
+
+const stoppedByUpdate = await transport.api.updateTodo('rec-1', { recurrence: null, version: 1 })
+assert.equal(transport.calls.at(-1).arguments.recurrence, null)
+assert.equal(stoppedByUpdate.recurrence, null)
+
+const stoppedByComplete = await transport.api.completeTodo('rec-1', undefined, undefined, { version: 1, stopRecurrence: true })
+assert.equal(transport.calls.at(-1).arguments.stopRecurrence, true)
+assert.equal(stoppedByComplete.nextTask, undefined)
+
+const seriesRows = await transport.api.listTodos({ recurrenceSeriesId: 'series-1', includeClosed: true, enrichCaseDetails: false })
+assert.equal(seriesRows.length, 2)
+assert.equal(transport.calls.at(-1).arguments.recurrenceSeriesId, 'series-1')
+
+const closurePreview = await transport.api.caseClosurePreview('case-1')
+assert.deepEqual(closurePreview.tasks[0].recurrence, weeklyFri)
+assert.equal(closurePreview.tasks[0].recurrenceOccurrence, 2)
+
+const closedCase = await transport.api.updateCaseStatus('case-1', 'closed', [{ id: 'rec-2', action: 'keep', version: 1 }], 5)
+assert.equal(closedCase.recurringTasksNotice?.stoppedCount, 1)
+assert.match(closedCase.recurringTasksNotice?.message, /반복 설정이 중단/)
+
+// Legacy server capability guards for recurrence / stopRecurrence / recurrenceSeriesId.
+transport = adapter((_name, args) => ({ data: todo('legacy', args) }), legacyTools)
+await assert.rejects(() => transport.api.createTodo({ title: 'legacy rec', recurrence: weeklyFri }), /recurrence/)
+await assert.rejects(() => transport.api.updateTodo('legacy', { recurrence: null }), /recurrence/)
+await assert.rejects(() => transport.api.completeTodo('legacy', undefined, undefined, { stopRecurrence: true }), /반복 중단 완료/)
+await assert.rejects(() => transport.api.listTodos({ recurrenceSeriesId: 'series-1', enrichCaseDetails: false }), /recurrenceSeriesId/)
+await transport.api.completeTodo('legacy', undefined, undefined, { stopRecurrence: false })
+assert.equal(transport.calls.at(-1).arguments.stopRecurrence, undefined)
+console.log('M13 recurrence normalization/write/nextTask/stopRecurrence/series/caseClosure + M14 dates + legacy capability guards ok')

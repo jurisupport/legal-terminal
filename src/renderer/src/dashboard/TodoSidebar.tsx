@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { filterTodos, summarizeTodos, type TodoFilter } from '../../../shared/todoSummary'
 import { buildCaseManagement, emptyCaseManagementUi } from '../../../shared/caseManagement'
+import { todoFolderDisplayName, todoFolderGroupKey } from '../../../shared/todoFolder'
+import type { TodoFolderLink } from '../env'
 import type { TodoSnapshot } from './useTodoSnapshot'
 import type { CaseManagementUiController } from './useCaseManagementUi'
 
@@ -9,6 +11,7 @@ let savedSidebarScrollTop = 0
 interface Props {
   snapshot: TodoSnapshot
   caseUi?: CaseManagementUiController
+  todoFolderLinks?: Record<string, TodoFolderLink>
   activeFilter: TodoFilter
   activeCaseId: string
   onSelectFilter: (filter: TodoFilter) => void
@@ -18,6 +21,7 @@ interface Props {
 export default function TodoSidebar({
   snapshot,
   caseUi,
+  todoFolderLinks = {},
   activeFilter,
   activeCaseId,
   onSelectFilter,
@@ -35,10 +39,17 @@ export default function TodoSidebar({
     const overdueIds = new Set(filterTodos(todos, 'overdue').map((t) => t.id))
     const map = new Map<string, { id: string; label: string; count: number; overdue: number }>()
     for (const todo of open) {
-      const id = todo.caseId || '__unlinked__'
+      const linkedFolder = todoFolderLinks[todo.id]
+      const id = todo.caseId
+        ? todo.caseId
+        : linkedFolder
+          ? todoFolderGroupKey(linkedFolder.path)
+          : '__unlinked__'
       const label = todo.caseId
         ? [todo.caseNumber, todo.caseName].filter(Boolean).join(' · ') || todo.client || '사건'
-        : '사건 미연결'
+        : linkedFolder
+          ? `📁 ${todoFolderDisplayName(linkedFolder)}`
+          : '사건·폴더 미연결'
       const cur = map.get(id) ?? { id, label, count: 0, overdue: 0 }
       cur.count += 1
       if (overdueIds.has(todo.id)) cur.overdue += 1
@@ -49,7 +60,7 @@ export default function TodoSidebar({
       if (b.id === '__unlinked__') return -1
       return b.overdue - a.overdue || b.count - a.count || a.label.localeCompare(b.label, 'ko')
     })
-  }, [todos])
+  }, [todos, todoFolderLinks])
 
   const smartItems: { filter: TodoFilter; label: string; count: number; tone?: 'danger' | 'warn' | 'accent' }[] = [
     { filter: 'open', label: '전체 열린 할일', count: counts.openCount },
@@ -106,7 +117,7 @@ export default function TodoSidebar({
 
       <div className="todo-sidebar-section">
         <div className="todo-sidebar-title">
-          <span>사건별 할일</span>
+          <span>사건·폴더별 할일</span>
           {activeCaseId && (
             <button type="button" className="todo-sidebar-reset" onClick={() => onSelectCase('')}>
               전체

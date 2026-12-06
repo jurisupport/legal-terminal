@@ -2,6 +2,25 @@ export type TodoFilter = 'open' | 'today' | 'week' | 'overdue' | 'overdue30' | '
 export type TodoSortMode = 'due' | 'priority' | 'updated' | 'created'
 export type TodoGroupMode = 'case' | 'timeline'
 export type TodoTimelineBucket = 'overdue' | 'today' | 'week' | 'later' | 'undated'
+export type TaskRecurrenceFrequency = 'daily' | 'weekly' | 'monthly' | 'yearly'
+
+export interface TaskRecurrence {
+  frequency: TaskRecurrenceFrequency
+  interval?: number
+  daysOfWeek?: number[]
+  dayOfMonth?: number
+  endDate?: string | null
+  count?: number | null
+}
+
+export interface RecurringTasksNotice {
+  action?: string
+  stoppedCount: number
+  stoppedTaskIds: string[]
+  transferredCount: number
+  transferredTaskIds: string[]
+  message: string
+}
 
 export interface SummaryTodo {
   id: string
@@ -14,6 +33,8 @@ export interface SummaryTodo {
   reviewAt?: string | null
   createdAt?: string
   updatedAt?: string
+  recurrence?: TaskRecurrence | null
+  recurrenceOccurrence?: number | null
 }
 const DAY = 86_400_000
 const KST = 9 * 3_600_000
@@ -156,4 +177,184 @@ export function todoTags(todo: SummaryTodo, now: Date | string | number = new Da
   const tags = labels.filter(([filter]) => filterTodos([todo], filter, now).length).map(([, label]) => label)
   if ([todo.dueDate, todo.reviewAt, todo.createdAt, todo.updatedAt].some((date) => date && !kstDateKey(date))) tags.push('날짜 확인 필요')
   return tags
+}
+
+const RECURRENCE_FREQUENCIES = new Set<TaskRecurrenceFrequency>(['daily', 'weekly', 'monthly', 'yearly'])
+export const WEEKDAY_KO = ['일', '월', '화', '수', '목', '금', '토'] as const
+
+export function normalizeTaskRecurrence(value: unknown): TaskRecurrence | null {
+  if (!value || typeof value !== 'object') return null
+  const obj = value as Record<string, unknown>
+  const frequency = typeof obj.frequency === 'string' && RECURRENCE_FREQUENCIES.has(obj.frequency as TaskRecurrenceFrequency)
+    ? (obj.frequency as TaskRecurrenceFrequency)
+    : null
+  if (!frequency) return null
+
+  const out: TaskRecurrence = { frequency }
+  if (typeof obj.interval === 'number' && Number.isSafeInteger(obj.interval) && obj.interval >= 1 && obj.interval <= 366) {
+    out.interval = obj.interval
+  }
+  if (frequency === 'weekly' && Array.isArray(obj.daysOfWeek)) {
+    const days = [...new Set(
+      obj.daysOfWeek.filter((d): d is number => typeof d === 'number' && Number.isSafeInteger(d) && d >= 0 && d <= 6)
+    )].sort((a, b) => a - b)
+    if (days.length > 0) out.daysOfWeek = days
+  }
+  if (frequency === 'monthly' && typeof obj.dayOfMonth === 'number' && Number.isSafeInteger(obj.dayOfMonth) && obj.dayOfMonth >= 1 && obj.dayOfMonth <= 31) {
+    out.dayOfMonth = obj.dayOfMonth
+  }
+  if (typeof obj.endDate === 'string' && obj.endDate.trim()) {
+    out.endDate = obj.endDate.trim()
+  }
+  if (typeof obj.count === 'number' && Number.isSafeInteger(obj.count) && obj.count >= 1 && obj.count <= 1000) {
+    out.count = obj.count
+  }
+  return out
+}
+
+export function validateTaskRecurrence(value: TaskRecurrence): TaskRecurrence {
+  if (!value || typeof value !== 'object' || !RECURRENCE_FREQUENCIES.has(value.frequency)) {
+    throw new Error('반복 주기를 확인해 주세요.')
+  }
+  const out: TaskRecurrence = { frequency: value.frequency }
+  if (value.interval !== undefined) {
+    if (!Number.isSafeInteger(value.interval) || value.interval < 1 || value.interval > 366) {
+      throw new Error('반복 간격은 1~366 사이의 정수여야 합니다.')
+    }
+    out.interval = value.interval
+  }
+  if (value.frequency === 'weekly' && value.daysOfWeek !== undefined) {
+    if (!Array.isArray(value.daysOfWeek) || value.daysOfWeek.some((d) => !Number.isSafeInteger(d) || d < 0 || d > 6)) {
+      throw new Error('반복 요일을 확인해 주세요.')
+    }
+    const days = [...new Set(value.daysOfWeek)].sort((a, b) => a - b)
+    if (days.length > 0) out.daysOfWeek = days
+  }
+  if (value.frequency === 'monthly' && value.dayOfMonth !== undefined) {
+    if (!Number.isSafeInteger(value.dayOfMonth) || value.dayOfMonth < 1 || value.dayOfMonth > 31) {
+      throw new Error('반복 일자는 1~31 사이의 정수여야 합니다.')
+    }
+    out.dayOfMonth = value.dayOfMonth
+  }
+  if (value.endDate !== undefined && value.endDate !== null && value.endDate !== '') {
+    const trimmed = String(value.endDate).trim()
+    if (!kstDateKey(trimmed)) throw new Error('반복 종료일을 확인해 주세요.')
+    out.endDate = trimmed
+  }
+  if (value.count !== undefined && value.count !== null) {
+    if (!Number.isSafeInteger(value.count) || value.count < 1 || value.count > 1000) {
+      throw new Error('총 반복 횟수는 1~1000 사이의 정수여야 합니다.')
+    }
+    out.count = value.count
+  }
+  return out
+}
+
+export function normalizeRecurringTasksNotice(value: unknown): RecurringTasksNotice | null {
+  if (!value || typeof value !== 'object') return null
+  const obj = value as Record<string, unknown>
+  const toIds = (raw: unknown): string[] =>
+    Array.isArray(raw) ? raw.filter((id): id is string => typeof id === 'string' && !!id.trim()) : []
+  const stoppedTaskIds = toIds(obj.stoppedTaskIds)
+  const transferredTaskIds = toIds(obj.transferredTaskIds)
+  const stoppedCount = typeof obj.stoppedCount === 'number' && Number.isSafeInteger(obj.stoppedCount) && obj.stoppedCount >= 0
+    ? obj.stoppedCount
+    : stoppedTaskIds.length
+  const transferredCount = typeof obj.transferredCount === 'number' && Number.isSafeInteger(obj.transferredCount) && obj.transferredCount >= 0
+    ? obj.transferredCount
+    : transferredTaskIds.length
+  const rawMessage = typeof obj.message === 'string' ? obj.message.trim() : ''
+  const parts: string[] = []
+  if (stoppedCount > 0) parts.push(`열린 반복 할일 ${stoppedCount}건의 반복 설정이 중단되었습니다.`)
+  if (transferredCount > 0) parts.push(`이관된 반복 할일 ${transferredCount}건은 반복 설정이 유지됩니다.`)
+  const message = rawMessage || parts.join(' ')
+  if (!message && stoppedCount === 0 && transferredCount === 0) return null
+  return {
+    action: typeof obj.action === 'string' && obj.action.trim() ? obj.action.trim() : undefined,
+    stoppedCount,
+    stoppedTaskIds,
+    transferredCount,
+    transferredTaskIds,
+    message
+  }
+}
+
+export function kstDayOfWeek(value: string | Date | number | null | undefined): number | null {
+  const key = kstDateKey(value)
+  if (!key) return null
+  return new Date(`${key}T00:00:00Z`).getUTCDay()
+}
+
+export function kstDayOfMonth(value: string | Date | number | null | undefined): number | null {
+  const key = kstDateKey(value)
+  if (!key) return null
+  return Number(key.slice(8, 10))
+}
+
+export function formatTaskRecurrence(
+  recurrence: TaskRecurrence | null | undefined,
+  occurrence?: number | null
+): string {
+  if (!recurrence) return ''
+  const interval = recurrence.interval && recurrence.interval > 1 ? recurrence.interval : 1
+  let base = ''
+  switch (recurrence.frequency) {
+    case 'daily':
+      base = interval === 1 ? '매일' : `${interval}일마다`
+      break
+    case 'weekly': {
+      const prefix = interval === 1 ? '매주' : `${interval}주마다`
+      const days = (recurrence.daysOfWeek ?? [])
+        .filter((d) => Number.isSafeInteger(d) && d >= 0 && d <= 6)
+        .sort((a, b) => a - b)
+      if (days.length === 1) base = `${prefix} ${WEEKDAY_KO[days[0]]}요일`
+      else if (days.length > 1) base = `${prefix} ${days.map((d) => WEEKDAY_KO[d]).join('·')}`
+      else base = prefix
+      break
+    }
+    case 'monthly': {
+      const prefix =
+        interval === 1 ? '매월'
+          : interval === 3 ? '분기마다'
+            : interval === 6 ? '반기마다'
+              : `${interval}개월마다`
+      base = recurrence.dayOfMonth ? `${prefix} ${recurrence.dayOfMonth}일` : prefix
+      break
+    }
+    case 'yearly':
+      base = interval === 1 ? '매년' : `${interval}년마다`
+      break
+  }
+  if (typeof occurrence === 'number' && Number.isFinite(occurrence) && occurrence > 0) {
+    const occLabel = recurrence.count ? `${occurrence}/${recurrence.count}회차` : `${occurrence}회차`
+    return `${base} · ${occLabel}`
+  }
+  return base
+}
+
+export function formatRecurrenceEndHint(recurrence: TaskRecurrence | null | undefined): string {
+  if (!recurrence) return ''
+  const parts: string[] = []
+  if (recurrence.count) parts.push(`총 ${recurrence.count}회`)
+  if (recurrence.endDate) parts.push(`${kstDateKey(recurrence.endDate) || recurrence.endDate}까지`)
+  return parts.join(' · ')
+}
+
+export function formatNextTaskNotice(nextTask: {
+  dueDate?: string | null
+  recurrenceOccurrence?: number | null
+}): string {
+  const due = kstDateKey(nextTask.dueDate)
+  const occ =
+    typeof nextTask.recurrenceOccurrence === 'number' && Number.isFinite(nextTask.recurrenceOccurrence) && nextTask.recurrenceOccurrence > 0
+      ? `${nextTask.recurrenceOccurrence}회차`
+      : ''
+  if (due) {
+    return occ
+      ? `완료 처리되었습니다. 다음 회차(${due} · ${occ}) 할일이 생성되었습니다.`
+      : `완료 처리되었습니다. 다음 회차(${due}) 할일이 생성되었습니다.`
+  }
+  return occ
+    ? `완료 처리되었습니다. 다음 회차(${occ}) 할일이 생성되었습니다.`
+    : '완료 처리되었습니다. 다음 회차 할일이 생성되었습니다.'
 }

@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
-import type { JsTodo } from './env'
+import type { JsTodo, TodoFolderLink } from './env'
 import { nextActionCollector, type NextActionSuggestion } from '../../shared/nextActionProposal'
 import { setTodoDate } from '../../shared/todoSummary'
+import { sameTodoFolderPath } from '../../shared/todoFolder'
 
-export interface NextActionRequest { id: string; task: JsTodo; sessionId: string }
+export interface NextActionRequest { id: string; task: JsTodo; sessionId: string; folder?: TodoFolderLink }
 export interface NextActionProposalProps {
   request: NextActionRequest
   activeCaseId?: string
+  activeFolderPath?: string
   onClose: () => void
-  onSaved: (todo: JsTodo) => void
+  onSaved: (todo: JsTodo, folder?: TodoFolderLink) => void
 }
 
-export default function NextActionProposal({ request, activeCaseId, onClose, onSaved }: NextActionProposalProps): JSX.Element | null {
+export default function NextActionProposal({ request, activeCaseId, activeFolderPath, onClose, onSaved }: NextActionProposalProps): JSX.Element | null {
   const [suggestion, setSuggestion] = useState<NextActionSuggestion>({ phase: 'waiting', title: '' })
   const [title, setTitle] = useState('')
   const [due, setDue] = useState('')
@@ -26,10 +28,13 @@ export default function NextActionProposal({ request, activeCaseId, onClose, onS
   const epoch = useRef(0)
   const close = useRef(onClose)
   close.current = onClose
-  const currentContext = `${request.id}:${request.sessionId}:${request.task.id}:${activeCaseId ?? ''}`
+  const currentContext = `${request.id}:${request.sessionId}:${request.task.id}:${activeCaseId ?? ''}:${activeFolderPath ?? ''}`
   const context = useRef(currentContext)
   if (context.current !== currentContext) { context.current = currentContext; active.current = false; epoch.current++ }
-  const caseMatches = !!request.task.caseId && activeCaseId === request.task.caseId
+  const isFolderTask = !request.task.caseId && !!request.folder
+  const caseMatches = request.task.caseId
+    ? activeCaseId === request.task.caseId
+    : isFolderTask && sameTodoFolderPath(activeFolderPath, request.folder?.path)
 
   useEffect(() => {
     const generation = ++epoch.current
@@ -47,7 +52,7 @@ export default function NextActionProposal({ request, activeCaseId, onClose, onS
     const invalidate = (): void => { active.current = false; epoch.current++; close.current() }
     window.addEventListener('lt-js-token-updated', invalidate)
     return () => { active.current = false; epoch.current++; unsubscribe(); window.removeEventListener('lt-js-token-updated', invalidate) }
-  }, [request.id, request.sessionId, request.task.id, request.task.caseId, activeCaseId, caseMatches])
+  }, [request.id, request.sessionId, request.task.id, request.task.caseId, request.folder?.path, activeCaseId, activeFolderPath, caseMatches])
 
   const dismiss = (): void => { active.current = false; epoch.current++; onClose() }
   const save = async (): Promise<void> => {
@@ -61,18 +66,19 @@ export default function NextActionProposal({ request, activeCaseId, onClose, onS
       if (!valid()) return
       if (!original.ok || !original.todo) throw new Error(original.error || '원 할일을 다시 확인할 수 없습니다.')
       const task = original.todo
-      if (task.id !== request.task.id || !task.caseId || task.caseId !== request.task.caseId || !['pending', 'in_progress', 'open'].includes(task.status) || (task.type && task.type !== 'todo')) throw new Error('원 할일의 사건 또는 상태가 변경되었습니다. 현재 할일에서 다시 제안해 주세요.')
+      const targetMatch = isFolderTask ? !task.caseId : !!task.caseId && task.caseId === request.task.caseId
+      if (task.id !== request.task.id || !targetMatch || !['pending', 'in_progress', 'open'].includes(task.status) || (task.type && task.type !== 'todo')) throw new Error('원 할일의 사건 또는 상태가 변경되었습니다. 현재 할일에서 다시 제안해 주세요.')
       if (task.version !== request.task.version || (request.task.updatedAt && task.updatedAt !== request.task.updatedAt)) throw new Error('원 할일이 변경되었습니다. 현재 내용을 확인하고 다시 제안해 주세요.')
       attempted.current = true
-      const response = await window.lt.todo.create({ title: title.trim(), caseId: task.caseId, dueDate,
+      const response = await window.lt.todo.create({ title: title.trim(), ...(task.caseId ? { caseId: task.caseId } : {}), dueDate,
         notes: `후속 업무 · 원 할일: ${task.title} (${task.id})\n제안 참조: ${request.id}` })
       if (!valid()) return
-      if (!response.ok || !response.todo?.id || response.todo.caseId !== task.caseId) {
+      if (!response.ok || !response.todo?.id || (task.caseId && response.todo.caseId !== task.caseId)) {
         setUncertain(true)
         throw new Error(response.error || '저장 결과를 확인할 수 없습니다.')
       }
       setSaved(response.todo)
-      onSaved(response.todo)
+      onSaved(response.todo, request.folder)
     } catch (failure) {
       if (valid()) { setError(failure instanceof Error ? failure.message : String(failure)); if (attempted.current) setUncertain(true) }
     } finally {

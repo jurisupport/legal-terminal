@@ -4231,8 +4231,74 @@ body {
   flex-direction: column;
   gap: 8px;
 }
-.todo-card.has-case {
+.todo-card.has-case,
+.todo-card.has-folder {
   cursor: pointer;
+}
+.todo-folder-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  background: var(--surface-hover);
+  border: 1px solid var(--border);
+  color: var(--fg-secondary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.todo-folder-control {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.todo-folder-label {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+.todo-folder-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border-radius: 10px;
+  background: var(--info-bg);
+  color: var(--fg);
+  border: 1px solid var(--info-border);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.todo-folder-clear {
+  background: none;
+  border: 0;
+  color: var(--fg-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+.todo-folder-clear:hover {
+  color: var(--fg);
+}
+.todo-folder-edit-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.todo-folder-edit-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 .todo-card:hover {
   border-color: var(--accent);
@@ -8111,6 +8177,20 @@ fieldset.todo-card { margin: 0; min-width: 0; max-width: 100%; box-sizing: borde
 .todo-dday.tone-soon { background: var(--accent-soft, rgba(14, 99, 156, 0.2)); color: var(--link, #9ee7ff); border-color: var(--accent); }
 .todo-dday.tone-normal { background: var(--bg); color: var(--fg-muted); border-color: var(--border); }
 .todo-priority-high { font-size: 10.5px; font-weight: 650; padding: 1px 6px; border-radius: 99px; background: rgba(239, 68, 68, 0.15); color: var(--danger, #f87171); border: 1px solid rgba(239, 68, 68, 0.4); }
+.todo-recurrence-badge { display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 99px; background: var(--accent-soft, rgba(14, 99, 156, 0.18)); color: var(--link, #9ee7ff); border: 1px solid var(--accent); flex: none; max-width: 100%; }
+.todo-recurrence-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.todo-recurrence-editor { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; min-width: 0; }
+.todo-recurrence-editor.compact { flex-basis: 100%; }
+.todo-recurrence-options { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; min-width: 0; }
+.todo-recurrence-interval input[type=number], .todo-recurrence-dom input[type=number], .todo-recurrence-count input[type=number] { width: 58px !important; padding: 4px 6px; }
+.todo-recurrence-weekdays, .todo-recurrence-presets { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; }
+.todo-recurrence-preview { overflow-wrap: anywhere; }
+.todo-recurrence-hint { font-size: 11px; color: var(--warn); margin: 4px 0 0; }
+.todo-recurrence-hint.is-transfer { color: var(--link, #9ee7ff); }
+.todo-series-history { list-style: none; padding: 0; margin: 4px 0 0; display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; }
+.todo-series-history li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; padding: 4px 6px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border); }
+.todo-series-history li.is-current { border-color: var(--accent); font-weight: 600; }
+.case-task-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .todo-quick-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0; }
 .todo-reschedule-strip { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .todo-notes-box { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 4px; padding: 6px 8px; max-height: 120px; overflow-y: auto; }

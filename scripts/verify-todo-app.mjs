@@ -38,7 +38,7 @@ function runApp({ root, temp, chosenDir, screenshot }) {
   const register = ipcMain.handle.bind(ipcMain)
   const originalOn = ipcMain.on.bind(ipcMain)
   ipcMain.on = (channel, callback) => originalOn(channel, channel === 'fs:watch' || channel.startsWith('pty:') ? () => {} : callback)
-  const realChannels = new Set(['app:generalChatDirectory', 'app:info', 'app:setWindowTitle', 'tabs:ready', 'workspace:save', 'workspace:list', 'workspace:load', 'caseManagement:get', 'caseManagement:update'])
+  const realChannels = new Set(['app:generalChatDirectory', 'app:info', 'app:setWindowTitle', 'tabs:ready', 'workspace:save', 'workspace:list', 'workspace:load', 'caseManagement:get', 'caseManagement:update', 'todo:listFolderLinks', 'todo:setFolderLink'])
   ipcMain.handle = (channel, handler) => register(channel, async (event, ...args) => {
     if (channel === 'workBoard:counts') return {}
     const call = { channel, args }

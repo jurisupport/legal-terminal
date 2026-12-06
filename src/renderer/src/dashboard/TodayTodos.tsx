@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { buildCaseManagement, emptyCaseManagementUi, taskReasons } from '../../../shared/caseManagement'
-import { kstDateKey } from '../../../shared/todoSummary'
-import type { JsTodo } from '../env'
+import { formatNextTaskNotice, kstDateKey } from '../../../shared/todoSummary'
+import { todoFolderDisplayName } from '../../../shared/todoFolder'
+import type { JsTodo, TodoFolderInput, TodoFolderLink } from '../env'
 import type { TodoSnapshot } from './useTodoSnapshot'
 import type { CaseManagementUiController } from './useCaseManagementUi'
 import type { TaskActionProps } from './CaseTaskPanel'
@@ -14,11 +15,35 @@ import TodoStatusButtons, {
   type TodoButtonStatus
 } from './TodoStatusButtons'
 import { ManualNextTodoDialog, TodoResolution } from './TodoDetails'
+import { RecurrenceBadge } from './RecurrenceEditor'
 
-export default function TodayTodos({ snapshot, caseUi, onChanged, onStartTask, onAskNextAction, onSendToWorkBoard, onOpenTodos, hideSnapshotState = false }: TaskActionProps & { snapshot: TodoSnapshot; caseUi?: CaseManagementUiController; onChanged?: () => void; onSendToWorkBoard?: (todo: JsTodo) => void; onOpenTodos?: () => void; hideSnapshotState?: boolean }): JSX.Element {
+export default function TodayTodos({
+  snapshot,
+  caseUi,
+  todoFolderLinks = {},
+  onPickTodoFolder,
+  onSetTodoFolder,
+  onChanged,
+  onStartTask,
+  onAskNextAction,
+  onSendToWorkBoard,
+  onOpenTodos,
+  hideSnapshotState = false
+}: TaskActionProps & {
+  snapshot: TodoSnapshot
+  caseUi?: CaseManagementUiController
+  todoFolderLinks?: Record<string, TodoFolderLink>
+  onPickTodoFolder?: (opts?: { title?: string; currentPath?: string }) => Promise<TodoFolderLink | null>
+  onSetTodoFolder?: (todoId: string, folder: TodoFolderInput | null) => Promise<boolean> | void
+  onChanged?: () => void
+  onSendToWorkBoard?: (todo: JsTodo) => void
+  onOpenTodos?: () => void
+  hideSnapshotState?: boolean
+}): JSX.Element {
   const [completing, setCompleting] = useState<JsTodo | null>(null)
   const [manualNext, setManualNext] = useState<JsTodo | null>(null)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [localOptimistic, setLocalOptimistic] = useState<
     Record<string, { status: string; opId: number; settledSource?: JsTodo[] | null }>
   >({})
@@ -124,15 +149,16 @@ export default function TodayTodos({ snapshot, caseUi, onChanged, onStartTask, o
     return { exitPromise, cancelExit }
   }
 
-  const animateSavedComplete = (todo: JsTodo): void => {
+  const animateSavedComplete = (todo: JsTodo, nextTask?: JsTodo | null): void => {
     const opId = ++opSeqRef.current
+    if (nextTask) setNotice(formatNextTaskNotice(nextTask))
     setLocalOptimistic((prev) => ({ ...prev, [todo.id]: { status: 'completed', opId } }))
     const { exitPromise } = startExitAnimation(todo.id, todo.status, 'completed', opId, () => {
       snapshot.setOptimisticStatus?.(todo.id, 'completed', opId)
     })
     void exitPromise.then(() => {
       if (!mountedRef.current) return
-      snapshot.commitOptimisticStatus?.(todo.id, opId, { ...todo, status: 'completed' })
+      snapshot.commitOptimisticStatus?.(todo.id, opId, { ...todo, status: 'completed' }, nextTask)
       if (snapshot.commitOptimisticStatus) {
         setLocalOptimistic((prev) => {
           if (prev[todo.id]?.opId !== opId) return prev
@@ -152,6 +178,7 @@ export default function TodayTodos({ snapshot, caseUi, onChanged, onStartTask, o
   const selectStatus = (todo: JsTodo, status: TodoButtonStatus): void => {
     if (pendingOpsRef.current.has(todo.id)) return
     setError('')
+    setNotice('')
 
     if (status === 'completed' && hasKnownOpenChildren(todo, snapshot.todos)) {
       setCompleting(todo)
@@ -204,11 +231,13 @@ export default function TodayTodos({ snapshot, caseUi, onChanged, onStartTask, o
 
         await exitPromise
         if (pendingOpsRef.current.get(todo.id) === opId) pendingOpsRef.current.delete(todo.id)
-        snapshot.commitOptimisticStatus?.(todo.id, opId, result.todo ?? { ...todo, status })
+        const nextTask = result.nextTask ?? result.todo?.nextTask ?? null
+        snapshot.commitOptimisticStatus?.(todo.id, opId, result.todo ?? { ...todo, status }, nextTask)
         if (!mountedRef.current) {
           snapshot.refresh()
           return
         }
+        if (nextTask) setNotice(formatNextTaskNotice(nextTask))
         setPendingIds((prev) => {
           if (!(todo.id in prev)) return prev
           const next = { ...prev }
@@ -272,11 +301,33 @@ export default function TodayTodos({ snapshot, caseUi, onChanged, onStartTask, o
     const exiting = exitingIds[todo.id]
     const isRestoring = !!restoringIds[todo.id]
     const displayTodo = exiting ? { ...todo, status: exiting.status } : todo
+    const linkedFolder = todoFolderLinks[todo.id]
+    const contextLabel = [todo.caseNumber, todo.caseName].filter(Boolean).join(' · ')
+      || (linkedFolder ? `📁 ${todoFolderDisplayName(linkedFolder)}` : '사건·폴더 미연결')
+    const linkFolder = (): void => {
+      if (!onPickTodoFolder || !onSetTodoFolder) return
+      setError('')
+      void Promise.resolve()
+        .then(() => onPickTodoFolder({ title: `「${todo.title || '할일'}」 관련 폴더 선택`, currentPath: linkedFolder?.path }))
+        .then((picked) => {
+          if (!picked) return
+          return Promise.resolve(onSetTodoFolder(todo.id, picked)).then(() => {
+            setNotice(`「${todo.title}」에 폴더(${todoFolderDisplayName(picked)})를 연결했습니다.`)
+          })
+        })
+        .catch((e) => setError(String(e)))
+    }
     return <li key={todo.id} className={`agenda-row todo-agenda-row${exiting ? ' is-exiting' : ''}${isRestoring ? ' is-restoring' : ''}`}>
-    <span className="agenda-body"><span className="agenda-note">{todo.title}</span><span className="agenda-case">{[todo.caseNumber, todo.caseName].filter(Boolean).join(' · ') || '사건 미연결'}</span><span className="agenda-court">{taskReasons(todo).join(' · ')}{todo.dueDate ? ` · 기한 ${kstDateKey(todo.dueDate) || '날짜 확인 필요'}` : ''}{todo.waitingFor ? ` · ${todo.waitingFor}` : ''}</span>
+    <span className="agenda-body"><span className="agenda-note">{todo.title} <RecurrenceBadge recurrence={todo.recurrence} occurrence={todo.recurrenceOccurrence} /></span><span className="agenda-case" title={linkedFolder?.path}>{contextLabel}</span><span className="agenda-court">{taskReasons(todo).join(' · ')}{todo.dueDate ? ` · 기한 ${kstDateKey(todo.dueDate) || '날짜 확인 필요'}` : ''}{todo.waitingFor ? ` · ${todo.waitingFor}` : ''}</span>
       <span className="todo-actions">
         <TodoStatusButtons todo={displayTodo} disabled={!!pendingIds[todo.id] || !!exiting} onChange={status => selectStatus(todo, status)} />
-        {onStartTask && <button className="todo-small" onClick={() => { setError(''); void Promise.resolve().then(() => onStartTask(todo)).catch((e) => setError(String(e))) }}>지금 시작</button>}
+        {onStartTask && (todo.caseId || linkedFolder) && <button className="todo-small" onClick={() => { setError(''); void Promise.resolve().then(() => onStartTask(todo)).catch((e) => setError(String(e))) }}>지금 시작</button>}
+        {!todo.caseId && !linkedFolder && onPickTodoFolder && onSetTodoFolder && (
+          <button className="todo-small" onClick={linkFolder}>📁 폴더 연결</button>
+        )}
+        {!todo.caseId && !linkedFolder && (!onPickTodoFolder || !onSetTodoFolder) && onStartTask && (
+          <button className="todo-small" onClick={() => { setError(''); void Promise.resolve().then(() => onStartTask(todo)).catch((e) => setError(String(e))) }}>지금 시작</button>
+        )}
         {caseUi && <button className="todo-small" aria-pressed={focusIds.includes(todo.id)} disabled={caseUi.busy || !caseUi.state} onClick={() => toggleFocus(todo.id)}>{focusIds.includes(todo.id) ? '오늘 선택 해제' : '오늘 선택'}</button>}
         <button className="todo-small" onClick={() => setManualNext(todo)}>＋ 다음 할일</button>
         {onAskNextAction && <button className="todo-small" onClick={() => onAskNextAction(todo)}>AI 다음 행동</button>}
@@ -287,22 +338,28 @@ export default function TodayTodos({ snapshot, caseUi, onChanged, onStartTask, o
   const undated = model.openTasks.filter((todo) => !todo.dueDate)
   return <div className="today-management">
     {!hideSnapshotState && <TodoSnapshotState snapshot={snapshot} />}
+    {notice && <p className="todo-notice" role="status">{notice}</p>}
     {(error || caseUi?.error) && <p className="dash-err" role="alert">{error || caseUi?.error}{caseUi?.error && <button className="todo-small" onClick={() => void caseUi.refresh()}>선택 다시 불러오기</button>}</p>}
     <section aria-label="먼저 확인"><h3>먼저 확인 · {snapshot.todos ? model.attentionTasks.length : '—'}건</h3><p className="muted small">선택 여부와 관계없이 모든 마감·재확인을 표시합니다. 기한 경고는 한국 날짜 기준입니다.</p>{rows(model.attentionTasks)}{snapshot.todos && !model.attentionTasks.length && !snapshot.error && <p className="muted small">먼저 확인할 기한·재확인이 없습니다.</p>}</section>
-    <section aria-label="오늘 선택"><h3>오늘 선택 · {model.focusTasks.length}건</h3><p className="muted small">3개 정도를 권장합니다. 더 선택해도 됩니다.</p>{caseUi && <label className="case-focus-add">오늘 할 일 추가 <select aria-label="오늘 할 일 추가" value="" disabled={caseUi.busy || !caseUi.state || !!snapshot.error} onChange={(e) => { if (e.target.value) toggleFocus(e.target.value) }}><option value="">열린 할일에서 선택</option>{model.openTasks.filter((todo) => !focusIds.includes(todo.id)).map((todo) => <option key={todo.id} value={todo.id}>{todo.title} · {todo.caseNumber || todo.caseName || '사건 미연결'}</option>)}</select></label>}{rows(model.focusTasks)}{!model.focusTasks.length && <p className="muted small">아직 선택한 할일이 없습니다.</p>}</section>
+    <section aria-label="오늘 선택"><h3>오늘 선택 · {model.focusTasks.length}건</h3><p className="muted small">3개 정도를 권장합니다. 더 선택해도 됩니다.</p>{caseUi && <label className="case-focus-add">오늘 할 일 추가 <select aria-label="오늘 할 일 추가" value="" disabled={caseUi.busy || !caseUi.state || !!snapshot.error} onChange={(e) => { if (e.target.value) toggleFocus(e.target.value) }}><option value="">열린 할일에서 선택</option>{model.openTasks.filter((todo) => !focusIds.includes(todo.id)).map((todo) => <option key={todo.id} value={todo.id}>{todo.title} · {todo.caseNumber || todo.caseName || (todoFolderLinks[todo.id] ? `📁 ${todoFolderDisplayName(todoFolderLinks[todo.id])}` : '사건·폴더 미연결')}</option>)}</select></label>}{rows(model.focusTasks)}{!model.focusTasks.length && <p className="muted small">아직 선택한 할일이 없습니다.</p>}</section>
     {!!model.previousFocusTasks.length && <details><summary>직전 선택일 {model.ui.previousFocus?.date} · 미완료 {model.previousFocusTasks.length}건</summary>{rows(model.previousFocusTasks)}</details>}
     <details><summary>앞으로 7일 마감 · {model.upcomingTasks.length}건</summary>{rows(model.upcomingTasks)}</details>
     <details><summary>계획 미정 · {undated.length}건</summary>{rows(undated)}</details>
     {onOpenTodos && <button className="todo-small" onClick={onOpenTodos}>전체 할일 보기</button>}
-    {completing && <TodoResolution todo={completing} action="complete" onClose={() => setCompleting(null)} onSaved={() => { const done = completing; setCompleting(null); animateSavedComplete(done) }} />}
+    {completing && <TodoResolution todo={completing} action="complete" onClose={() => setCompleting(null)} onSaved={(_saved, nextTask) => { const done = completing; setCompleting(null); animateSavedComplete(done, nextTask) }} />}
     {manualNext && (
       <ManualNextTodoDialog
         sourceTodo={manualNext}
+        sourceFolder={todoFolderLinks[manualNext.id]}
         canSelectAsNext={!!caseUi?.state}
         onClose={() => setManualNext(null)}
         onSaved={(created, opts) => {
           if (opts.selectAsNext && created.caseId && caseUi?.state) {
             void caseUi.update({ selectedTaskByCase: { ...caseUi.state.ui.selectedTaskByCase, [created.caseId]: created.id } })
+          }
+          const inheritedFolder = todoFolderLinks[manualNext.id]
+          if (inheritedFolder && onSetTodoFolder && created.id) {
+            void Promise.resolve(onSetTodoFolder(created.id, inheritedFolder)).catch(() => {})
           }
           setManualNext(null)
           changed()

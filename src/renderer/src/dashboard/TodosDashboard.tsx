@@ -1,11 +1,21 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MutableRefObject } from 'react'
-import type { JsCase, JsParty, JsTodo, SshProfile, TodoCapabilities } from '../env'
+import type { JsCase, JsParty, JsTodo, SshProfile, TaskRecurrence, TodoCapabilities, TodoFolderInput, TodoFolderLink } from '../env'
 import CaseContextMenu, { type CaseContextMenuState } from './CaseContextMenu'
+import {
+  isTodoFolderGroupKey,
+  parseTodoFolderRemote,
+  sameTodoFolderPath,
+  todoFolderDisplayName,
+  todoFolderGroupKey,
+  todoFolderLeafName,
+  todoFolderPathFromGroupKey
+} from '../../../shared/todoFolder'
 
 import {
   addDaysKst,
   compareTodosBy,
   filterTodos,
+  formatNextTaskNotice,
   kstDateKey,
   setTodoDate,
   todoDDay,
@@ -16,6 +26,7 @@ import {
   type TodoSortMode,
   type TodoTimelineBucket
 } from '../../../shared/todoSummary'
+import RecurrenceEditor, { RecurrenceBadge } from './RecurrenceEditor'
 import { buildCaseManagement, emptyCaseManagementUi } from '../../../shared/caseManagement'
 import type { TodoSnapshot as SharedTodoSnapshot } from './useTodoSnapshot'
 import type { CaseManagementUiController } from './useCaseManagementUi'
@@ -161,6 +172,9 @@ export interface PersistedTodoViewState {
   filterNonce: number
 }
 
+const EMPTY_TODO_FOLDER_LINKS: Record<string, TodoFolderLink> = {}
+const EMPTY_SUGGESTED_FOLDERS: TodoFolderLink[] = []
+
 function TodosDashboardContent({
   nonce = 0,
   onChanged,
@@ -174,6 +188,11 @@ function TodosDashboardContent({
   onOpenEvidenceFile,
   onSendToWorkBoard,
   caseUi,
+  todoFolderLinks = EMPTY_TODO_FOLDER_LINKS,
+  suggestedFolders = EMPTY_SUGGESTED_FOLDERS,
+  onPickTodoFolder,
+  onSetTodoFolder,
+  onOpenFolderWorkspace,
   hideSnapshotState = false,
   snapshot,
   initialCaseId,
@@ -190,6 +209,11 @@ function TodosDashboardContent({
   onAskNextAction?: (todo: JsTodo) => void
   onSendToWorkBoard?: (todo: JsTodo) => void
   caseUi?: CaseManagementUiController
+  todoFolderLinks?: Record<string, TodoFolderLink>
+  suggestedFolders?: TodoFolderLink[]
+  onPickTodoFolder?: (opts?: { title?: string; currentPath?: string }) => Promise<TodoFolderLink | null>
+  onSetTodoFolder?: (todoId: string, folder: TodoFolderInput | null) => Promise<boolean> | void
+  onOpenFolderWorkspace?: (folder: TodoFolderLink, todo?: JsTodo) => void | Promise<void>
   hideSnapshotState?: boolean
   snapshot: SharedTodoSnapshot
   initialFilter?: TodoFilter
@@ -245,14 +269,19 @@ function TodosDashboardContent({
   const [capabilities, setCapabilities] = useState<TodoCapabilities | null>(null)
   const [availableCases, setAvailableCases] = useState<JsCase[]>([])
   const [newTitle, setNewTitle] = useState('')
-  const [newCaseId, setNewCaseId] = useState(initialCaseId || '')
+  const [newCaseId, setNewCaseId] = useState(initialCaseId && !isTodoFolderGroupKey(initialCaseId) ? initialCaseId : '')
+  const [newFolder, setNewFolder] = useState<TodoFolderLink | null>(() => {
+    const path = initialCaseId ? todoFolderPathFromGroupKey(initialCaseId) : null
+    return path ? { path, name: todoFolderLeafName(path) } : null
+  })
   const [newDue, setNewDue] = useState(() => addDaysKst(0))
   const [newReview, setNewReview] = useState('')
   const [newPriority, setNewPriority] = useState('medium')
+  const [newRecurrence, setNewRecurrence] = useState<TaskRecurrence | null>(null)
   const [newNotes, setNewNotes] = useState('')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [bulkDate, setBulkDate] = useState('')
-  const [resolution, setResolution] = useState<{ todo: JsTodo; action: 'complete' | 'close' } | null>(null)
+  const [resolution, setResolution] = useState<{ todo: JsTodo; action: 'complete' | 'close'; stopRecurrence?: boolean } | null>(null)
   const [manualNext, setManualNext] = useState<JsTodo | null>(null)
   const [bulkTodos, setBulkTodos] = useState<JsTodo[] | null>(null)
   const [caseReview, setCaseReview] = useState<{ id: string; title: string } | null>(null)
@@ -319,9 +348,33 @@ function TodosDashboardContent({
     ? sshProfiles.find((p) => p.id === defaultOpenProfileId)
     : undefined
 
+  const folderFilterPath = isTodoFolderGroupKey(caseFilter) ? todoFolderPathFromGroupKey(caseFilter) : null
+  const activeCaseFilter = folderFilterPath ? '' : caseFilter
+
+  const quickFolders = useMemo<TodoFolderLink[]>(() => {
+    const byKey = new Map<string, TodoFolderLink>()
+    for (const folder of suggestedFolders) {
+      byKey.set(todoFolderGroupKey(folder.path), folder)
+    }
+    for (const folder of Object.values(todoFolderLinks)) {
+      const key = todoFolderGroupKey(folder.path)
+      if (!byKey.has(key)) byKey.set(key, folder)
+    }
+    return [...byKey.values()]
+  }, [suggestedFolders, todoFolderLinks])
+  const quickFoldersRef = useRef(quickFolders)
+  quickFoldersRef.current = quickFolders
+
   useEffect(() => {
-    setNewCaseId(caseFilter)
-  }, [caseFilter])
+    if (folderFilterPath) {
+      setNewCaseId('')
+      const known = quickFoldersRef.current.find((f) => sameTodoFolderPath(f.path, folderFilterPath))
+      setNewFolder(known ?? { path: folderFilterPath, name: todoFolderLeafName(folderFilterPath) })
+    } else {
+      setNewCaseId(activeCaseFilter)
+      if (activeCaseFilter) setNewFolder(null)
+    }
+  }, [activeCaseFilter, folderFilterPath])
 
   useEffect(() => {
     if (!tokenReady) {
@@ -379,31 +432,38 @@ function TodosDashboardContent({
     const q = search.trim().toLocaleLowerCase()
     return source
       .filter(
-        (todo) =>
-          (!caseFilter || todo.caseId === caseFilter) &&
-          (!todo.type || todo.type === 'todo') &&
-          (!assigneeFilter ||
-            (assigneeFilter === '__unassigned__' ? !todo.assigneeName?.trim() : todo.assigneeName?.trim() === assigneeFilter)) &&
-          (status !== 'completed' ||
-            (['completed', 'done'].includes(todo.status) && (!todayCompleted || kstDateKey(todo.completedAt) === todayKey))) &&
-          (status !== 'closed' || ['closed', 'archived'].includes(todo.status)) &&
-          (!q ||
-            [
-              todo.title,
-              todo.notes,
-              todo.waitingFor,
-              todo.assigneeName,
-              todo.caseNumber,
-              todo.caseName,
-              todo.client,
-              todo.opponent,
-              todo.partyNames,
-              ...(todo.progress ?? []).map((p) => p.text)
-            ]
-              .filter(Boolean)
-              .join(' ')
-              .toLocaleLowerCase()
-              .includes(q))
+        (todo) => {
+          const linkedFolder = todoFolderLinks[todo.id]
+          return (
+            (!activeCaseFilter || todo.caseId === activeCaseFilter) &&
+            (!folderFilterPath || sameTodoFolderPath(linkedFolder?.path, folderFilterPath)) &&
+            (!todo.type || todo.type === 'todo') &&
+            (!assigneeFilter ||
+              (assigneeFilter === '__unassigned__' ? !todo.assigneeName?.trim() : todo.assigneeName?.trim() === assigneeFilter)) &&
+            (status !== 'completed' ||
+              (['completed', 'done'].includes(todo.status) && (!todayCompleted || kstDateKey(todo.completedAt) === todayKey))) &&
+            (status !== 'closed' || ['closed', 'archived'].includes(todo.status)) &&
+            (!q ||
+              [
+                todo.title,
+                todo.notes,
+                todo.waitingFor,
+                todo.assigneeName,
+                todo.caseNumber,
+                todo.caseName,
+                todo.client,
+                todo.opponent,
+                todo.partyNames,
+                linkedFolder?.name,
+                linkedFolder?.path,
+                ...(todo.progress ?? []).map((p) => p.text)
+              ]
+                .filter(Boolean)
+                .join(' ')
+                .toLocaleLowerCase()
+                .includes(q))
+          )
+        }
       )
       .map((todo) => {
         const exiting = exitingTodos[todo.id]
@@ -411,7 +471,7 @@ function TodosDashboardContent({
       })
       .slice()
       .sort((a, b) => compareTodosBy(a, b, sortMode))
-  }, [todos, rawTodos, exitingTodos, isOpenView, filter, status, search, caseFilter, assigneeFilter, todayCompleted, todayKey, sortMode])
+  }, [todos, rawTodos, exitingTodos, isOpenView, filter, status, search, activeCaseFilter, folderFilterPath, todoFolderLinks, assigneeFilter, todayCompleted, todayKey, sortMode])
 
   useEffect(() => {
     const visible = new Set(filteredTodos.map((t) => t.id))
@@ -432,39 +492,68 @@ function TodosDashboardContent({
       return TIMELINE_BUCKETS.filter((b) => byBucket.has(b.key)).map((b) => ({
         key: `timeline:${b.key}`,
         caseId: '',
+        folder: undefined as TodoFolderLink | undefined,
         label: b.label,
         tone: b.key,
         items: byBucket.get(b.key)!
       }))
     }
-    const result = new Map<string, JsTodo[]>()
+    const result = new Map<string, { caseId: string; folder?: TodoFolderLink; items: JsTodo[] }>()
     for (const todo of filteredTodos) {
-      const key = todo.caseId || ''
-      result.set(key, [...(result.get(key) ?? []), todo])
+      const linkedFolder = todoFolderLinks[todo.id]
+      if (todo.caseId) {
+        const cur = result.get(todo.caseId) ?? { caseId: todo.caseId, items: [] }
+        cur.items.push(todo)
+        result.set(todo.caseId, cur)
+      } else if (linkedFolder) {
+        const key = todoFolderGroupKey(linkedFolder.path)
+        const cur = result.get(key) ?? { caseId: '', folder: linkedFolder, items: [] }
+        cur.items.push(todo)
+        result.set(key, cur)
+      } else {
+        const cur = result.get('') ?? { caseId: '', items: [] }
+        cur.items.push(todo)
+        result.set('', cur)
+      }
     }
-    return [...result.entries()].map(([caseId, items]) => ({
-      key: caseId || 'unlinked',
-      caseId,
-      label: caseId ? todoCaseTitle(items[0]) || '사건' : '사건 미연결',
-      tone: '' as const,
-      items
-    }))
-  }, [filteredTodos, groupMode, isOpenView])
+    return [...result.entries()].map(([groupKey, entry]) => {
+      const remoteProfile = entry.folder ? parseTodoFolderRemote(entry.folder.path) : null
+      const sshLabel = remoteProfile ? sshProfiles.find((p) => p.id === remoteProfile.profileId)?.label : undefined
+      return {
+        key: groupKey || 'unlinked',
+        caseId: entry.caseId,
+        folder: entry.folder,
+        label: entry.caseId
+          ? todoCaseTitle(entry.items[0]) || '사건'
+          : entry.folder
+            ? `📁 ${todoFolderDisplayName(entry.folder)}${sshLabel ? ` (${sshLabel})` : ''}`
+            : '사건·폴더 미연결',
+        tone: '' as const,
+        items: entry.items
+      }
+    })
+  }, [filteredTodos, groupMode, isOpenView, todoFolderLinks, sshProfiles])
 
   const openDefault = (todo: JsTodo): void => {
+    const linkedFolder = todoFolderLinks[todo.id]
     if (onStartTask) {
       void Promise.resolve().then(() => onStartTask(todo)).catch((e) => setErr(String(e)))
       return
     }
     const c = todoToCase(todo)
-    if (!c) return
-    if (onOpenDefault) {
-      onOpenDefault(c)
+    if (c) {
+      if (onOpenDefault) {
+        onOpenDefault(c)
+        return
+      }
+      if (!onOpenWorkspace) return
+      if (defaultOpenProfile && onOpenRemote) onOpenRemote(c, defaultOpenProfile)
+      else onOpenWorkspace(c)
       return
     }
-    if (!onOpenWorkspace) return
-    if (defaultOpenProfile && onOpenRemote) onOpenRemote(c, defaultOpenProfile)
-    else onOpenWorkspace(c)
+    if (linkedFolder && onOpenFolderWorkspace) {
+      void Promise.resolve().then(() => onOpenFolderWorkspace(linkedFolder, todo)).catch((e) => setErr(String(e)))
+    }
   }
 
   const load = (opts?: { nextSearch?: string; nextStatus?: string }): void => {
@@ -552,8 +641,9 @@ function TodosDashboardContent({
     const title = newTitle.trim()
     if (!title) return
     setErr('')
-    const chosenCaseId = newCaseId || caseFilter || undefined
+    const chosenCaseId = newCaseId || activeCaseFilter || undefined
     const chosenCase = chosenCaseId ? caseOptions.find((c) => c.id === chosenCaseId) : undefined
+    const chosenFolder = newFolder
     void runMutation('create', async () => {
       const r = await window.lt.todo.create({
         title,
@@ -568,21 +658,51 @@ function TodosDashboardContent({
         dueDate: newDue ? setTodoDate(null, newDue) : undefined,
         ...(capabilities?.createFields.includes('reviewAt') && newReview ? { reviewAt: setTodoDate(null, newReview) } : {}),
         ...(capabilities?.createFields.includes('priority') ? { priority: newPriority } : {}),
+        ...(capabilities?.createFields.includes('recurrence') && newRecurrence ? { recurrence: newRecurrence } : {}),
         ...(newNotes.trim() ? { notes: newNotes.trim() } : {})
       })
       if (!r.ok) {
         setErr(r.error ?? '추가 실패')
         return
       }
+      if (chosenFolder && r.todo?.id && onSetTodoFolder) {
+        await onSetTodoFolder(r.todo.id, chosenFolder)
+      }
       setNewTitle('')
+      if (!folderFilterPath) setNewFolder(null)
       setNewDue(addDaysKst(0))
       setNewReview('')
+      setNewRecurrence(null)
       setNewNotes('')
       changed()
     })
   }
 
-  const completeTodo = (todo: JsTodo): void => setResolution({ todo, action: 'complete' })
+  const pickNewFolder = async (): Promise<void> => {
+    if (!onPickTodoFolder) return
+    const picked = await onPickTodoFolder({
+      title: '새 할일 관련 폴더 선택',
+      currentPath: newFolder?.path
+    })
+    if (picked) setNewFolder(picked)
+  }
+
+  const linkFolderToTodo = (todo: JsTodo): void => {
+    if (!onPickTodoFolder || !onSetTodoFolder) return
+    void runMutation(todo.id, async () => {
+      const existing = todoFolderLinks[todo.id]
+      const picked = await onPickTodoFolder({
+        title: `「${todo.title || '할일'}」 관련 폴더 선택`,
+        currentPath: existing?.path
+      })
+      if (!picked) return
+      await onSetTodoFolder(todo.id, picked)
+      setNotice(`「${todo.title}」에 폴더(${todoFolderDisplayName(picked)})를 연결했습니다.`)
+    })
+  }
+
+  const completeTodo = (todo: JsTodo, opts?: { stopRecurrence?: boolean }): void =>
+    setResolution({ todo, action: 'complete', stopRecurrence: opts?.stopRecurrence })
 
   const clearTodoExit = (id: string): void => {
     const cancel = exitCancelersRef.current.get(id)
@@ -666,9 +786,10 @@ function TodosDashboardContent({
     return { leaving: true, exitPromise, cancelExit }
   }
 
-  const animateSavedResolution = (todo: JsTodo, nextStatus: 'completed' | 'closed'): void => {
+  const animateSavedResolution = (todo: JsTodo, nextStatus: 'completed' | 'closed', nextTask?: JsTodo | null): void => {
     const opId = ++todoOpSeqRef.current
     const fromOpenView = isOpenViewRef.current
+    if (nextTask) setNotice(formatNextTaskNotice(nextTask))
     setLocalOptimistic((prev) => ({ ...prev, [todo.id]: { status: nextStatus, opId } }))
     const { exitPromise } = startTodoExitAnimation(todo.id, todo.status, nextStatus, opId, () => {
       if (fromOpenView) snapshot.setOptimisticStatus?.(todo.id, nextStatus, opId)
@@ -676,7 +797,7 @@ function TodosDashboardContent({
     void exitPromise.then(() => {
       if (!mountedRef.current) return
       if (fromOpenView) {
-        snapshot.commitOptimisticStatus?.(todo.id, opId, { ...todo, status: nextStatus })
+        snapshot.commitOptimisticStatus?.(todo.id, opId, { ...todo, status: nextStatus }, nextTask)
         if (snapshot.commitOptimisticStatus) {
           setLocalOptimistic((prev) => {
             if (prev[todo.id]?.opId !== opId) return prev
@@ -690,9 +811,14 @@ function TodosDashboardContent({
           )
         }
       } else {
-        setHistory((prev) =>
-          prev ? { ...prev, todos: prev.todos.map((item) => (item.id === todo.id ? { ...item, status: nextStatus } : item)) } : prev
-        )
+        setHistory((prev) => {
+          if (!prev) return prev
+          const updated = prev.todos.map((item) => (item.id === todo.id ? { ...item, status: nextStatus } : item))
+          if (nextTask && statusRef.current === 'all' && !updated.some((item) => item.id === nextTask.id)) {
+            return { ...prev, todos: [nextTask, ...updated] }
+          }
+          return { ...prev, todos: updated }
+        })
         setLocalOptimistic((prev) => {
           if (prev[todo.id]?.opId !== opId) return prev
           const next = { ...prev }
@@ -760,12 +886,16 @@ function TodosDashboardContent({
 
         await exitPromise
         if (pendingTodoOpsRef.current.get(todo.id) === opId) pendingTodoOpsRef.current.delete(todo.id)
+        const nextTask = result.nextTask ?? result.todo?.nextTask ?? null
         if (fromOpenView) {
-          snapshot.commitOptimisticStatus?.(todo.id, opId, result.todo ?? { ...todo, status: nextStatus })
+          snapshot.commitOptimisticStatus?.(todo.id, opId, result.todo ?? { ...todo, status: nextStatus }, nextTask)
         }
         if (!mountedRef.current) {
           snapshot.refresh()
           return
+        }
+        if (nextTask) {
+          setNotice(formatNextTaskNotice(nextTask))
         }
         setPendingTodoIds((prev) => {
           if (!(todo.id in prev)) return prev
@@ -792,16 +922,16 @@ function TodosDashboardContent({
             )
           }
         } else {
-          setHistory((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  todos: prev.todos.map((item) =>
-                    item.id === todo.id ? { ...item, ...(result.todo ?? {}), status: nextStatus } : item
-                  )
-                }
-              : prev
-          )
+          setHistory((prev) => {
+            if (!prev) return prev
+            const updated = prev.todos.map((item) =>
+              item.id === todo.id ? { ...item, ...(result.todo ?? {}), status: nextStatus } : item
+            )
+            if (nextTask && statusRef.current === 'all' && !updated.some((item) => item.id === nextTask.id)) {
+              return { ...prev, todos: [nextTask, ...updated] }
+            }
+            return { ...prev, todos: updated }
+          })
           setLocalOptimistic((prev) => {
             if (prev[todo.id]?.opId !== opId) return prev
             const next = { ...prev }
@@ -900,6 +1030,7 @@ function TodosDashboardContent({
     }
     void runMutation('bulk', async () => {
       let okCount = 0
+      let nextTaskCount = 0
       let skippedChildren = 0
       const failed: string[] = []
       for (const todo of selectedTodos) {
@@ -911,8 +1042,10 @@ function TodosDashboardContent({
             continue
           }
           const r = await window.lt.todo.complete(todo.id, undefined, undefined, { version: detail.todo?.version ?? todo.version })
-          if (r.ok) okCount++
-          else failed.push(`${todo.title}: ${r.error || '실패'}`)
+          if (r.ok) {
+            okCount++
+            if (r.nextTask ?? r.todo?.nextTask) nextTaskCount++
+          } else failed.push(`${todo.title}: ${r.error || '실패'}`)
         } else {
           const r = await window.lt.todo.update(todo.id, { status: nextStatus, version: todo.version })
           if (r.ok) okCount++
@@ -921,6 +1054,7 @@ function TodosDashboardContent({
       }
       setSelectedIds(new Set())
       const parts = [`${okCount}건 처리 완료`]
+      if (nextTaskCount) parts.push(`다음 회차 ${nextTaskCount}건 생성`)
       if (skippedChildren) parts.push(`열린 자식 할일 ${skippedChildren}건 건너뜀`)
       if (failed.length) setErr(`${parts.join(' · ')}, ${failed.length}건 실패 (${failed[0]})`)
       else setNotice(parts.join(' · '))
@@ -975,6 +1109,10 @@ function TodosDashboardContent({
         setErr(r.error ?? '관련 할일 생성 실패')
         return
       }
+      const inheritedFolder = todoFolderLinks[todo.id]
+      if (inheritedFolder && onSetTodoFolder) {
+        await onSetTodoFolder(r.todo.id, inheritedFolder)
+      }
       setRelatedInputs((drafts) => ({ ...drafts, [todo.id]: '' }))
       changed()
     })
@@ -985,7 +1123,7 @@ function TodosDashboardContent({
       <div className="dash-bar todo-bar">
         <input
           className="dash-search"
-          placeholder="할일·메모·진행기록·사건·의뢰인 검색"
+          placeholder="할일·메모·진행기록·사건·폴더·의뢰인 검색"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           onKeyDown={(e) => {
@@ -999,9 +1137,11 @@ function TodosDashboardContent({
 
       {caseFilter && (
         <p className="todo-filter-count">
-          선택한 사건의 업무{' '}
+          {folderFilterPath
+            ? `선택한 폴더의 업무 (📁 ${todoFolderDisplayName(quickFolders.find((f) => sameTodoFolderPath(f.path, folderFilterPath)) ?? { path: folderFilterPath, name: todoFolderLeafName(folderFilterPath) })})`
+            : '선택한 사건의 업무'}{' '}
           <button className="todo-small" onClick={() => { setCaseFilter(''); onCaseFilterChange?.('') }}>
-            모든 사건 보기
+            {folderFilterPath ? '모든 사건·폴더 보기' : '모든 사건 보기'}
           </button>
         </p>
       )}
@@ -1032,6 +1172,53 @@ function TodosDashboardContent({
             </select>
           </label>
         )}
+        {(onPickTodoFolder || onSetTodoFolder) && (
+          <div className="todo-folder-control">
+            <span className="todo-folder-label">관련 폴더</span>
+            {newFolder && (
+              <span className="todo-folder-chip" title={newFolder.path}>
+                📁 {todoFolderDisplayName(newFolder)}
+                <button
+                  type="button"
+                  className="todo-folder-clear"
+                  aria-label="새 할일 관련 폴더 해제"
+                  onClick={() => setNewFolder(null)}
+                >
+                  ×
+                </button>
+              </span>
+            )}
+            {quickFolders.length > 0 && (
+              <select
+                aria-label="새 할일 관련 폴더"
+                value={newFolder ? todoFolderGroupKey(newFolder.path) : ''}
+                onChange={(e) => {
+                  if (!e.target.value) {
+                    setNewFolder(null)
+                    return
+                  }
+                  const picked = quickFolders.find((f) => todoFolderGroupKey(f.path) === e.target.value)
+                  if (picked) setNewFolder(picked)
+                }}
+              >
+                <option value="">{newFolder ? '폴더 미지정' : '폴더 미지정'}</option>
+                {newFolder && !quickFolders.some((f) => sameTodoFolderPath(f.path, newFolder.path)) && (
+                  <option value={todoFolderGroupKey(newFolder.path)}>📁 {todoFolderDisplayName(newFolder)}</option>
+                )}
+                {quickFolders.map((f) => (
+                  <option key={todoFolderGroupKey(f.path)} value={todoFolderGroupKey(f.path)}>
+                    📁 {todoFolderDisplayName(f)}
+                  </option>
+                ))}
+              </select>
+            )}
+            {onPickTodoFolder && (
+              <button type="button" className="todo-small" onClick={() => void pickNewFolder()}>
+                {newFolder ? '폴더 변경…' : '폴더 선택…'}
+              </button>
+            )}
+          </div>
+        )}
         <label>
           기한 <input type="date" value={newDue} onChange={(e) => setNewDue(e.target.value)} />
         </label>
@@ -1050,6 +1237,15 @@ function TodosDashboardContent({
               <option value="high">높음</option>
             </select>
           </label>
+        )}
+        {capabilities?.createFields.includes('recurrence') && (
+          <RecurrenceEditor
+            compact
+            value={newRecurrence}
+            onChange={setNewRecurrence}
+            dueDate={newDue}
+            disabled={!!busyId}
+          />
         )}
         <input
           className="todo-create-notes"
@@ -1094,7 +1290,7 @@ function TodosDashboardContent({
                 aria-pressed={groupMode === 'case'}
                 onClick={() => setGroupMode('case')}
               >
-                사건별
+                사건·폴더별
               </button>
               <button
                 type="button"
@@ -1253,6 +1449,15 @@ function TodosDashboardContent({
                   사건 관리·메모
                 </button>
               )}
+              {!group.caseId && group.folder && onOpenFolderWorkspace && (
+                <button
+                  className="todo-small"
+                  title={group.folder.path}
+                  onClick={() => void Promise.resolve().then(() => onOpenFolderWorkspace(group.folder!)).catch((e) => setErr(String(e)))}
+                >
+                  폴더 열기
+                </button>
+              )}
             </div>
             {!collapsed[group.key] && (
               <div className="todo-group-cards">
@@ -1261,6 +1466,10 @@ function TodosDashboardContent({
                   const progressDraft = progressDrafts[todo.id] ?? ''
                   const relatedInput = relatedInputs[todo.id] ?? ''
                   const caseContext = todoToCase(todo)
+                  const linkedFolder = todoFolderLinks[todo.id]
+                  const remoteProfile = linkedFolder ? parseTodoFolderRemote(linkedFolder.path) : null
+                  const folderSshLabel = remoteProfile ? sshProfiles.find((p) => p.id === remoteProfile.profileId)?.label : undefined
+                  const hasWorkspace = !!caseContext || !!linkedFolder
                   const caseTitle = todoCaseTitle(todo)
                   const dday = ['pending', 'in_progress', 'open'].includes(todo.status) ? todoDDay(todo.dueDate) : { text: '', tone: 'none' as const }
                   const isFocused = focusIds.includes(todo.id)
@@ -1273,14 +1482,20 @@ function TodosDashboardContent({
                     <fieldset
                       key={todo.id}
                       disabled={isCardDisabled}
-                      className={`todo-card todo-${todo.status} ${caseContext ? 'has-case' : ''} ${isSelected ? 'selected' : ''}${isExiting ? ' is-exiting' : ''}${isRestoring ? ' is-restoring' : ''}`}
-                      onClick={() => { if (!isExiting) openDefault(todo) }}
+                      className={`todo-card todo-${todo.status} ${caseContext ? 'has-case' : ''} ${linkedFolder ? 'has-folder' : ''} ${isSelected ? 'selected' : ''}${isExiting ? ' is-exiting' : ''}${isRestoring ? ' is-restoring' : ''}`}
+                      onClick={() => { if (!isExiting && hasWorkspace) openDefault(todo) }}
                       onContextMenu={(e) => {
                         if (!caseContext || isExiting) return
                         e.preventDefault()
                         setMenu({ x: e.clientX, y: e.clientY, c: caseContext })
                       }}
-                      title={caseContext ? '클릭 → 작업환경 열기 · 우클릭 → 메뉴' : todo.title}
+                      title={
+                        caseContext
+                          ? '클릭 → 작업환경 열기 · 우클릭 → 메뉴'
+                          : linkedFolder
+                            ? `클릭 → 폴더 작업환경 열기 (${linkedFolder.path})`
+                            : todo.title
+                      }
                     >
                       <div className="todo-top">
                         {isOpenView && (
@@ -1300,7 +1515,14 @@ function TodosDashboardContent({
                         </span>
                         {dday.text && <span className={`todo-dday tone-${dday.tone}`}>{dday.text}</span>}
                         {todo.priority === 'high' && <span className="todo-priority-high">중요</span>}
+                        <RecurrenceBadge recurrence={todo.recurrence} occurrence={todo.recurrenceOccurrence} />
                         {caseTitle && <span className="todo-case-context">{caseTitle}</span>}
+                        {linkedFolder && (
+                          <span className="todo-folder-badge" title={linkedFolder.path}>
+                            📁 {todoFolderDisplayName(linkedFolder)}
+                            {folderSshLabel ? ` · ${folderSshLabel}` : ''}
+                          </span>
+                        )}
                       </div>
                       <div className="todo-title">{todo.title || '(제목 없음)'}</div>
                       <div className="todo-quick-row" onClick={(e) => e.stopPropagation()}>
@@ -1396,11 +1618,23 @@ function TodosDashboardContent({
                       <TodoDetails
                         todo={todo}
                         cases={caseOptions}
+                        linkedFolder={linkedFolder}
+                        suggestedFolders={quickFolders}
                         parentTitle={snapshot.todos?.find((parent) => parent.id === todo.parentId)?.title}
                         capabilities={capabilities}
                         onOpenEvidenceFile={onOpenEvidenceFile}
+                        onPickFolder={onPickTodoFolder}
+                        onSetFolder={onSetTodoFolder ? (folder) => onSetTodoFolder(todo.id, folder) : undefined}
+                        onCreatedFollowup={
+                          linkedFolder && onSetTodoFolder
+                            ? (created) => {
+                                if (created.id) return Promise.resolve(onSetTodoFolder(created.id, linkedFolder)).then(() => undefined)
+                              }
+                            : undefined
+                        }
+                        onNotice={setNotice}
                         onChanged={changed}
-                        onComplete={() => completeTodo(todo)}
+                        onComplete={(opts) => completeTodo(todo, opts)}
                       />
                       <div className="todo-actions" onClick={(e) => e.stopPropagation()}>
                         {caseContext && (
@@ -1409,6 +1643,36 @@ function TodosDashboardContent({
                             onClick={() => openDefault(todo)}
                           >
                             사건 작업환경 열기
+                          </button>
+                        )}
+                        {caseContext && linkedFolder && onOpenFolderWorkspace && (
+                          <button
+                            className="todo-small"
+                            title={linkedFolder.path}
+                            onClick={() =>
+                              void Promise.resolve()
+                                .then(() => onOpenFolderWorkspace(linkedFolder, todo))
+                                .catch((e) => setErr(String(e)))
+                            }
+                          >
+                            📁 폴더 열기
+                          </button>
+                        )}
+                        {!caseContext && linkedFolder && (
+                          <button
+                            className="todo-small"
+                            title={linkedFolder.path}
+                            onClick={() => openDefault(todo)}
+                          >
+                            폴더 작업환경 열기
+                          </button>
+                        )}
+                        {!caseContext && !linkedFolder && onPickTodoFolder && onSetTodoFolder && (
+                          <button
+                            className="todo-small"
+                            onClick={() => linkFolderToTodo(todo)}
+                          >
+                            📁 폴더 연결
                           </button>
                         )}
                         <button className="todo-small" onClick={() => setManualNext(todo)}>
@@ -1449,25 +1713,32 @@ function TodosDashboardContent({
           todo={resolution.todo}
           action={resolution.action}
           progressText={progressDrafts[resolution.todo.id]?.trim() || undefined}
+          stopRecurrenceSupported={!!capabilities?.statusFields.includes('stopRecurrence')}
+          initialStopRecurrence={!!resolution.stopRecurrence}
           onClose={() => setResolution(null)}
-          onSaved={() => {
+          onSaved={(_saved, nextTask) => {
             const resolvedTodo = resolution.todo
             const nextStatus = resolution.action === 'complete' ? 'completed' : 'closed'
             setProgressDrafts((drafts) => ({ ...drafts, [resolvedTodo.id]: '' }))
             setResolution(null)
-            animateSavedResolution(resolvedTodo, nextStatus)
+            animateSavedResolution(resolvedTodo, nextStatus, nextTask)
           }}
         />
       )}
       {manualNext && (
         <ManualNextTodoDialog
           sourceTodo={manualNext}
+          sourceFolder={todoFolderLinks[manualNext.id]}
           capabilities={capabilities}
           canSelectAsNext={!!caseUi?.state}
           onClose={() => setManualNext(null)}
           onSaved={(created, opts) => {
             if (opts.selectAsNext && created.caseId && caseUi?.state) {
               void caseUi.update({ selectedTaskByCase: { ...caseUi.state.ui.selectedTaskByCase, [created.caseId]: created.id } })
+            }
+            const inheritedFolder = todoFolderLinks[manualNext.id]
+            if (inheritedFolder && onSetTodoFolder && created.id) {
+              void Promise.resolve(onSetTodoFolder(created.id, inheritedFolder)).catch(() => {})
             }
             setNotice(`다음 할일 「${created.title}」을(를) 추가했습니다.`)
             setManualNext(null)
@@ -1481,7 +1752,12 @@ function TodosDashboardContent({
           caseId={caseReview.id}
           title={caseReview.title}
           onClose={() => setCaseReview(null)}
-          onChanged={changed}
+          onChanged={(_target, recurringNotice) => {
+            if (recurringNotice && (recurringNotice.stoppedCount > 0 || recurringNotice.transferredCount > 0)) {
+              setNotice(recurringNotice.message)
+            }
+            changed()
+          }}
         />
       )}
       {bulkTodos && <BulkTodoClosure todos={bulkTodos} onClose={() => setBulkTodos(null)} onChanged={() => { setSelectedIds(new Set()); changed() }} />}

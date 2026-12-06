@@ -31,6 +31,8 @@ const stub = {
   'js:listCases': () => ({ ok: true, cases: [] }),
   'todo:list': () => ({ ok: true, todos: [] }),
   'todo:capabilities': () => ({ ok: true, capabilities: {} }),
+  'todo:listFolderLinks': () => ({ ok: true, links: {} }),
+  'todo:setFolderLink': () => ({ ok: true, links: {} }),
   'sessions:workLog': () => []
 }
 // 원래 처리 결과에서 데모 사건(demo-fixtures) 외 항목을 걸러낸다.

@@ -65,6 +65,8 @@ function runApp({ root, temp }) {
     if (channel === 'js:hearingSummary') return { ok: true, summary: { todayCount: 0, weekCount: 0 } }
     if (channel === 'todo:list') return { ok: true, todos: [] }
     if (channel === 'todo:capabilities') return { ok: true, capabilities: {} }
+    if (channel === 'todo:listFolderLinks') return { ok: true, links: {} }
+    if (channel === 'todo:setFolderLink') return { ok: true, links: {} }
     if (channel === 'fs:listDocumentDrafts') return { ok: true, entries: [] }
     if (channel.startsWith('case:get')) return null
     if (channel === 'workspace:autoList') return { ok: true, snapshots: [] }

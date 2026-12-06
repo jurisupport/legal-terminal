@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import ts from 'typescript'
 import * as dates from '../src/shared/todoSummary.ts'
+import * as todoFolder from '../src/shared/todoFolder.ts'
 import { nextActionCollector } from '../src/shared/nextActionProposal.ts'
 const event = (type, extra = {}) => ({ type, sessionId: 'session', ...extra })
 const user = event('message:user', { text: '', attachments: [{ content: '[next-action:request]' }] })
@@ -52,6 +53,7 @@ function harness(overrides = {}) {
     if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) }
     if (name.includes('nextActionProposal')) return { nextActionCollector }
     if (name.includes('todoSummary')) return dates
+    if (name.includes('todoFolder')) return todoFolder
     throw Error(name)
   }, window: {
     addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: name => listeners.delete(name),

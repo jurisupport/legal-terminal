@@ -14,10 +14,21 @@ import {
   type JsParty
 } from './jurisupportNormalize'
 import { parseRpc } from './mcpResponse'
-import { kstDateKey, setTodoDate } from '../shared/todoSummary'
+import {
+  formatNextTaskNotice,
+  kstDateKey,
+  normalizeRecurringTasksNotice,
+  normalizeTaskRecurrence,
+  setTodoDate,
+  validateTaskRecurrence,
+  type RecurringTasksNotice,
+  type TaskRecurrence,
+  type TaskRecurrenceFrequency
+} from '../shared/todoSummary'
 import { tokenFromClaudeConfig, tokenFromCodexConfig } from './agentToken'
 
 export type { JsCase, JsHearing, JsParty } from './jurisupportNormalize'
+export type { RecurringTasksNotice, TaskRecurrence, TaskRecurrenceFrequency } from '../shared/todoSummary'
 
 // JuriSupport 본체(jurisupport3) MCP over HTTP 클라이언트.
 // 프로토콜: POST /mcp 로 initialize → notifications/initialized → tools/call.
@@ -401,6 +412,7 @@ export interface TodoEvidence {
 export interface TodoStatusOptions {
   childDispositions?: { id: string; action: 'complete' | 'close' | 'keep'; reason?: string }[]
   version?: number
+  stopRecurrence?: boolean
 }
 export interface CaseTaskDisposition {
   id: string
@@ -416,6 +428,10 @@ export interface CaseClosurePreview {
   engagementStatus: string
   tasks: JsTodo[]
   blocked: boolean
+}
+export interface CaseUpdateResult {
+  case: JsCase | null
+  recurringTasksNotice: RecurringTasksNotice | null
 }
 export interface TodoCapabilities {
   queryFields: string[]
@@ -439,6 +455,11 @@ export interface JsTodo {
   children?: { id: string; title: string; status: string }[]
   evidence?: TodoEvidence[]
   version?: number
+  recurrence?: TaskRecurrence | null
+  recurrenceSeriesId?: string | null
+  recurrenceOccurrence?: number | null
+  recurrenceSourceTaskId?: string | null
+  nextTask?: JsTodo | null
   id: string
   title: string
   status: string
@@ -469,6 +490,7 @@ export interface ListTodosParams {
   sortBy?: 'dueDate' | 'createdAt' | 'updatedAt'
   sortOrder?: 'asc' | 'desc'
   includeClosed?: boolean
+  recurrenceSeriesId?: string
   page?: number
   limit?: number
   search?: string
@@ -478,6 +500,7 @@ export interface ListTodosParams {
 }
 export interface TodoMutationInput extends TodoStatusOptions {
   type?: 'todo' | 'memo'
+  startDate?: string | null
   reviewAt?: string | null
   waitingFor?: string | null
   assigneeId?: string | null
@@ -485,6 +508,7 @@ export interface TodoMutationInput extends TodoStatusOptions {
   teamId?: number | null
   parentId?: string | null
   evidence?: TodoEvidence[]
+  recurrence?: TaskRecurrence | null
   title?: string
   status?: string
   priority?: string
@@ -733,6 +757,16 @@ function normalizeTodoFields(value: Record<string, unknown>): JsTodo | null {
     }) : undefined,
     evidence: normalizeEvidence(value.evidence),
     version: typeof value.version === 'number' ? value.version : undefined,
+    recurrence: normalizeTaskRecurrence(value.recurrence),
+    recurrenceSeriesId: stringFrom(value.recurrenceSeriesId) ?? stringFrom(value.recurrence_series_id) ?? null,
+    recurrenceOccurrence:
+      typeof value.recurrenceOccurrence === 'number' && Number.isFinite(value.recurrenceOccurrence)
+        ? value.recurrenceOccurrence
+        : typeof value.recurrence_occurrence === 'number' && Number.isFinite(value.recurrence_occurrence)
+          ? value.recurrence_occurrence
+          : null,
+    recurrenceSourceTaskId:
+      stringFrom(value.recurrenceSourceTaskId) ?? stringFrom(value.recurrence_source_task_id) ?? null,
     title: title ?? '(제목 없음)',
     status: toUiTodoStatus(
       stringFrom(value.status) ?? (value.completedAt || value.completed_at ? 'completed' : 'pending')
@@ -810,13 +844,21 @@ function normalizeTodoFields(value: Record<string, unknown>): JsTodo | null {
 function todoRecord(r: unknown): Record<string, unknown> | null {
   const obj = asObject(r)
   if (!obj) return null
-  for (const key of ['todo', 'item', 'data', 'result']) {
+  for (const key of ['todo', 'task', 'item', 'data', 'result']) {
     const nested = asObject(obj[key])
     if (nested && (typeof nested.id === 'string' || typeof nested.title === 'string')) {
       return nested
     }
   }
   return obj
+}
+
+function extractNextTask(r: unknown): JsTodo | null {
+  const obj = asObject(r)
+  if (!obj) return null
+  const data = asObject(obj.data)
+  const candidate = obj.nextTask ?? obj.next_task ?? data?.nextTask ?? data?.next_task
+  return candidate ? normalizeTodo(candidate) : null
 }
 
 function normalizeTodo(r: unknown): JsTodo | null {
@@ -932,13 +974,13 @@ export function todoCapabilities(): Promise<TodoCapabilities> {
 
 async function taskListArgs(params: ListTodosParams): Promise<Record<string, unknown>> {
   const args = compactRecord({ type: params.type ?? 'todo', page: params.page, limit: params.limit, search: params.search, caseId: params.caseId, status: toJuriTaskStatus(params.status) })
-  const extras = compactRecord({ fields: params.fields, dueBefore: params.dueBefore, dueAfter: params.dueAfter, hasDueDate: params.hasDueDate, updatedBefore: params.updatedBefore, sortBy: params.sortBy, sortOrder: params.sortOrder, includeClosed: params.includeClosed ?? params.includeArchived })
+  const extras = compactRecord({ fields: params.fields, dueBefore: params.dueBefore, dueAfter: params.dueAfter, hasDueDate: params.hasDueDate, updatedBefore: params.updatedBefore, sortBy: params.sortBy, sortOrder: params.sortOrder, includeClosed: params.includeClosed ?? params.includeArchived, recurrenceSeriesId: params.recurrenceSeriesId })
   if (Object.keys(extras).length) {
     // Optional query hints are omitted for legacy servers; full-list local classification remains available.
     const capabilities = await todoCapabilities().catch(() => null)
     for (const [field, value] of Object.entries(extras)) {
       if (capabilities?.queryFields.includes(field)) args[field] = value
-      else if (['dueBefore', 'dueAfter', 'hasDueDate', 'updatedBefore'].includes(field)) throw new Error(`서버가 ${field} 조회 조건을 지원하지 않습니다. 열린 할일의 화면 필터를 사용해 주세요.`)
+      else if (['dueBefore', 'dueAfter', 'hasDueDate', 'updatedBefore', 'recurrenceSeriesId'].includes(field)) throw new Error(`서버가 ${field} 조회 조건을 지원하지 않습니다. 열린 할일의 화면 필터를 사용해 주세요.`)
     }
   }
   return args
@@ -948,9 +990,15 @@ async function taskWriteArgs(input: TodoMutationInput, create: boolean): Promise
   if (input.assigneeId !== undefined && input.assigneeId !== null && !input.assigneeId.trim()) throw new Error('담당자 식별자를 확인해 주세요.')
   if (input.visibility !== undefined && !['private', 'team', 'company'].includes(input.visibility)) throw new Error('공개 범위를 확인해 주세요.')
   if (input.teamId !== undefined && input.teamId !== null && (!Number.isSafeInteger(input.teamId) || input.teamId <= 0)) throw new Error('팀 식별자를 확인해 주세요.')
+  const recurrence = input.recurrence === undefined
+    ? undefined
+    : input.recurrence === null
+      ? null
+      : validateTaskRecurrence(input.recurrence)
   const args = compactRecord({ title: input.title, content: mergeCaseInfoWithNotes(input), dueDate: toMcpDateTime(input.dueDate), type: create ? input.type ?? 'todo' : input.type, caseId: create ? input.caseId : undefined })
   if (input.notes !== undefined && !mergeCaseInfoWithNotes(input)) args.content = ''
   const extras = compactRecord({
+    startDate: toMcpDateTime(input.startDate),
     waitingFor: input.waitingFor === undefined ? undefined : input.waitingFor?.trim() || null,
     assigneeId: input.assigneeId,
     visibility: input.visibility,
@@ -958,6 +1006,7 @@ async function taskWriteArgs(input: TodoMutationInput, create: boolean): Promise
     reviewAt: toMcpDateTime(input.reviewAt),
     parentId: input.parentId,
     evidence: input.evidence,
+    recurrence,
     priority: input.priority === undefined ? undefined : normalizePriority(input.priority),
     caseId: !create ? input.caseId : undefined,
     version: input.version
@@ -1324,7 +1373,15 @@ export function listTodos(params: ListTodosParams = {}, board?: BoardTodoQuery):
   if (existing) return existing
   const epoch = accountEpoch
   const request = (async () => {
-    const statuses = board ? [undefined] : params.openOnly ? ['pending', 'in_progress'] : (params.includeClosed ?? params.includeArchived) && (!params.status || params.status === 'all') && params.page === undefined && params.limit === undefined ? ['pending', 'in_progress', 'completed', 'closed'] : [params.status]
+    const statuses = board
+      ? [undefined]
+      : params.recurrenceSeriesId && (!params.status || params.status === 'all')
+        ? [undefined]
+        : params.openOnly
+          ? ['pending', 'in_progress']
+          : (params.includeClosed ?? params.includeArchived) && (!params.status || params.status === 'all') && params.page === undefined && params.limit === undefined
+            ? ['pending', 'in_progress', 'completed', 'closed']
+            : [params.status]
     const unique = new Map<string, JsTodo>()
     for (const status of statuses) {
       for (const todo of await listTodoStatus({ ...params, status }, board)) {
@@ -1412,13 +1469,26 @@ export async function archiveTodo(id: string, options?: TodoStatusOptions): Prom
   return changeTodoStatus(id, 'closed', options)
 }
 async function changeTodoStatus(id: string, status: JuriTaskStatus, options?: TodoStatusOptions, epoch = accountEpoch): Promise<JsTodo | null> {
-  const args = compactRecord({ id, status, childDispositions: options?.childDispositions, version: options?.version })
-  if (options?.childDispositions || options?.version !== undefined) {
+  const args = compactRecord({
+    id,
+    status,
+    childDispositions: options?.childDispositions,
+    version: options?.version,
+    stopRecurrence: options?.stopRecurrence
+  })
+  if (options?.childDispositions || options?.version !== undefined || options?.stopRecurrence !== undefined) {
     const capabilities = await todoCapabilities()
     if (args.version !== undefined && !capabilities.statusFields.includes('version')) delete args.version
     if (args.childDispositions !== undefined && !capabilities.statusFields.includes('childDispositions')) throw new Error('서버가 하위 할일 처리 결정을 지원하지 않습니다.')
+    if (args.stopRecurrence !== undefined && !capabilities.statusFields.includes('stopRecurrence')) {
+      if (args.stopRecurrence) throw new Error('서버가 반복 중단 완료를 지원하지 않습니다. 서버 업데이트 후 다시 시도해 주세요.')
+      delete args.stopRecurrence
+    }
   }
-  return normalizeTodo(await callTool('update_task_status', args, epoch))
+  const raw = await callTool('update_task_status', args, epoch)
+  const todo = normalizeTodo(raw)
+  const nextTask = extractNextTask(raw)
+  return todo && nextTask ? { ...todo, nextTask } : todo
 }
 export async function todoEvidenceSuggestions(id: string): Promise<TodoEvidence[]> {
   const epoch = accountEpoch
@@ -1439,19 +1509,29 @@ export async function caseClosurePreview(id: string): Promise<CaseClosurePreview
   if (typeof data?.version !== 'number') throw new Error('사건 버전을 확인할 수 없습니다.')
   return { id, version: data.version, status: String(data.status ?? ''), engagementStatus: String(data.engagementStatus ?? 'unknown'), tasks: normalizeTodoList(raw), blocked: data.blocked === true }
 }
-export async function updateCaseStatus(id: string, status: string, taskDispositions?: CaseTaskDisposition[], version?: number): Promise<JsCase | null> {
+export async function updateCaseStatus(id: string, status: string, taskDispositions?: CaseTaskDisposition[], version?: number): Promise<CaseUpdateResult> {
   const epoch = accountEpoch
   if (!(await todoCapabilities()).caseClosure) throw new Error('서버가 사건 종료 검토를 지원하지 않습니다.')
   const result = await callTool('update_case_status', compactRecord({ id, status, taskDispositions, version }), epoch)
   clearJuriSupportCaches()
-  return normalizeCase(asObject(result)?.data ?? result)
+  const obj = asObject(result)
+  const data = asObject(obj?.data)
+  return {
+    case: normalizeCase(obj?.data ?? result),
+    recurringTasksNotice: normalizeRecurringTasksNotice(obj?.recurringTasksNotice ?? data?.recurringTasksNotice)
+  }
 }
-export async function updateCaseEngagement(id: string, engagementStatus: string, taskDispositions?: CaseTaskDisposition[], version?: number): Promise<JsCase | null> {
+export async function updateCaseEngagement(id: string, engagementStatus: string, taskDispositions?: CaseTaskDisposition[], version?: number): Promise<CaseUpdateResult> {
   const epoch = accountEpoch
   if (!(await todoCapabilities()).caseEngagement) throw new Error('서버가 수임 상태 변경을 지원하지 않습니다.')
   const result = await callTool('update_case', compactRecord({ id, engagementStatus, taskDispositions, version }), epoch)
   clearJuriSupportCaches()
-  return normalizeCase(asObject(result)?.data ?? result)
+  const obj = asObject(result)
+  const data = asObject(obj?.data)
+  return {
+    case: normalizeCase(obj?.data ?? result),
+    recurringTasksNotice: normalizeRecurringTasksNotice(obj?.recurringTasksNotice ?? data?.recurringTasksNotice)
+  }
 }
 
 export async function appendTodoProgress(
@@ -1585,7 +1665,8 @@ export async function applyTodoTerminalCommand(
     const [id = '', ...memoParts] = parts
     if (!id) return { ok: false, message: '[todo] 사용법: todo done <id> [완료 메모]' }
     const todo = await completeTodo(id, memoParts.join(' ').trim() || undefined, context)
-    return { ok: true, changed: true, todo, message: `[todo] 완료: ${todo ? todoLabel(todo) : `#${id}`}` }
+    const nextNote = todo?.nextTask ? `\n  ${formatNextTaskNotice(todo.nextTask)}` : ''
+    return { ok: true, changed: true, todo, message: `[todo] 완료: ${todo ? todoLabel(todo) : `#${id}`}${nextNote}` }
   }
 
   if (cmd === 'open' || cmd === 'reopen') {

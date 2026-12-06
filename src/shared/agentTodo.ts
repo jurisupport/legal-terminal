@@ -1,3 +1,5 @@
+import type { TaskRecurrence } from './todoSummary.ts'
+
 interface TodoHandoffRow {
   id: string
   title: string
@@ -7,6 +9,8 @@ interface TodoHandoffRow {
   caseNumber?: string | null
   dueDate?: string | null
   reviewAt?: string | null
+  recurrence?: TaskRecurrence | null
+  recurrenceOccurrence?: number | null
 }
 
 export function todoAgentPrompt(rows: TodoHandoffRow[]): string {
@@ -14,8 +18,18 @@ export function todoAgentPrompt(rows: TodoHandoffRow[]): string {
   const data = {
     taskIds: unique.map((row) => row.id),
     // ponytail: preview 100 titles; MCP can retrieve every selected ID if the list is larger.
-    preview: unique.slice(0, 100).map(({ id, title, status, caseId, caseName, caseNumber, dueDate, reviewAt }) =>
-      ({ id, title, status, caseId, caseName, caseNumber, dueDate, reviewAt }))
+    preview: unique.slice(0, 100).map(({ id, title, status, caseId, caseName, caseNumber, dueDate, reviewAt, recurrence, recurrenceOccurrence }) => ({
+      id,
+      title,
+      status,
+      caseId,
+      caseName,
+      caseNumber,
+      dueDate,
+      reviewAt,
+      ...(recurrence !== undefined ? { recurrence } : {}),
+      ...(recurrenceOccurrence !== undefined ? { recurrenceOccurrence } : {})
+    }))
   }
   return `선택한 할일 ${unique.length}건을 오른쪽 대화에서 함께 정리해줘.
 앱에 연결된 JuriSupport 도구로 최신 상태와 기한·진행 기록을 먼저 확인하고, 필요한 다음 조치를 제안해줘.

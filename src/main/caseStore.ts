@@ -9,6 +9,11 @@ import {
   type CaseStore
 } from './caseStoreData'
 import {
+  normalizeTodoFolderLink,
+  type TodoFolderInput,
+  type TodoFolderLink
+} from '../shared/todoFolder'
+import {
   casePairingsForCase,
   CASE_PAIRING_FILE_VERSION,
   MAX_CASE_PAIRING_ENTRIES,
@@ -195,5 +200,34 @@ export async function addHistory(e: {
     s.recent.unshift({ drafts: e.drafts, records: e.records, name: e.name, ts: Date.now() })
     s.recent = s.recent.slice(0, 20)
     return s.recent
+  })
+}
+
+export async function allTodoFolders(): Promise<Record<string, TodoFolderLink>> {
+  return { ...(await readStore()).todoFolders }
+}
+
+export async function getTodoFolder(todoId: string): Promise<TodoFolderLink | undefined> {
+  const cleanId = todoId.trim()
+  if (!cleanId) return undefined
+  return (await readStore()).todoFolders[cleanId]
+}
+
+export async function setTodoFolder(
+  todoId: string,
+  folder: TodoFolderInput | null | undefined
+): Promise<Record<string, TodoFolderLink>> {
+  const cleanId = todoId.trim()
+  if (!cleanId || cleanId.length > 512) {
+    throw new Error('할일 식별자를 확인해 주세요.')
+  }
+  const normalized = folder ? normalizeTodoFolderLink({ ...folder, updatedAt: new Date().toISOString() }) : null
+  if (folder && !normalized) {
+    throw new Error('연결할 폴더 경로를 확인해 주세요.')
+  }
+  return updateStore((s) => {
+    if (normalized) s.todoFolders[cleanId] = normalized
+    else delete s.todoFolders[cleanId]
+    return { ...s.todoFolders }
   })
 }

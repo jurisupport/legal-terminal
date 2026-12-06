@@ -35,8 +35,11 @@ import {
   getJsPairing,
   allJsPairings,
   casePairingsFor,
-  setJsPairing
+  setJsPairing,
+  allTodoFolders,
+  setTodoFolder
 } from './caseStore'
+import type { TodoFolderInput } from '../shared/todoFolder'
 import { ProjectStore } from './projectStore'
 import { previewHomeCaseSessionMoves, runHomeCaseSessionMoves } from './caseSessionMigration'
 import { configureProjectAgent, getProjectWorkspace, disposeProjectMcp } from './projectAgent'
@@ -921,12 +924,16 @@ ipcMain.handle('js:caseClosurePreview', async (_e, id: string) => {
   catch (e) { return { ok: false, error: String(e instanceof Error ? e.message : e) } }
 })
 ipcMain.handle('js:updateCaseStatus', async (_e, p: { id: string; status: string; taskDispositions?: js.CaseTaskDisposition[]; version?: number }) => {
-  try { return { ok: true, case: await js.updateCaseStatus(p.id, p.status, p.taskDispositions, p.version) } }
-  catch (e) { return { ok: false, error: String(e instanceof Error ? e.message : e) } }
+  try {
+    const res = await js.updateCaseStatus(p.id, p.status, p.taskDispositions, p.version)
+    return { ok: true, case: res.case, recurringTasksNotice: res.recurringTasksNotice }
+  } catch (e) { return { ok: false, error: String(e instanceof Error ? e.message : e) } }
 })
 ipcMain.handle('js:updateCaseEngagement', async (_e, p: { id: string; engagementStatus: string; taskDispositions?: js.CaseTaskDisposition[]; version?: number }) => {
-  try { return { ok: true, case: await js.updateCaseEngagement(p.id, p.engagementStatus, p.taskDispositions, p.version) } }
-  catch (e) { return { ok: false, error: String(e instanceof Error ? e.message : e) } }
+  try {
+    const res = await js.updateCaseEngagement(p.id, p.engagementStatus, p.taskDispositions, p.version)
+    return { ok: true, case: res.case, recurringTasksNotice: res.recurringTasksNotice }
+  } catch (e) { return { ok: false, error: String(e instanceof Error ? e.message : e) } }
 })
 ipcMain.handle('todo:list', async (_e, params: Record<string, unknown>) => {
   try {
@@ -951,14 +958,16 @@ ipcMain.handle('todo:create', async (_e, input: js.TodoMutationInput) => {
 })
 ipcMain.handle('todo:update', async (_e, p: { id: string; patch: js.TodoMutationInput }) => {
   try {
-    return { ok: true, todo: await js.updateTodo(p.id, p.patch) }
+    const todo = await js.updateTodo(p.id, p.patch)
+    return { ok: true, todo, nextTask: todo?.nextTask ?? null }
   } catch (e) {
     return { ok: false, error: String(e instanceof Error ? e.message : e) }
   }
 })
 ipcMain.handle('todo:complete', async (_e, p: { id: string; progressText?: string; context?: js.TodoTerminalContext; options?: js.TodoStatusOptions }) => {
   try {
-    return { ok: true, todo: await js.completeTodo(p.id, p.progressText, p.context, p.options) }
+    const todo = await js.completeTodo(p.id, p.progressText, p.context, p.options)
+    return { ok: true, todo, nextTask: todo?.nextTask ?? null }
   } catch (e) {
     return { ok: false, error: String(e instanceof Error ? e.message : e) }
   }
@@ -982,6 +991,26 @@ ipcMain.handle('todo:applyTerminalCommand', async (_e, p: { command: string; con
     return await js.applyTodoTerminalCommand(p.command, p.context)
   } catch (e) {
     return { ok: false, message: '[todo] 오류: ' + String(e instanceof Error ? e.message : e) }
+  }
+})
+ipcMain.handle('todo:listFolderLinks', async () => {
+  try {
+    return { ok: true, links: await allTodoFolders() }
+  } catch (e) {
+    return { ok: false, error: String(e instanceof Error ? e.message : e) }
+  }
+})
+ipcMain.handle('todo:setFolderLink', async (_e, p: { todoId: string; folder: TodoFolderInput | null }) => {
+  try {
+    const links = await setTodoFolder(p?.todoId ?? '', p?.folder ?? null)
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send('todo:folderLinksChanged', links)
+      }
+    }
+    return { ok: true, links }
+  } catch (e) {
+    return { ok: false, error: String(e instanceof Error ? e.message : e) }
   }
 })
 

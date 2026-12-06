@@ -25,7 +25,7 @@ export async function applyTodoStatusChange(
   status: TodoButtonStatus,
   onReview: () => void,
   progressText?: string
-): Promise<{ changed: boolean; todo?: JsTodo | null }> {
+): Promise<{ changed: boolean; todo?: JsTodo | null; nextTask?: JsTodo | null }> {
   if (status === 'completed') {
     const { ok, todo: detail, error } = await window.lt.todo.get(todo.id)
     if (!ok || !detail || detail.id !== todo.id) throw new Error(error || '할일 조회 실패')
@@ -36,11 +36,13 @@ export async function applyTodoStatusChange(
     }
     const result = await window.lt.todo.complete(todo.id, progressText, undefined, { version: detail.version })
     if (!result.ok) throw new Error(result.error || '완료 처리 실패')
-    return { changed: true, todo: result.todo }
+    const nextTask = result.nextTask ?? result.todo?.nextTask ?? null
+    return { changed: true, todo: result.todo, nextTask }
   }
   const result = await window.lt.todo.update(todo.id, { status, version: todo.version })
   if (!result.ok) throw new Error(result.error || '상태 변경 실패')
-  return { changed: true, todo: result.todo }
+  const nextTask = result.nextTask ?? result.todo?.nextTask ?? null
+  return { changed: true, todo: result.todo, nextTask }
 }
 
 export async function changeTodoStatus(todo: JsTodo, status: TodoButtonStatus, onReview: () => void, progressText?: string): Promise<boolean> {

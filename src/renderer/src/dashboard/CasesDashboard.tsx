@@ -36,6 +36,7 @@ import type { CaseManagementUiController } from './useCaseManagementUi'
 import CaseTaskPanel from './CaseTaskPanel'
 import CaseRecovery from './CaseRecovery'
 import { TodoDialog } from './TodoDetails'
+import { RecurrenceBadge } from './RecurrenceEditor'
 
 const SIGNUP_URL = 'https://jurisupport.com/signup'
 const CASES_URL = 'https://jurisupport.com/cases'
@@ -490,7 +491,12 @@ function CasesDashboardContent({
         delete next[c.id]
         return next
       })
-      setStatusNotice(`「${label}」 상태를 ${statusKo(nextStatus)}(으)로 변경했습니다.`)
+      const recurringNotice = res.recurringTasksNotice
+      const extraNotice =
+        recurringNotice && (recurringNotice.stoppedCount > 0 || recurringNotice.transferredCount > 0)
+          ? ` ${recurringNotice.message}`
+          : ''
+      setStatusNotice(`「${label}」 상태를 ${statusKo(nextStatus)}(으)로 변경했습니다.${extraNotice}`)
       snapshot?.refresh()
       onChanged?.()
       if (pendingCaseOpsRef.current.size === 0) {
@@ -780,7 +786,7 @@ function CasesDashboardContent({
                 </div>
               )}
               {snapshot && <div className="case-next-task" onClick={(e) => e.stopPropagation()}>
-                <strong>{next ? `${row?.selectionKind === 'selected' ? '선택한 다음 할일' : row?.selectionKind === 'waiting' ? '기다리는 중' : '추천 다음 할일'} · ${next.title}` : snapshot.loading || !snapshot.todos ? '다음 할일 조회 중…' : '조회 가능한 다음 할일 없음'}</strong>
+                <strong>{next ? `${row?.selectionKind === 'selected' ? '선택한 다음 할일' : row?.selectionKind === 'waiting' ? '기다리는 중' : '추천 다음 할일'} · ${next.title}` : snapshot.loading || !snapshot.todos ? '다음 할일 조회 중…' : '조회 가능한 다음 할일 없음'}</strong>{next && <> <RecurrenceBadge recurrence={next.recurrence} occurrence={next.recurrenceOccurrence} /></>}
                 {next && <p className="muted small">{next.assigneeName ? `담당 ${next.assigneeName} · ` : ''}{next.dueDate ? `기한 ${kstDateKey(next.dueDate) || '날짜 확인 필요'}` : '계획 미정'}{next.waitingFor ? ` · 대기 ${next.waitingFor} · ${next.reviewAt ? `재확인 ${kstDateKey(next.reviewAt) || '날짜 확인 필요'}` : '재확인일 확인 필요'}` : ''}</p>}
                 {!!row?.reasons.length && <p className="todo-warning">{row.reasons.join(' · ')}</p>}
                 <div className="todo-actions">{next && onStartTask && <button className="todo-primary" onClick={() => { void Promise.resolve().then(() => onStartTask(next)).catch((e) => setErr(String(e))) }}>이어서 작업</button>}{!next && <button className="todo-small" onClick={() => openDefault(c)}>사건 작업환경 열기</button>}<button className="todo-small" onClick={() => setTaskCase(c)}>다음 할일 선택·새 할일</button>{onOpenTodos && <button className="todo-small" onClick={() => onOpenTodos(c.id)}>전체 업무 보기</button>}</div>
@@ -911,9 +917,13 @@ function CasesDashboardContent({
           initialTarget={statusReview.target}
           initialPreview={statusReview.preview}
           onClose={() => setStatusReview(null)}
-          onChanged={(changedTarget) => {
+          onChanged={(changedTarget, recurringNotice) => {
             const targetCase = statusReview.c
-            setStatusNotice(`「${[targetCase.caseNumber, targetCase.caseName].filter(Boolean).join(' · ') || '사건'}」 상태를 변경했습니다.`)
+            const extraNotice =
+              recurringNotice && (recurringNotice.stoppedCount > 0 || recurringNotice.transferredCount > 0)
+                ? ` ${recurringNotice.message}`
+                : ''
+            setStatusNotice(`「${[targetCase.caseNumber, targetCase.caseName].filter(Boolean).join(' · ') || '사건'}」 상태를 변경했습니다.${extraNotice}`)
             setStatusReview(null)
             if (changedTarget && ['active', 'closed', 'archived'].includes(changedTarget)) {
               commitCaseStatusAfterReview(targetCase, changedTarget as CaseStatusValue)

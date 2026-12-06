@@ -1,3 +1,5 @@
+import type { TodoFolderLink } from '../shared/todoFolder'
+
 export interface CaseEntry {
   drafts: string
   records?: string
@@ -9,10 +11,37 @@ export interface CaseStore {
   pairings: Record<string, string>
   recent: CaseEntry[]
   jsPairings: Record<string, { drafts: string; records?: string }>
+  todoFolders: Record<string, TodoFolderLink>
 }
 
 export function emptyCaseStore(): CaseStore {
-  return { pairings: {}, recent: [], jsPairings: {} }
+  return { pairings: {}, recent: [], jsPairings: {}, todoFolders: {} }
+}
+
+function normalizeStoredFolderPath(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 4096 || /[\x00-\x1f\x7f]/.test(trimmed)) return undefined
+  if (trimmed.startsWith('ssh://')) {
+    const match = /^ssh:\/\/([^/\\\s?#@:%]+)(\/.*)$/s.exec(trimmed)
+    if (!match) return undefined
+    const cleanRemote = match[2] === '/' ? '/' : match[2].replace(/\/+$/, '')
+    return `ssh://${match[1]}${cleanRemote || '/'}`
+  }
+  const isWindows = /^[a-z]:[\\/]/i.test(trimmed) || /^\\\\[^\\/]+[\\/][^\\/]+(?:[\\/]|$)/.test(trimmed)
+  if (!isWindows && !trimmed.startsWith('/')) return undefined
+  if (isWindows) {
+    if (/^[a-z]:[\\/]+$/i.test(trimmed)) return `${trimmed.slice(0, 2)}\\`
+    return trimmed.replace(/[\\/]+$/, '')
+  }
+  return trimmed === '/' ? '/' : trimmed.replace(/\/+$/, '')
+}
+
+function storedFolderLeafName(path: string): string {
+  const remote = /^ssh:\/\/([^/\\\s?#@:%]+)(\/.*)$/s.exec(path)
+  const raw = remote ? remote[2] : path
+  const trimmed = raw.replace(/[\\/]+$/, '')
+  if (!trimmed) return remote ? remote[1] : path
+  return trimmed.split(/[\\/]/).pop() || trimmed
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -46,6 +75,29 @@ function cleanStore(value: unknown): CaseStore {
   }
   const jsPairings = asRecord(raw.jsPairings)
   if (jsPairings) mergeJsPairings(store, jsPairings)
+  const todoFolders = asRecord(raw.todoFolders)
+  if (todoFolders) {
+    for (const [todoId, value] of Object.entries(todoFolders)) {
+      const cleanId = todoId.trim()
+      if (!cleanId || cleanId.length > 512) continue
+      const item = asRecord(value)
+      const rawPath = asString(item?.path)
+      const normalizedPath = rawPath ? normalizeStoredFolderPath(rawPath) : undefined
+      if (!normalizedPath) continue
+      const rawName = asString(item?.name)?.trim()
+      const name = (rawName || storedFolderLeafName(normalizedPath)).slice(0, 240)
+      const rawRecords = asString(item?.records)
+      const records = rawRecords ? normalizeStoredFolderPath(rawRecords) : undefined
+      const rawUpdatedAt = asString(item?.updatedAt)
+      const updatedAt = rawUpdatedAt && Number.isFinite(Date.parse(rawUpdatedAt)) ? rawUpdatedAt : undefined
+      store.todoFolders[cleanId] = {
+        path: normalizedPath,
+        name,
+        ...(records ? { records } : {}),
+        ...(updatedAt ? { updatedAt } : {})
+      }
+    }
+  }
   return store
 }
 

@@ -56,6 +56,8 @@ function runApp({ root, temp, screenshot }) {
     if (channel === 'sessions:byCase') return {}
     if (channel === 'sessions:byFolder') return []
     if (channel === 'todo:capabilities') return { ok: true, capabilities: {} }
+    if (channel === 'todo:listFolderLinks') return { ok: true, links: {} }
+    if (channel === 'todo:setFolderLink') return { ok: true, links: {} }
     if (channel === 'agent:departments') return { ok: true, teams: [] }
     if (channel.startsWith('workspace:auto')) return { ok: true, snapshots: [] }
     if (channel === 'pty:create' || channel === 'fs:mkdir' || channel === 'agent:moveTranscript') throw Error(`Forbidden smoke-test side effect: ${channel}`)

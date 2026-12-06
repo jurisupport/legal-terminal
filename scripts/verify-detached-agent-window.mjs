@@ -83,6 +83,8 @@ function runApp({ root, temp, closeMode }) {
     if (channel === 'js:hearingSummary') return { ok: true, summary: { todayCount: 0, weekCount: 0 } }
     if (channel === 'todo:list') return { ok: true, todos: [] }
     if (channel === 'todo:capabilities') return { ok: true, capabilities: {} }
+    if (channel === 'todo:listFolderLinks') return { ok: true, links: {} }
+    if (channel === 'todo:setFolderLink') return { ok: true, links: {} }
     if (['fs:list', 'fs:listPdfs', 'sessions:list'].includes(channel)) return []
     if (channel === 'fs:listDocumentDrafts') return { ok: true, entries: [] }
     if (channel === 'fs:readText') return { kind: 'text', text: 'Document focus regression fixture.' }

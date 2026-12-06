@@ -1,6 +1,8 @@
 import type { BoardApi } from '../shared/workBoard'
 import type { SharedUiOperation, SharedUiResult } from '../shared/sharedUiState'
 import type { JsUpcomingHearing, TodoAssigneesParams } from '../main/jurisupport'
+import type { RecurringTasksNotice, TaskRecurrence } from '../shared/todoSummary'
+import type { TodoFolderInput, TodoFolderLink } from '../shared/todoFolder'
 import type { CaseManagementState, CaseManagementPatch } from '../shared/caseManagement'
 import type { RemotionPreviewOptions, RemotionPreviewSelection, RemotionPreviewResult } from '../shared/remotionPreview'
 import type { MediaApi, MediaSelection, MediaViewState } from '../shared/media'
@@ -528,6 +530,7 @@ interface TodoEvidence {
 interface TodoStatusOptions {
   childDispositions?: { id: string; action: 'complete' | 'close' | 'keep'; reason?: string }[]
   version?: number
+  stopRecurrence?: boolean
 }
 interface CaseTaskDisposition {
   id: string
@@ -551,6 +554,7 @@ interface TodoCapabilities {
   statusFields: string[]
   evidenceSuggestions: boolean
   caseClosure: boolean
+  caseEngagement?: boolean
   taskAssignees?: boolean
 }
 interface JsTodo {
@@ -565,6 +569,11 @@ interface JsTodo {
   children?: { id: string; title: string; status: string }[]
   evidence?: TodoEvidence[]
   version?: number
+  recurrence?: TaskRecurrence | null
+  recurrenceSeriesId?: string | null
+  recurrenceOccurrence?: number | null
+  recurrenceSourceTaskId?: string | null
+  nextTask?: JsTodo | null
   id: string
   title: string
   status: string
@@ -596,6 +605,7 @@ interface ListTodosParams {
   sortBy?: 'dueDate' | 'createdAt' | 'updatedAt'
   sortOrder?: 'asc' | 'desc'
   includeClosed?: boolean
+  recurrenceSeriesId?: string
   page?: number
   limit?: number
   search?: string
@@ -606,6 +616,7 @@ interface ListTodosParams {
 
 interface TodoMutationInput extends TodoStatusOptions {
   type?: 'todo' | 'memo'
+  startDate?: string | null
   reviewAt?: string | null
   waitingFor?: string | null
   assigneeId?: string | null
@@ -613,6 +624,7 @@ interface TodoMutationInput extends TodoStatusOptions {
   teamId?: number | null
   parentId?: string | null
   evidence?: TodoEvidence[]
+  recurrence?: TaskRecurrence | null
   title?: string
   status?: string
   priority?: string
@@ -1255,8 +1267,8 @@ const api = {
     getCase: (id: string): Promise<{ ok: boolean; case?: unknown; error?: string }> =>
       ipcRenderer.invoke('js:getCase', id),
     caseClosurePreview: (id: string): Promise<{ ok: boolean; preview?: CaseClosurePreview; error?: string }> => ipcRenderer.invoke('js:caseClosurePreview', id),
-    updateCaseStatus: (id: string, status: string, taskDispositions?: CaseTaskDisposition[], version?: number): Promise<{ ok: boolean; case?: unknown; error?: string }> => ipcRenderer.invoke('js:updateCaseStatus', { id, status, taskDispositions, version }),
-    updateCaseEngagement: (id: string, engagementStatus: string, taskDispositions?: CaseTaskDisposition[], version?: number): Promise<{ ok: boolean; case?: unknown; error?: string }> => ipcRenderer.invoke('js:updateCaseEngagement', { id, engagementStatus, taskDispositions, version })
+    updateCaseStatus: (id: string, status: string, taskDispositions?: CaseTaskDisposition[], version?: number): Promise<{ ok: boolean; case?: unknown; recurringTasksNotice?: RecurringTasksNotice | null; error?: string }> => ipcRenderer.invoke('js:updateCaseStatus', { id, status, taskDispositions, version }),
+    updateCaseEngagement: (id: string, engagementStatus: string, taskDispositions?: CaseTaskDisposition[], version?: number): Promise<{ ok: boolean; case?: unknown; recurringTasksNotice?: RecurringTasksNotice | null; error?: string }> => ipcRenderer.invoke('js:updateCaseEngagement', { id, engagementStatus, taskDispositions, version })
   },
   todo: {
     assignees: (params: TodoAssigneesParams): Promise<{ ok: boolean; assignees?: { id: string; name: string }[]; error?: string }> => ipcRenderer.invoke('todo:assignees', params),
@@ -1271,14 +1283,14 @@ const api = {
     update: (
       id: string,
       patch: TodoMutationInput
-    ): Promise<{ ok: boolean; todo?: JsTodo | null; error?: string }> =>
+    ): Promise<{ ok: boolean; todo?: JsTodo | null; nextTask?: JsTodo | null; error?: string }> =>
       ipcRenderer.invoke('todo:update', { id, patch }),
     complete: (
       id: string,
       progressText?: string,
       context?: TodoTerminalContext,
       options?: TodoStatusOptions
-    ): Promise<{ ok: boolean; todo?: JsTodo | null; error?: string }> =>
+    ): Promise<{ ok: boolean; todo?: JsTodo | null; nextTask?: JsTodo | null; error?: string }> =>
       ipcRenderer.invoke('todo:complete', { id, progressText, context, options }),
     archive: (id: string, options?: TodoStatusOptions): Promise<{ ok: boolean; todo?: JsTodo | null; error?: string }> =>
       ipcRenderer.invoke('todo:archive', { id, options }),
@@ -1292,7 +1304,19 @@ const api = {
       command: string,
       context?: TodoTerminalContext
     ): Promise<TodoTerminalResult> =>
-      ipcRenderer.invoke('todo:applyTerminalCommand', { command, context })
+      ipcRenderer.invoke('todo:applyTerminalCommand', { command, context }),
+    listFolderLinks: (): Promise<{ ok: boolean; links?: Record<string, TodoFolderLink>; error?: string }> =>
+      ipcRenderer.invoke('todo:listFolderLinks'),
+    setFolderLink: (
+      todoId: string,
+      folder: TodoFolderInput | null
+    ): Promise<{ ok: boolean; links?: Record<string, TodoFolderLink>; error?: string }> =>
+      ipcRenderer.invoke('todo:setFolderLink', { todoId, folder }),
+    onFolderLinksChanged: (callback: (links: Record<string, TodoFolderLink>) => void): (() => void) => {
+      const listener = (_e: Electron.IpcRendererEvent, links: Record<string, TodoFolderLink>): void => callback(links)
+      ipcRenderer.on('todo:folderLinksChanged', listener)
+      return () => ipcRenderer.removeListener('todo:folderLinksChanged', listener)
+    }
   },
   ssh: {
     // 원격 디렉터리 목록 (사건 폴더 선택용). 키/agent 인증 시에만 성공.
