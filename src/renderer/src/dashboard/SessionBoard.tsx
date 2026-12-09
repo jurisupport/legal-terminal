@@ -36,6 +36,8 @@ import './SessionBoard.css'
 export interface SessionBoardProps {
   initialView?: SessionBoardView
   liveSessions: LiveSessionSnapshot[]
+  remoteLiveSessions?: LiveSessionSnapshot[]
+  onRemoteLiveSnapshots?: (snapshots: LiveSessionSnapshot[]) => void
   sshProfiles: SshProfile[]
   onClose: () => void
   onFocusSession: (tabId: string) => void
@@ -164,6 +166,18 @@ function loadOverrides(): SessionBoardOverrides {
   } catch {
     return {}
   }
+}
+
+function overridesEqual(a: SessionBoardOverrides, b: SessionBoardOverrides): boolean {
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (const k of keysA) {
+    const va = a[k]
+    const vb = b[k]
+    if (!vb || va.state !== vb.state || va.at !== vb.at) return false
+  }
+  return true
 }
 
 function saveOverrides(next: SessionBoardOverrides): void {
@@ -857,6 +871,8 @@ function NewSessionDialog({
 export default function SessionBoard({
   initialView,
   liveSessions,
+  remoteLiveSessions,
+  onRemoteLiveSnapshots,
   sshProfiles,
   onClose,
   onFocusSession,
@@ -882,9 +898,19 @@ export default function SessionBoard({
   const [workLogDays, setWorkLogDays] = useState<WorkLogDay[]>(() => cachedWorkLogDays ?? [])
   const [caseDirectory, setCaseDirectory] = useState<SessionBoardCaseRef[]>(() => cachedCaseDirectory ?? [])
   const [overrides, setOverrides] = useState<SessionBoardOverrides>(() => loadOverrides())
+  const overridesRef = useRef<SessionBoardOverrides>(overrides)
+  overridesRef.current = overrides
   const [remoteLiveSnapshots, setRemoteLiveSnapshots] = useState<LiveSessionSnapshot[]>(
-    () => cachedRemoteLiveSnapshots ?? []
+    () => (remoteLiveSessions?.length ? remoteLiveSessions : cachedRemoteLiveSnapshots) ?? []
   )
+  const prevRemotePropRef = useRef<LiveSessionSnapshot[] | undefined>(remoteLiveSessions)
+  useEffect(() => {
+    if (remoteLiveSessions === prevRemotePropRef.current) return
+    prevRemotePropRef.current = remoteLiveSessions
+    if (!remoteLiveSessions) return
+    cachedRemoteLiveSnapshots = remoteLiveSessions
+    setRemoteLiveSnapshots(remoteLiveSessions)
+  }, [remoteLiveSessions])
   const [draggingKey, setDraggingKey] = useState<string | null>(null)
   const [dropLane, setDropLane] = useState<SessionBoardLane | null>(null)
   const [refreshing, setRefreshing] = useState(false)
@@ -984,7 +1010,6 @@ export default function SessionBoard({
     const isManualRefresh = refreshNonce !== prevRefreshNonceRef.current
     prevRefreshNonceRef.current = refreshNonce
     const isBackgroundSync = autoSyncNonce > 0 && !isManualRefresh
-    const forceRemote = isManualRefresh || autoSyncNonce > 0
     if (!isBackgroundSync) setRefreshing(true)
     if (!isBackgroundSync && (!cachedWorkLogDays || cachedWindowDays < requiredDays)) {
       api(daysToFetch, { quick: true })
@@ -996,7 +1021,7 @@ export default function SessionBoard({
         })
         .catch(() => {})
     }
-    api(daysToFetch, forceRemote ? { force: true } : undefined)
+    api(daysToFetch, { force: true })
       .then((res) => {
         settled = true
         if (!alive) return
@@ -1027,21 +1052,31 @@ export default function SessionBoard({
           const cleanRemote = sanitizeLiveSnapshotsList(remote.remoteLiveSnapshots)
           cachedRemoteLiveSnapshots = cleanRemote
           setRemoteLiveSnapshots(cleanRemote)
+          onRemoteLiveSnapshots?.(cleanRemote)
         }
-        setOverrides((prev) => {
-          const merged = mergeSessionBoardOverrides(prev, remote.overrides)
-          saveOverrides(merged)
-          if (JSON.stringify(merged) !== JSON.stringify(remote.overrides ?? {})) {
-            void saveBoardState?.({ overrides: merged }).catch(() => {})
-          }
-          return merged
-        })
+        const remoteOverrides = remote.overrides ?? {}
+        const merged = mergeSessionBoardOverrides(overridesRef.current, remoteOverrides)
+        saveOverrides(merged)
+        setOverrides(merged)
+        if (!overridesEqual(merged, remoteOverrides)) {
+          void saveBoardState?.({ overrides: merged })
+            .then((saved) => {
+              if (!alive || !saved?.state) return
+              if (Array.isArray(saved.state.remoteLiveSnapshots)) {
+                const cleanRemote = sanitizeLiveSnapshotsList(saved.state.remoteLiveSnapshots)
+                cachedRemoteLiveSnapshots = cleanRemote
+                setRemoteLiveSnapshots(cleanRemote)
+                onRemoteLiveSnapshots?.(cleanRemote)
+              }
+            })
+            .catch(() => {})
+        }
       })
       .catch(() => {})
     return () => {
       alive = false
     }
-  }, [refreshNonce, autoSyncNonce])
+  }, [refreshNonce, autoSyncNonce, onRemoteLiveSnapshots])
 
   useEffect(() => {
     const listCases = window.lt?.js?.listCases
@@ -1104,38 +1139,38 @@ export default function SessionBoard({
 
   const setItemState = (item: SessionBoardItem, targetState: 'done' | 'review'): void => {
     const stamp = Math.max(Date.now(), item.lastTs)
-    setOverrides((prev) => {
-      const next: SessionBoardOverrides = {
-        ...prev,
-        [item.overrideKey]: { state: targetState, at: stamp }
-      }
-      if (item.sessionId) {
-        next[`sid:${item.sessionId}`] = { state: targetState, at: stamp }
-      }
-      if (item.tabId) {
-        next[`tab:${item.tabId}`] = { state: targetState, at: stamp }
-      }
-      saveOverrides(next)
-      void window.lt?.sessions
-        ?.saveBoardState?.({ overrides: next })
-        .then((res) => {
-          if (!res?.state) return
-          if (Array.isArray(res.state.remoteLiveSnapshots)) {
-            const cleanRemote = sanitizeLiveSnapshotsList(res.state.remoteLiveSnapshots)
-            cachedRemoteLiveSnapshots = cleanRemote
-            setRemoteLiveSnapshots(cleanRemote)
-          }
-          if (res.state.overrides) {
-            setOverrides((cur) => {
-              const merged = mergeSessionBoardOverrides(cur, res.state.overrides)
-              saveOverrides(merged)
-              return merged
-            })
-          }
-        })
-        .catch(() => {})
-      return next
-    })
+    const next: SessionBoardOverrides = {
+      ...overridesRef.current,
+      [item.overrideKey]: { state: targetState, at: stamp }
+    }
+    if (item.sessionId) {
+      next[`sid:${item.sessionId}`] = { state: targetState, at: stamp }
+    }
+    if (item.tabId) {
+      next[`tab:${item.tabId}`] = { state: targetState, at: stamp }
+    }
+    overridesRef.current = next
+    setOverrides(next)
+    saveOverrides(next)
+    void window.lt?.sessions
+      ?.saveBoardState?.({ overrides: next })
+      .then((res) => {
+        if (!res?.state) return
+        if (Array.isArray(res.state.remoteLiveSnapshots)) {
+          const cleanRemote = sanitizeLiveSnapshotsList(res.state.remoteLiveSnapshots)
+          cachedRemoteLiveSnapshots = cleanRemote
+          setRemoteLiveSnapshots(cleanRemote)
+          onRemoteLiveSnapshots?.(cleanRemote)
+        }
+        if (res.state.overrides) {
+          setOverrides((cur) => {
+            const merged = mergeSessionBoardOverrides(cur, res.state.overrides)
+            saveOverrides(merged)
+            return merged
+          })
+        }
+      })
+      .catch(() => {})
   }
 
   const handlePrimaryAction = (item: SessionBoardItem): void => {

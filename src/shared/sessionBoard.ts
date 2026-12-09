@@ -449,6 +449,8 @@ export function extractOtherDeviceLiveSnapshots(
     if (bucketUpdatedAt > 0 && now - bucketUpdatedAt > REMOTE_LIVE_BUCKET_TTL_MS) return
     for (const snap of sanitizeLiveSnapshotsList(list)) {
       if (snap.deviceId && localDeviceId && snap.deviceId === localDeviceId) continue
+      // Snapshots on a remote host that already carry a profileId belong to a third SSH host, not this host.
+      if (opts.profileId && snap.profileId) continue
       const effectiveUpdatedAt = Math.max(snap.updatedAt ?? 0, bucketUpdatedAt || 0) || undefined
       const workingStale =
         snap.status === 'working' &&
@@ -615,14 +617,15 @@ export function buildSessionBoardItems(
     const overrideKey = resolvedSessionId
       ? `session:${live.profileId || matchedLog?.profileId || 'local'}:${resolvedSessionId}`
       : `tab:${live.tabId}`
-    const lastTs = Math.max(live.updatedAt ?? 0, matchedLog?.lastTs ?? 0, live.createdAt ?? 0) || now
+    const activityTs = Math.max(live.updatedAt ?? 0, matchedLog?.lastTs ?? 0, live.createdAt ?? 0)
     const override = resolveOverride(overrides, [
       overrideKey,
       resolvedSessionId ? `sid:${resolvedSessionId}` : undefined,
       resolvedSessionId ? `session:local:${resolvedSessionId}` : undefined,
       `tab:${live.tabId}`
     ])
-    const classified = classifyLiveSession(live, lastTs, override)
+    const lastTs = activityTs || live.syncedAt || override?.at || now
+    const classified = classifyLiveSession(live, activityTs, override)
     const displayTitle =
       live.sessionTitle?.trim() ||
       matchedLog?.title?.trim() ||

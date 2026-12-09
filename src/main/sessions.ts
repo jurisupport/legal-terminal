@@ -2,12 +2,13 @@ import { app } from 'electron'
 import { randomUUID } from 'crypto'
 import { homedir, hostname } from 'os'
 import { dirname, join } from 'path'
-import { mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'fs/promises'
+import { mkdir, open, readFile, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from 'fs/promises'
 import { execFile, spawn } from 'child_process'
 import type { SshProfile } from './settings'
 import { buildSshArgs, execPooledSsh } from './sshOptions'
 import {
   extractOtherDeviceLiveSnapshots,
+  mergeSessionBoardOverrides,
   sanitizeLiveSnapshotsList,
   type DeviceLiveSnapshotsBucket,
   type LiveSessionSnapshot
@@ -527,7 +528,7 @@ const MAX_REMOTE_INDEX_OUTPUT_BYTES = 8 * 1024 * 1024
 // updatedAt이 새로운 쪽 기본 + 빈 필드는 옛 항목에서 채움, 정렬·개수 제한 포함.
 function remoteIndexMergeCommand(): string {
   const py = `
-import json, os, sys
+import json, os, sys, time
 path = os.path.expanduser("~/.claude/legal-terminal-sessions.json")
 REQUIRED = ("key", "sourceKey", "sessionId", "cwd", "updatedAt", "searchText")
 def valid(entry):
@@ -546,32 +547,56 @@ except Exception:
     incoming = []
 if not isinstance(incoming, list):
     incoming = []
-by = {e["key"]: e for e in load()}
-for e in incoming:
-    if not valid(e):
-        continue
-    old = by.get(e["key"])
-    if old is None:
-        by[e["key"]] = e
-        continue
-    newer, older = (e, old) if e["updatedAt"] >= old["updatedAt"] else (old, e)
-    merged = dict(newer)
-    for k, v in older.items():
-        cur = merged.get(k)
-        if (cur is None or cur == "") and v is not None:
-            merged[k] = v
-    origin = next((v for v in (older.get("originDevice"), newer.get("originDevice")) if v in ("android", "desktop")), None)
-    if origin:
-        merged["originDevice"] = origin
-    else:
-        merged.pop("originDevice", None)
-    by[e["key"]] = merged
-entries = sorted(by.values(), key=lambda x: x["updatedAt"], reverse=True)[:${MAX_SESSION_INDEX_ENTRIES}]
-tmp = path + "." + str(os.getpid()) + ".tmp"
-with open(tmp, "w", encoding="utf-8") as fh:
-    json.dump({"version": ${SESSION_INDEX_VERSION}, "entries": entries}, fh, ensure_ascii=False)
-os.replace(tmp, path)
-sys.stdout.write(json.dumps(entries, ensure_ascii=False))
+os.makedirs(os.path.dirname(path), exist_ok=True)
+lock = path + ".lock"
+locked = False
+for _ in range(120):
+    try:
+        os.mkdir(lock)
+        locked = True
+        break
+    except FileExistsError:
+        try:
+            if time.time() - os.stat(lock).st_mtime > 120:
+                os.rmdir(lock)
+                continue
+        except OSError:
+            pass
+        time.sleep(0.05)
+if not locked:
+    sys.exit(1)
+try:
+    by = {e["key"]: e for e in load()}
+    for e in incoming:
+        if not valid(e):
+            continue
+        old = by.get(e["key"])
+        if old is None:
+            by[e["key"]] = e
+            continue
+        newer, older = (e, old) if e["updatedAt"] >= old["updatedAt"] else (old, e)
+        merged = dict(newer)
+        for k, v in older.items():
+            cur = merged.get(k)
+            if (cur is None or cur == "") and v is not None:
+                merged[k] = v
+        origin = next((v for v in (older.get("originDevice"), newer.get("originDevice")) if v in ("android", "desktop")), None)
+        if origin:
+            merged["originDevice"] = origin
+        else:
+            merged.pop("originDevice", None)
+        by[e["key"]] = merged
+    entries = sorted(by.values(), key=lambda x: x["updatedAt"], reverse=True)[:${MAX_SESSION_INDEX_ENTRIES}]
+    tmp = path + "." + str(os.getpid()) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"version": ${SESSION_INDEX_VERSION}, "entries": entries}, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+    sys.stdout.write(json.dumps(entries, ensure_ascii=False))
+finally:
+    try:
+        os.rmdir(lock)
+    except OSError:
+        pass
 `.trim()
   return [
     'mkdir -p "$HOME/.claude" 2>/dev/null',
@@ -584,7 +609,7 @@ sys.stdout.write(json.dumps(entries, ensure_ascii=False))
 // updatedAt이 새로운 쪽이 이기고, records는 drafts가 같을 때만 옛 항목에서 보충.
 function remoteCaseMergeCommand(): string {
   const py = `
-import json, os, sys
+import json, os, sys, time
 path = os.path.expanduser("~/.claude/legal-terminal-cases.json")
 REQUIRED = ("key", "drafts", "updatedAt")
 def valid(entry):
@@ -606,25 +631,49 @@ except Exception:
     incoming = []
 if not isinstance(incoming, list):
     incoming = []
-by = {e["key"]: e for e in load()}
-for e in incoming:
-    if not valid(e):
-        continue
-    old = by.get(e["key"])
-    if old is None:
-        by[e["key"]] = e
-        continue
-    newer, older = (e, old) if e["updatedAt"] >= old["updatedAt"] else (old, e)
-    merged = dict(newer)
-    if not merged.get("records") and older.get("records") and older.get("drafts") == merged.get("drafts"):
-        merged["records"] = older["records"]
-    by[e["key"]] = merged
-entries = sorted(by.values(), key=lambda x: x["updatedAt"], reverse=True)[:${MAX_CASE_PAIRING_ENTRIES}]
-tmp = path + "." + str(os.getpid()) + ".tmp"
-with open(tmp, "w", encoding="utf-8") as fh:
-    json.dump({"version": ${CASE_PAIRING_FILE_VERSION}, "entries": entries}, fh, ensure_ascii=False)
-os.replace(tmp, path)
-sys.stdout.write(json.dumps(entries, ensure_ascii=False))
+os.makedirs(os.path.dirname(path), exist_ok=True)
+lock = path + ".lock"
+locked = False
+for _ in range(120):
+    try:
+        os.mkdir(lock)
+        locked = True
+        break
+    except FileExistsError:
+        try:
+            if time.time() - os.stat(lock).st_mtime > 120:
+                os.rmdir(lock)
+                continue
+        except OSError:
+            pass
+        time.sleep(0.05)
+if not locked:
+    sys.exit(1)
+try:
+    by = {e["key"]: e for e in load()}
+    for e in incoming:
+        if not valid(e):
+            continue
+        old = by.get(e["key"])
+        if old is None:
+            by[e["key"]] = e
+            continue
+        newer, older = (e, old) if e["updatedAt"] >= old["updatedAt"] else (old, e)
+        merged = dict(newer)
+        if not merged.get("records") and older.get("records") and older.get("drafts") == merged.get("drafts"):
+            merged["records"] = older["records"]
+        by[e["key"]] = merged
+    entries = sorted(by.values(), key=lambda x: x["updatedAt"], reverse=True)[:${MAX_CASE_PAIRING_ENTRIES}]
+    tmp = path + "." + str(os.getpid()) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"version": ${CASE_PAIRING_FILE_VERSION}, "entries": entries}, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+    sys.stdout.write(json.dumps(entries, ensure_ascii=False))
+finally:
+    try:
+        os.rmdir(lock)
+    except OSError:
+        pass
 `.trim()
   return [
     'mkdir -p "$HOME/.claude" 2>/dev/null',
@@ -2033,8 +2082,9 @@ async function collectWorkLogScans(days: number, waitRemote: boolean, force = fa
     scanLocalWorkLog(days)
   ])
   const scans: WorkLogScanSource[] = [{ sourceKey: 'local', sessions: local }]
+  const hosts = dedupeSshProfilesByHost(settings.sshProfiles ?? [])
   const remotes = await Promise.all(
-    (settings.sshProfiles ?? []).map(async (p) => {
+    hosts.map(async ({ profile: p }) => {
       // 트랜스크립트 스캔과 병렬로 원격 인덱스도 동기화 — 제목·요약·사건 연결이 함께 온다.
       const sessions = waitRemote
         ? await Promise.all([
@@ -2284,7 +2334,34 @@ function mergeBoardOverridesMap(
   a: Record<string, { state: 'done' | 'review'; at: number }>,
   b: Record<string, { state: 'done' | 'review'; at: number }>
 ): Record<string, { state: 'done' | 'review'; at: number }> {
-  return sanitizeBoardOverrides({ ...a, ...b })
+  return mergeSessionBoardOverrides(a, b)
+}
+
+async function withSharedFileLock<T>(file: string, fn: () => Promise<T>): Promise<T> {
+  const lock = `${file}.lock`
+  await mkdir(dirname(file), { recursive: true })
+  let acquired = false
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    try {
+      await mkdir(lock)
+      acquired = true
+      break
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      const info = await stat(lock).catch(() => undefined)
+      if (info && Date.now() - info.mtimeMs > 120_000) {
+        await rmdir(lock).catch(() => {})
+        continue
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+  }
+  if (!acquired) throw new Error('공유 상태 파일 잠금을 얻지 못했습니다.')
+  try {
+    return await fn()
+  } finally {
+    await rmdir(lock).catch(() => {})
+  }
 }
 
 function sanitizeDeviceBuckets(raw: unknown, now = Date.now()): Record<string, DeviceLiveSnapshotsBucket> {
@@ -2398,62 +2475,78 @@ function remoteBoardMergeCommand(): string {
     'import json, os, sys, time',
     "incoming = json.loads(sys.stdin.read() or '{}')",
     "path = os.path.expanduser('~/.claude/legal-terminal-board-state.json')",
-    "cur = {'version': 1, 'updatedAt': 0, 'overrides': {}}",
-    'try:',
-    "    with open(path, encoding='utf-8') as fh:",
-    '        loaded = json.load(fh)',
-    '        if isinstance(loaded, dict): cur = loaded',
-    'except Exception: pass',
-    'now_ms = int(time.time() * 1000)',
-    'merged = {}',
-    'def put(k, v):',
-    '    prev = merged.get(k)',
-    "    if not prev or v['at'] >= prev['at']: merged[k] = v",
-    "for src in (cur.get('overrides'), incoming.get('overrides')):",
-    '    if not isinstance(src, dict): continue',
-    '    for k, v in src.items():',
-    '        if not isinstance(k, str) or not k or not isinstance(v, dict): continue',
-    "        st = v.get('state'); at = v.get('at')",
-    "        if st not in ('done', 'review') or not isinstance(at, (int, float)): continue",
-    "        entry = {'state': st, 'at': int(at)}",
-    '        put(k, entry)',
-    "        if k.startswith('session:') and k.rfind(':') > 8: put('sid:' + k[k.rfind(':')+1:], entry)",
-    "top = dict(sorted(merged.items(), key=lambda kv: kv[1]['at'], reverse=True)[:600])",
-    "cur['version'] = 1",
-    "cur['updatedAt'] = now_ms",
-    "cur['overrides'] = top",
-    "dev_id = incoming.get('deviceId') if isinstance(incoming.get('deviceId'), str) and incoming.get('deviceId') else 'legacy'",
-    "buckets = cur.get('liveSnapshotsByDevice') if isinstance(cur.get('liveSnapshotsByDevice'), dict) else {}",
-    "if not buckets and isinstance(cur.get('liveSnapshots'), list) and cur.get('liveSnapshots'):",
-    "    prev_at = int(cur.get('updatedAt') or now_ms)",
-    "    if now_ms - prev_at <= 86400000: buckets['legacy'] = {'updatedAt': prev_at, 'snapshots': cur['liveSnapshots'][:300]}",
-    'clean_buckets = {}',
-    'for dk, bv in buckets.items():',
-    '    if not isinstance(dk, str) or not dk or not isinstance(bv, dict): continue',
-    "    bat = bv.get('updatedAt'); bsnaps = bv.get('snapshots')",
-    '    if not isinstance(bat, (int, float)) or not isinstance(bsnaps, list): continue',
-    '    if now_ms - int(bat) > 86400000: continue',
-    "    clean_buckets[dk] = {'updatedAt': int(bat), 'snapshots': bsnaps[:300]}",
-    "if isinstance(incoming.get('liveSnapshots'), list):",
-    "    clean_buckets[dev_id] = {'updatedAt': now_ms, 'snapshots': incoming['liveSnapshots'][:300]}",
-    "sorted_buckets = dict(sorted(clean_buckets.items(), key=lambda kv: kv[1]['updatedAt'], reverse=True)[:16])",
-    "cur['liveSnapshotsByDevice'] = sorted_buckets",
-    'combined = []; seen = set()',
-    'for bv in sorted_buckets.values():',
-    "    for s in bv['snapshots']:",
-    '        if not isinstance(s, dict): continue',
-    "        sid = s.get('sessionId'); tid = s.get('tabId')",
-    "        k = ('sid:' + str(sid)) if isinstance(sid, str) and sid else ('tab:' + str(s.get('deviceId') or '') + ':' + str(tid or ''))",
-    '        if k in seen: continue',
-    '        seen.add(k); combined.append(s)',
-    '        if len(combined) >= 300: break',
-    '    if len(combined) >= 300: break',
-    "cur['liveSnapshots'] = combined",
     'os.makedirs(os.path.dirname(path), exist_ok=True)',
-    "tmp = path + '.' + str(os.getpid()) + '.tmp'",
-    "with open(tmp, 'w', encoding='utf-8') as fh: json.dump(cur, fh, ensure_ascii=False)",
-    'os.replace(tmp, path)',
-    "print(json.dumps({'overrides': top, 'updatedAt': now_ms, 'liveSnapshotsByDevice': sorted_buckets}, ensure_ascii=False))"
+    "lock = path + '.lock'",
+    'locked = False',
+    'for _ in range(120):',
+    '    try:',
+    '        os.mkdir(lock); locked = True; break',
+    '    except FileExistsError:',
+    '        try:',
+    '            if time.time() - os.stat(lock).st_mtime > 120:',
+    '                os.rmdir(lock); continue',
+    '        except OSError: pass',
+    '        time.sleep(0.05)',
+    'if not locked: sys.exit(1)',
+    'try:',
+    "    cur = {'version': 1, 'updatedAt': 0, 'overrides': {}}",
+    '    try:',
+    "        with open(path, encoding='utf-8') as fh:",
+    '            loaded = json.load(fh)',
+    '            if isinstance(loaded, dict): cur = loaded',
+    '    except Exception: pass',
+    '    now_ms = int(time.time() * 1000)',
+    '    merged = {}',
+    '    def put(k, v):',
+    '        prev = merged.get(k)',
+    "        if not prev or v['at'] >= prev['at']: merged[k] = v",
+    "    for src in (cur.get('overrides'), incoming.get('overrides')):",
+    '        if not isinstance(src, dict): continue',
+    '        for k, v in src.items():',
+    '            if not isinstance(k, str) or not k or not isinstance(v, dict): continue',
+    "            st = v.get('state'); at = v.get('at')",
+    "            if st not in ('done', 'review') or not isinstance(at, (int, float)): continue",
+    "            entry = {'state': st, 'at': int(at)}",
+    '            put(k, entry)',
+    "            if k.startswith('session:') and k.rfind(':') > 8: put('sid:' + k[k.rfind(':')+1:], entry)",
+    "    top = dict(sorted(merged.items(), key=lambda kv: kv[1]['at'], reverse=True)[:600])",
+    "    cur['version'] = 1",
+    "    cur['updatedAt'] = now_ms",
+    "    cur['overrides'] = top",
+    "    dev_id = incoming.get('deviceId') if isinstance(incoming.get('deviceId'), str) and incoming.get('deviceId') else 'legacy'",
+    "    buckets = cur.get('liveSnapshotsByDevice') if isinstance(cur.get('liveSnapshotsByDevice'), dict) else {}",
+    "    if not buckets and isinstance(cur.get('liveSnapshots'), list) and cur.get('liveSnapshots'):",
+    "        prev_at = int(cur.get('updatedAt') or now_ms)",
+    "        if now_ms - prev_at <= 86400000: buckets['legacy'] = {'updatedAt': prev_at, 'snapshots': cur['liveSnapshots'][:300]}",
+    '    clean_buckets = {}',
+    '    for dk, bv in buckets.items():',
+    '        if not isinstance(dk, str) or not dk or not isinstance(bv, dict): continue',
+    "        bat = bv.get('updatedAt'); bsnaps = bv.get('snapshots')",
+    '        if not isinstance(bat, (int, float)) or not isinstance(bsnaps, list): continue',
+    '        if now_ms - int(bat) > 86400000: continue',
+    "        clean_buckets[dk] = {'updatedAt': int(bat), 'snapshots': bsnaps[:300]}",
+    "    if isinstance(incoming.get('liveSnapshots'), list):",
+    "        clean_buckets[dev_id] = {'updatedAt': now_ms, 'snapshots': incoming['liveSnapshots'][:300]}",
+    "    sorted_buckets = dict(sorted(clean_buckets.items(), key=lambda kv: kv[1]['updatedAt'], reverse=True)[:16])",
+    "    cur['liveSnapshotsByDevice'] = sorted_buckets",
+    '    combined = []; seen = set()',
+    '    for bv in sorted_buckets.values():',
+    "        for s in bv['snapshots']:",
+    '            if not isinstance(s, dict): continue',
+    "            sid = s.get('sessionId'); tid = s.get('tabId')",
+    "            k = ('sid:' + str(sid)) if isinstance(sid, str) and sid else ('tab:' + str(s.get('deviceId') or '') + ':' + str(tid or ''))",
+    '            if k in seen: continue',
+    '            seen.add(k); combined.append(s)',
+    '            if len(combined) >= 300: break',
+    '        if len(combined) >= 300: break',
+    "    cur['liveSnapshots'] = combined",
+    "    tmp = path + '.' + str(os.getpid()) + '.tmp'",
+    "    with open(tmp, 'w', encoding='utf-8') as fh: json.dump(cur, fh, ensure_ascii=False)",
+    '    os.replace(tmp, path)',
+    "    print(json.dumps({'overrides': top, 'updatedAt': now_ms, 'liveSnapshotsByDevice': sorted_buckets}, ensure_ascii=False))",
+    'finally:',
+    '    try: os.rmdir(lock)',
+    '    except OSError: pass'
   ].join('\n')
   return [
     'mkdir -p "$HOME/.claude" 2>/dev/null',
@@ -2624,68 +2717,84 @@ function remoteActivityMergeCommand(): string {
     'import json, os, sys, time',
     "incoming = json.loads(sys.stdin.read() or '{}')",
     "path = os.path.expanduser('~/.claude/legal-terminal-activity-state.json')",
-    "cur = {'version': 1, 'updatedAt': 0, 'sidebarActivity': {'cases': {}, 'tasks': {}}}",
-    'try:',
-    "    with open(path, encoding='utf-8') as fh:",
-    '        loaded = json.load(fh)',
-    '        if isinstance(loaded, dict): cur = loaded',
-    'except Exception: pass',
-    'def merge_map(base, inc):',
-    '    out = {}',
-    '    for src in (base, inc):',
-    '        if not isinstance(src, dict): continue',
-    '        for k, v in src.items():',
-    '            if not isinstance(k, str) or not k or not isinstance(v, dict): continue',
-    "            u = v.get('updatedAt'); p = v.get('lastPromptAt')",
-    '            u = int(u) if isinstance(u, (int, float)) and u > 0 else 0',
-    '            p = int(p) if isinstance(p, (int, float)) and p > 0 else 0',
-    '            if not u and not p: continue',
-    '            prev = out.get(k) or {}',
-    "            nu = max(prev.get('updatedAt', 0), u)",
-    "            np = max(prev.get('lastPromptAt', 0), p)",
-    '            rec = {}',
-    "            if nu: rec['updatedAt'] = nu",
-    "            if np: rec['lastPromptAt'] = np",
-    '            out[k] = rec',
-    "    items = sorted(out.items(), key=lambda kv: max(kv[1].get('updatedAt', 0), kv[1].get('lastPromptAt', 0)), reverse=True)[:400]",
-    '    return dict(items)',
-    'def visit_key(v):',
-    "    sc = v.get('portableScope') or v.get('scope') or ''",
-    "    t = v.get('task') if isinstance(v.get('task'), dict) else {}",
-    "    tid = t.get('sessionId') or t.get('id') or ''",
-    '    return (str(sc), str(tid))',
-    'def valid_visit(v):',
-    '    if not isinstance(v, dict): return False',
-    "    t = v.get('task')",
-    "    return isinstance(v.get('scope'), str) and bool(v.get('scope')) and isinstance(v.get('openedAt'), (int, float)) and isinstance(t, dict) and isinstance(t.get('id'), str) and isinstance(t.get('title'), str)",
-    "cur_sa = cur.get('sidebarActivity') if isinstance(cur.get('sidebarActivity'), dict) else {}",
-    "inc_sa = incoming.get('sidebarActivity') if isinstance(incoming.get('sidebarActivity'), dict) else {}",
-    "cases = merge_map(cur_sa.get('cases'), inc_sa.get('cases'))",
-    "tasks = merge_map(cur_sa.get('tasks'), inc_sa.get('tasks'))",
-    'visits = [v for v in (cur.get("sessionVisits") if isinstance(cur.get("sessionVisits"), list) else []) if valid_visit(v)]',
-    'for iv in (incoming.get("sessionVisits") if isinstance(incoming.get("sessionVisits"), list) else []):',
-    '    if not valid_visit(iv): continue',
-    '    ik = visit_key(iv)',
-    '    matched = -1',
-    '    for idx, ev in enumerate(visits):',
-    '        if visit_key(ev) == ik: matched = idx; break',
-    '    if matched == -1: visits.append(iv)',
-    "    elif not visits[matched].get('hidden') and not iv.get('hidden') and iv['openedAt'] > visits[matched]['openedAt']:",
-    '        keep_scope = visits[matched]["scope"] if visits[matched]["scope"].startswith("{") else iv["scope"]',
-    '        nv = dict(iv); nv["scope"] = keep_scope',
-    '        visits[matched] = nv',
-    "visible = sorted([v for v in visits if not v.get('hidden')], key=lambda x: x['openedAt'], reverse=True)[:80]",
-    "hidden = [v for v in visits if v.get('hidden')][:80]",
-    'merged_visits = visible + hidden',
-    "cur['version'] = 1",
-    "cur['updatedAt'] = int(time.time() * 1000)",
-    "cur['sidebarActivity'] = {'cases': cases, 'tasks': tasks}",
-    "cur['sessionVisits'] = merged_visits",
     'os.makedirs(os.path.dirname(path), exist_ok=True)',
-    "tmp = path + '.' + str(os.getpid()) + '.tmp'",
-    "with open(tmp, 'w', encoding='utf-8') as fh: json.dump(cur, fh, ensure_ascii=False)",
-    'os.replace(tmp, path)',
-    "print(json.dumps({'sidebarActivity': cur['sidebarActivity'], 'sessionVisits': merged_visits}, ensure_ascii=False))"
+    "lock = path + '.lock'",
+    'locked = False',
+    'for _ in range(120):',
+    '    try:',
+    '        os.mkdir(lock); locked = True; break',
+    '    except FileExistsError:',
+    '        try:',
+    '            if time.time() - os.stat(lock).st_mtime > 120:',
+    '                os.rmdir(lock); continue',
+    '        except OSError: pass',
+    '        time.sleep(0.05)',
+    'if not locked: sys.exit(1)',
+    'try:',
+    "    cur = {'version': 1, 'updatedAt': 0, 'sidebarActivity': {'cases': {}, 'tasks': {}}}",
+    '    try:',
+    "        with open(path, encoding='utf-8') as fh:",
+    '            loaded = json.load(fh)',
+    '            if isinstance(loaded, dict): cur = loaded',
+    '    except Exception: pass',
+    '    def merge_map(base, inc):',
+    '        out = {}',
+    '        for src in (base, inc):',
+    '            if not isinstance(src, dict): continue',
+    '            for k, v in src.items():',
+    '                if not isinstance(k, str) or not k or not isinstance(v, dict): continue',
+    "                u = v.get('updatedAt'); p = v.get('lastPromptAt')",
+    '                u = int(u) if isinstance(u, (int, float)) and u > 0 else 0',
+    '                p = int(p) if isinstance(p, (int, float)) and p > 0 else 0',
+    '                if not u and not p: continue',
+    '                prev = out.get(k) or {}',
+    "                nu = max(prev.get('updatedAt', 0), u)",
+    "                np = max(prev.get('lastPromptAt', 0), p)",
+    '                rec = {}',
+    "                if nu: rec['updatedAt'] = nu",
+    "                if np: rec['lastPromptAt'] = np",
+    '                out[k] = rec',
+    "        items = sorted(out.items(), key=lambda kv: max(kv[1].get('updatedAt', 0), kv[1].get('lastPromptAt', 0)), reverse=True)[:400]",
+    '        return dict(items)',
+    '    def visit_key(v):',
+    "        sc = v.get('portableScope') or v.get('scope') or ''",
+    "        t = v.get('task') if isinstance(v.get('task'), dict) else {}",
+    "        tid = t.get('sessionId') or t.get('id') or ''",
+    '        return (str(sc), str(tid))',
+    '    def valid_visit(v):',
+    '        if not isinstance(v, dict): return False',
+    "        t = v.get('task')",
+    "        return isinstance(v.get('scope'), str) and bool(v.get('scope')) and isinstance(v.get('openedAt'), (int, float)) and isinstance(t, dict) and isinstance(t.get('id'), str) and isinstance(t.get('title'), str)",
+    "    cur_sa = cur.get('sidebarActivity') if isinstance(cur.get('sidebarActivity'), dict) else {}",
+    "    inc_sa = incoming.get('sidebarActivity') if isinstance(incoming.get('sidebarActivity'), dict) else {}",
+    "    cases = merge_map(cur_sa.get('cases'), inc_sa.get('cases'))",
+    "    tasks = merge_map(cur_sa.get('tasks'), inc_sa.get('tasks'))",
+    '    visits = [v for v in (cur.get("sessionVisits") if isinstance(cur.get("sessionVisits"), list) else []) if valid_visit(v)]',
+    '    for iv in (incoming.get("sessionVisits") if isinstance(incoming.get("sessionVisits"), list) else []):',
+    '        if not valid_visit(iv): continue',
+    '        ik = visit_key(iv)',
+    '        matched = -1',
+    '        for idx, ev in enumerate(visits):',
+    '            if visit_key(ev) == ik: matched = idx; break',
+    '        if matched == -1: visits.append(iv)',
+    "        elif not visits[matched].get('hidden') and not iv.get('hidden') and iv['openedAt'] > visits[matched]['openedAt']:",
+    '            keep_scope = visits[matched]["scope"] if visits[matched]["scope"].startswith("{") else iv["scope"]',
+    '            nv = dict(iv); nv["scope"] = keep_scope',
+    '            visits[matched] = nv',
+    "    visible = sorted([v for v in visits if not v.get('hidden')], key=lambda x: x['openedAt'], reverse=True)[:80]",
+    "    hidden = [v for v in visits if v.get('hidden')][:80]",
+    '    merged_visits = visible + hidden',
+    "    cur['version'] = 1",
+    "    cur['updatedAt'] = int(time.time() * 1000)",
+    "    cur['sidebarActivity'] = {'cases': cases, 'tasks': tasks}",
+    "    cur['sessionVisits'] = merged_visits",
+    "    tmp = path + '.' + str(os.getpid()) + '.tmp'",
+    "    with open(tmp, 'w', encoding='utf-8') as fh: json.dump(cur, fh, ensure_ascii=False)",
+    '    os.replace(tmp, path)',
+    "    print(json.dumps({'sidebarActivity': cur['sidebarActivity'], 'sessionVisits': merged_visits}, ensure_ascii=False))",
+    'finally:',
+    '    try: os.rmdir(lock)',
+    '    except OSError: pass'
   ].join('\n')
   return [
     'mkdir -p "$HOME/.claude" 2>/dev/null',
@@ -2763,32 +2872,41 @@ export function saveTaskActivityState(patch: {
   boardUi?: PersistedActivityState['boardUi']
 }): Promise<{ ok: boolean; state: PersistedActivityState }> {
   const run = async (): Promise<{ ok: boolean; state: PersistedActivityState }> => {
-    const [current, settings] = await Promise.all([
-      readLocalActivityState(),
-      getSettings().catch(() => ({}) as { sshProfiles?: SshProfile[] })
-    ])
-    let nextCases = mergePortableActivityMap(
-      current.sidebarActivity.cases,
-      sanitizePortableActivityMap(patch?.sidebarActivity?.cases)
-    )
-    let nextTasks = mergePortableActivityMap(
-      current.sidebarActivity.tasks,
-      sanitizePortableActivityMap(patch?.sidebarActivity?.tasks)
-    )
-    let nextVisits: PortableSessionVisit[] = Array.isArray(patch?.sessionVisits)
-      ? sanitizePortableSessionVisits(patch.sessionVisits, 80)
-      : sanitizePortableSessionVisits(current.sessionVisits, 80)
+    const file = sharedActivityStatePath()
+    const settings = await getSettings().catch(() => ({}) as { sshProfiles?: SshProfile[] })
+    let nextCases: Record<string, PersistedActivityTimestamps> = {}
+    let nextTasks: Record<string, PersistedActivityTimestamps> = {}
+    let nextVisits: PortableSessionVisit[] = []
     let next: PersistedActivityState = {
       version: 1,
       updatedAt: Date.now(),
-      sidebarActivity: { cases: nextCases, tasks: nextTasks },
-      sessionVisits: nextVisits.length || Array.isArray(patch?.sessionVisits) ? nextVisits : current.sessionVisits,
-      boardUi: patch && 'boardUi' in patch ? sanitizeBoardUiState(patch.boardUi) : current.boardUi
+      sidebarActivity: { cases: {}, tasks: {} }
     }
     let localOk = false
     try {
-      await writeAtomicJson(sharedActivityStatePath(), next)
-      localOk = true
+      await withSharedFileLock(file, async () => {
+        const current = await readLocalActivityState()
+        nextCases = mergePortableActivityMap(
+          current.sidebarActivity.cases,
+          sanitizePortableActivityMap(patch?.sidebarActivity?.cases)
+        )
+        nextTasks = mergePortableActivityMap(
+          current.sidebarActivity.tasks,
+          sanitizePortableActivityMap(patch?.sidebarActivity?.tasks)
+        )
+        nextVisits = Array.isArray(patch?.sessionVisits)
+          ? sanitizePortableSessionVisits(patch.sessionVisits, 80)
+          : sanitizePortableSessionVisits(current.sessionVisits, 80)
+        next = {
+          version: 1,
+          updatedAt: Date.now(),
+          sidebarActivity: { cases: nextCases, tasks: nextTasks },
+          sessionVisits: nextVisits.length || Array.isArray(patch?.sessionVisits) ? nextVisits : current.sessionVisits,
+          boardUi: patch && 'boardUi' in patch ? sanitizeBoardUiState(patch.boardUi) : current.boardUi
+        }
+        await writeAtomicJson(file, next)
+        localOk = true
+      })
     } catch {
       localOk = false
     }
@@ -2816,16 +2934,26 @@ export function saveTaskActivityState(patch: {
         }
       }
       if (JSON.stringify([nextCases, nextTasks, nextVisits]) !== beforeJson) {
-        next = {
-          version: 1,
-          updatedAt: Date.now(),
-          sidebarActivity: { cases: nextCases, tasks: nextTasks },
-          sessionVisits: nextVisits,
-          boardUi: next.boardUi
-        }
         try {
-          await writeAtomicJson(sharedActivityStatePath(), next)
-          localOk = true
+          await withSharedFileLock(file, async () => {
+            const latest = await readLocalActivityState()
+            nextCases = mergePortableActivityMap(latest.sidebarActivity.cases, nextCases)
+            nextTasks = mergePortableActivityMap(latest.sidebarActivity.tasks, nextTasks)
+            nextVisits = mergePortableSessionVisits(
+              sanitizePortableSessionVisits(latest.sessionVisits, 80),
+              nextVisits,
+              80
+            )
+            next = {
+              version: 1,
+              updatedAt: Date.now(),
+              sidebarActivity: { cases: nextCases, tasks: nextTasks },
+              sessionVisits: nextVisits,
+              boardUi: latest.boardUi ?? next.boardUi
+            }
+            await writeAtomicJson(file, next)
+            localOk = true
+          })
         } catch {
           /* keep previous localOk */
         }
@@ -2895,43 +3023,48 @@ export function saveSharedBoardState(patch: {
     }
   }> => {
     const deviceId = await getSyncDeviceId()
-    const [current, settings] = await Promise.all([
-      readLocalBoardState(deviceId),
-      getSettings().catch(() => ({}) as { sshProfiles?: SshProfile[] })
-    ])
-    const now = Date.now()
-    let nextOverrides = patch?.overrides
-      ? mergeBoardOverridesMap(current.overrides, sanitizeBoardOverrides(patch.overrides))
-      : current.overrides
-    const hasLivePatch = Array.isArray(patch?.liveSnapshots)
-    const nextOwnLive = hasLivePatch
-      ? sanitizeLiveSnapshotsList(patch.liveSnapshots, 300).map((s) => ({ ...s, deviceId }))
-      : current.liveSnapshots
-    const nextBuckets: Record<string, DeviceLiveSnapshotsBucket> = { ...(current.liveSnapshotsByDevice ?? {}) }
-    if (hasLivePatch && nextOwnLive) {
-      nextBuckets[deviceId] = { updatedAt: now, snapshots: nextOwnLive }
-    }
-    const combinedLocalLive = Object.keys(nextBuckets).length
-      ? combineDeviceBucketsToLiveSnapshots(nextBuckets)
-      : nextOwnLive
+    const settings = await getSettings().catch(() => ({}) as { sshProfiles?: SshProfile[] })
     const file = sharedBoardStatePath()
-    const diskPayload = {
-      version: 1 as const,
-      updatedAt: now,
-      overrides: nextOverrides,
-      liveSnapshots: combinedLocalLive,
-      ...(Object.keys(nextBuckets).length ? { liveSnapshotsByDevice: nextBuckets } : {})
-    }
+    const hasLivePatch = Array.isArray(patch?.liveSnapshots)
+    const sanitizedPatchOverrides = patch?.overrides ? sanitizeBoardOverrides(patch.overrides) : undefined
+    const sanitizedPatchLive = hasLivePatch
+      ? sanitizeLiveSnapshotsList(patch.liveSnapshots, 300).map((s) => ({ ...s, deviceId }))
+      : undefined
+    let nextOverrides: Record<string, { state: 'done' | 'review'; at: number }> = sanitizedPatchOverrides ?? {}
+    let nextOwnLive: LiveSessionSnapshot[] | undefined = sanitizedPatchLive
+    let localOtherLive: LiveSessionSnapshot[] = []
     let localOk = false
-    // Persist locally immediately BEFORE waiting on SSH so a crash or hang never drops board state.
+    // Persist locally immediately under cross-process lock BEFORE waiting on SSH so a crash or concurrent SSH push never drops board state.
     try {
-      await writeAtomicJson(file, diskPayload)
-      localOk = true
+      await withSharedFileLock(file, async () => {
+        const current = await readLocalBoardState(deviceId)
+        const now = Date.now()
+        nextOverrides = sanitizedPatchOverrides
+          ? mergeBoardOverridesMap(current.overrides, sanitizedPatchOverrides)
+          : current.overrides
+        nextOwnLive = sanitizedPatchLive ?? current.liveSnapshots
+        localOtherLive = current.remoteLiveSnapshots
+        const nextBuckets: Record<string, DeviceLiveSnapshotsBucket> = { ...(current.liveSnapshotsByDevice ?? {}) }
+        if (hasLivePatch && nextOwnLive) {
+          nextBuckets[deviceId] = { updatedAt: now, snapshots: nextOwnLive }
+        }
+        const combinedLocalLive = Object.keys(nextBuckets).length
+          ? combineDeviceBucketsToLiveSnapshots(nextBuckets)
+          : nextOwnLive
+        await writeAtomicJson(file, {
+          version: 1 as const,
+          updatedAt: now,
+          overrides: nextOverrides,
+          liveSnapshots: combinedLocalLive,
+          ...(Object.keys(nextBuckets).length ? { liveSnapshotsByDevice: nextBuckets } : {})
+        })
+        localOk = true
+      })
     } catch {
       localOk = false
     }
     const hosts = dedupeSshProfilesByHost(settings.sshProfiles ?? [])
-    const remoteLiveLists: LiveSessionSnapshot[][] = [current.remoteLiveSnapshots]
+    const remoteLiveLists: LiveSessionSnapshot[][] = [localOtherLive]
     if (hosts.length) {
       const remoteMerged = await Promise.all(
         hosts.map(({ profile, profileIds }) => {
@@ -2959,12 +3092,24 @@ export function saveSharedBoardState(patch: {
       }
       if (JSON.stringify(nextOverrides) !== beforeRemoteJson) {
         try {
-          await writeAtomicJson(file, {
-            ...diskPayload,
-            updatedAt: Date.now(),
-            overrides: nextOverrides
+          await withSharedFileLock(file, async () => {
+            const latest = await readLocalBoardState(deviceId)
+            const now = Date.now()
+            nextOverrides = mergeBoardOverridesMap(latest.overrides, nextOverrides)
+            const latestBuckets: Record<string, DeviceLiveSnapshotsBucket> = { ...(latest.liveSnapshotsByDevice ?? {}) }
+            const combinedLocalLive = Object.keys(latestBuckets).length
+              ? combineDeviceBucketsToLiveSnapshots(latestBuckets)
+              : latest.liveSnapshots
+            await writeAtomicJson(file, {
+              version: 1 as const,
+              updatedAt: now,
+              overrides: nextOverrides,
+              liveSnapshots: combinedLocalLive,
+              ...(Object.keys(latestBuckets).length ? { liveSnapshotsByDevice: latestBuckets } : {})
+            })
+            if (latest.remoteLiveSnapshots.length) remoteLiveLists[0] = latest.remoteLiveSnapshots
+            localOk = true
           })
-          localOk = true
         } catch {
           // keep previous localOk
         }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -358,9 +358,92 @@ const now = 1_800_000_000_000
     assert.equal(a2.sidebarActivity.tasks['session:sid-A'].lastPromptAt, 1800, 'new lastPromptAt merged')
     assert.equal(a2.sessionVisits.length, 1, 'dedupes visit by portableScope + sessionId')
     assert.equal(a2.sessionVisits[0].openedAt, 2500)
+
+    // 5. Concurrent multi-device board pushes preserve every device bucket via directory lock
+    const pushAsync = (payload) =>
+      new Promise((resolve, reject) => {
+        const child = spawn('/bin/sh', ['-c', boardPy], {
+          env: { ...process.env, HOME: hostHome }
+        })
+        let out = ''
+        let err = ''
+        child.stdout.on('data', (d) => { out += d.toString('utf8') })
+        child.stderr.on('data', (d) => { err += d.toString('utf8') })
+        child.on('error', reject)
+        child.on('close', (code) => {
+          if (code !== 0) reject(new Error(`board push exit ${code}: ${err}`))
+          else resolve(JSON.parse(out))
+        })
+        child.stdin.end(JSON.stringify(payload))
+      })
+
+    await Promise.all([
+      pushAsync({
+        deviceId: 'dev-race-1',
+        overrides: { 'sid:sid-race': { state: 'done', at: 5000 } },
+        liveSnapshots: [{ tabId: 't1', sessionId: 'sid-race-1', title: '동시 1', kind: 'agent', cwd: '/srv/c1', status: 'working', attention: false, deviceId: 'dev-race-1' }]
+      }),
+      pushAsync({
+        deviceId: 'dev-race-2',
+        overrides: { 'sid:sid-race': { state: 'review', at: 3000 } },
+        liveSnapshots: [{ tabId: 't2', sessionId: 'sid-race-2', title: '동시 2', kind: 'agent', cwd: '/srv/c2', status: 'question', attention: true, deviceId: 'dev-race-2' }]
+      }),
+      pushAsync({
+        deviceId: 'dev-race-3',
+        overrides: { 'sid:sid-race-other': { state: 'done', at: 4000 } },
+        liveSnapshots: [{ tabId: 't3', sessionId: 'sid-race-3', title: '동시 3', kind: 'agent', cwd: '/srv/c3', status: 'idle', attention: false, deviceId: 'dev-race-3' }]
+      })
+    ])
+    const afterRace = JSON.parse(readFileSync(join(hostHome, '.claude', 'legal-terminal-board-state.json'), 'utf8'))
+    assert.equal(afterRace.liveSnapshotsByDevice['dev-race-1']?.snapshots.length, 1, 'race device 1 preserved')
+    assert.equal(afterRace.liveSnapshotsByDevice['dev-race-2']?.snapshots.length, 1, 'race device 2 preserved')
+    assert.equal(afterRace.liveSnapshotsByDevice['dev-race-3']?.snapshots.length, 1, 'race device 3 preserved')
+    assert.equal(afterRace.overrides['sid:sid-race']?.state, 'done', 'newer timestamp wins regardless of push order')
+    assert.equal(afterRace.overrides['sid:sid-race-other']?.state, 'done')
   } finally {
     rmSync(hostHome, { recursive: true, force: true })
   }
+}
+
+// 6. Override timestamp precedence, 3-hop SSH isolation, and timeless live-tab done stability
+{
+  // Newer override in first arg is NOT overwritten by older override in second arg
+  const merged = mergeSessionBoardOverrides(
+    { 'sid:s1': { state: 'done', at: 5000 } },
+    { 'sid:s1': { state: 'review', at: 2000 } }
+  )
+  assert.equal(merged['sid:s1']?.state, 'done')
+  assert.equal(merged['sid:s1']?.at, 5000)
+
+  // 3-hop SSH snapshot (already carries a profileId on the remote host) is excluded when pulling from that host
+  const remoteWithThirdHop = {
+    version: 1,
+    updatedAt: now,
+    liveSnapshotsByDevice: {
+      'dev-host': {
+        updatedAt: now,
+        snapshots: [
+          { tabId: 't-local', sessionId: 'sid-host-local', title: '호스트 로컬', kind: 'agent', cwd: '/srv/local', status: 'working', attention: false },
+          { tabId: 't-3hop', sessionId: 'sid-3hop', title: '제3서버', kind: 'agent', cwd: '/other/path', profileId: 'third-server', status: 'working', attention: false }
+        ]
+      }
+    }
+  }
+  const pulled = extractOtherDeviceLiveSnapshots(remoteWithThirdHop, 'dev-client', {
+    profileId: 'prof-host',
+    sshLabel: '호스트',
+    now
+  })
+  assert.equal(pulled.length, 1)
+  assert.equal(pulled[0].sessionId, 'sid-host-local')
+
+  // Live tab without createdAt/updatedAt stays in done lane after manual completion even later in time
+  const timelessLive = [
+    { tabId: 't-notime', sessionId: 'sid-notime', title: '시간없는 탭', kind: 'agent', cwd: '/srv/c', status: 'idle', attention: false }
+  ]
+  const doneOverride = { 'sid:sid-notime': { state: 'done', at: now } }
+  const cardsLater = buildSessionBoardItems(timelessLive, [], 'week', now + 60_000, [], doneOverride)
+  assert.equal(cardsLater[0]?.lane, 'done', 'timeless live tab stays done even 60s after override')
 }
 
 console.log('verify-board-activity-sync: all assertions passed')

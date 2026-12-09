@@ -19,7 +19,13 @@ import {
 import Terminal from './terminal/Terminal'
 import NotificationHistory from './NotificationHistory'
 import SessionBoard from './dashboard/SessionBoard'
-import { mergeSessionBoardOverrides, type LiveSessionSnapshot, type SessionBoardView } from '../../shared/sessionBoard'
+import {
+  mergeLiveSessionSnapshots,
+  mergeSessionBoardOverrides,
+  sanitizeLiveSnapshotsList,
+  type LiveSessionSnapshot,
+  type SessionBoardView
+} from '../../shared/sessionBoard'
 import { portableCaseActivityKey, portableJsCaseActivityKey } from '../../shared/activitySync'
 import SettingsShell from './settings/SettingsShell'
 import HomeSessionMoves, { CASE_SESSIONS_MOVED_EVENT, type CaseSessionsMovedDetail } from './settings/HomeSessionMoves'
@@ -1782,6 +1788,7 @@ export default function App(): JSX.Element {
     try { localStorage.setItem(CASE_ORDER_KEY, JSON.stringify(caseOrder)) } catch { /* Keep the order for this window. */ }
   }, [caseOrder])
   const activityHydratedRef = useRef(false)
+  const [remoteLiveBoardSessions, setRemoteLiveBoardSessions] = useState<LiveSessionSnapshot[]>([])
   useEffect(() => {
     let alive = true
     let lastSyncAt = 0
@@ -1798,7 +1805,11 @@ export default function App(): JSX.Element {
         jobs.push(
           loadBoardState()
             .then((remote) => {
-              if (!alive || !remote?.overrides) return
+              if (!alive || !remote) return
+              if (Array.isArray(remote.remoteLiveSnapshots)) {
+                setRemoteLiveBoardSessions(sanitizeLiveSnapshotsList(remote.remoteLiveSnapshots))
+              }
+              if (!remote.overrides) return
               try {
                 const raw = window.localStorage.getItem('lt:session-board:overrides:v1')
                 const localParsed = raw ? JSON.parse(raw) : {}
@@ -10713,8 +10724,12 @@ export default function App(): JSX.Element {
     })
   }, [termTabs, caseTabs, sshProfiles, termStatus, termAttention])
 
-  const boardRunningCount = liveBoardSessions.filter((s) => s.status === 'working').length
-  const boardAttentionCount = liveBoardSessions.filter((s) => s.status === 'question' || s.status === 'error').length
+  const combinedBoardLiveSessions = useMemo(
+    () => mergeLiveSessionSnapshots(liveBoardSessions, remoteLiveBoardSessions),
+    [liveBoardSessions, remoteLiveBoardSessions]
+  )
+  const boardRunningCount = combinedBoardLiveSessions.filter((s) => s.status === 'working').length
+  const boardAttentionCount = combinedBoardLiveSessions.filter((s) => s.status === 'question' || s.status === 'error').length
   const boardBadgeCount = boardRunningCount + boardAttentionCount
 
   // PC 실시간 세션 보드 현황과 로컬 오버라이드를 ~/.claude/legal-terminal-board-state.json에 동기화해 모바일과 일치시킨다.
@@ -10743,7 +10758,11 @@ export default function App(): JSX.Element {
       }
       void saveBoardState({ liveSnapshots: snapshots, overrides: localOverrides })
         .then((res) => {
-          if (!res?.state?.overrides) return
+          if (!res?.state) return
+          if (Array.isArray(res.state.remoteLiveSnapshots)) {
+            setRemoteLiveBoardSessions(sanitizeLiveSnapshotsList(res.state.remoteLiveSnapshots))
+          }
+          if (!res.state.overrides) return
           try {
             const raw = window.localStorage.getItem('lt:session-board:overrides:v1')
             const cur = raw ? JSON.parse(raw) : {}
@@ -10775,7 +10794,7 @@ export default function App(): JSX.Element {
         title={
           boardBadgeCount > 0
             ? `세션 보드 · 진행 중 ${boardRunningCount}건 · 확인 필요 ${boardAttentionCount}건`
-            : `세션 보드 · 열린 세션 ${liveBoardSessions.length}건`
+            : `세션 보드 · 열린 세션 ${combinedBoardLiveSessions.length}건`
         }
         onClick={() => openSessionBoard('kanban')}
       >
@@ -10806,6 +10825,8 @@ export default function App(): JSX.Element {
           <SessionBoard
             initialView={sessionBoardView}
             liveSessions={liveBoardSessions}
+            remoteLiveSessions={remoteLiveBoardSessions}
+            onRemoteLiveSnapshots={setRemoteLiveBoardSessions}
             sshProfiles={sshProfiles}
             onClose={() => setSessionBoardView(null)}
             onFocusSession={focusSessionFromBoard}
