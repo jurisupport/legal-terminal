@@ -1372,19 +1372,29 @@ const api = {
       ipcRenderer.invoke('sessions:remember', input),
     byCase: (q: CaseActivityQuery): Promise<Record<string, CaseActivity>> =>
       ipcRenderer.invoke('sessions:byCase', q),
-    workLog: (days?: number, options?: { quick?: boolean }): Promise<WorkLogDay[]> =>
-      ipcRenderer.invoke('sessions:workLog', { days, quick: options?.quick }),
+    workLog: (days?: number, options?: { quick?: boolean; force?: boolean }): Promise<WorkLogDay[]> =>
+      ipcRenderer.invoke('sessions:workLog', { days, quick: options?.quick, force: options?.force }),
     workLogDepartments: (): Promise<WorkLogDepartment[]> => ipcRenderer.invoke('sessions:workLogDepartments'),
     loadBoardState: (): Promise<{
       version: 1
       updatedAt: number
       overrides: Record<string, { state: 'done' | 'review'; at: number }>
       liveSnapshots?: unknown[]
+      remoteLiveSnapshots?: unknown[]
     }> => ipcRenderer.invoke('sessions:loadBoardState'),
     saveBoardState: (patch: {
       overrides?: Record<string, { state: 'done' | 'review'; at: number }>
       liveSnapshots?: unknown[]
-    }): Promise<{ ok: boolean; state: { version: 1; updatedAt: number; overrides: Record<string, { state: 'done' | 'review'; at: number }>; liveSnapshots?: unknown[] } }> =>
+    }): Promise<{
+      ok: boolean
+      state: {
+        version: 1
+        updatedAt: number
+        overrides: Record<string, { state: 'done' | 'review'; at: number }>
+        liveSnapshots?: unknown[]
+        remoteLiveSnapshots?: unknown[]
+      }
+    }> =>
       ipcRenderer.invoke('sessions:saveBoardState', patch),
     loadActivityState: (): Promise<{
       version: 1
@@ -1417,7 +1427,18 @@ const api = {
         caseFilter?: string
         collapsedCases?: Record<string, boolean>
       }
-    }): Promise<{ ok: boolean }> => ipcRenderer.invoke('sessions:saveActivityState', patch),
+    }): Promise<{
+      ok: boolean
+      state?: {
+        version: 1
+        updatedAt: number
+        sidebarActivity: {
+          cases: Record<string, { updatedAt?: number; lastPromptAt?: number }>
+          tasks: Record<string, { updatedAt?: number; lastPromptAt?: number }>
+        }
+        sessionVisits?: unknown[]
+      }
+    }> => ipcRenderer.invoke('sessions:saveActivityState', patch),
     setDepartment: (input: SessionDepartmentInput): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke('sessions:setDepartment', input),
     byFolder: (q: CaseActivityQuery): Promise<FolderActivity[]> =>

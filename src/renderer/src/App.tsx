@@ -20,6 +20,7 @@ import Terminal from './terminal/Terminal'
 import NotificationHistory from './NotificationHistory'
 import SessionBoard from './dashboard/SessionBoard'
 import { mergeSessionBoardOverrides, type LiveSessionSnapshot, type SessionBoardView } from '../../shared/sessionBoard'
+import { portableCaseActivityKey, portableJsCaseActivityKey } from '../../shared/activitySync'
 import SettingsShell from './settings/SettingsShell'
 import HomeSessionMoves, { CASE_SESSIONS_MOVED_EVENT, type CaseSessionsMovedDetail } from './settings/HomeSessionMoves'
 import AppFeedbackHost, { appToast } from './ui/AppFeedback'
@@ -1783,49 +1784,81 @@ export default function App(): JSX.Element {
   const activityHydratedRef = useRef(false)
   useEffect(() => {
     let alive = true
-    const loadBoardState = window.lt?.sessions?.loadBoardState
-    if (loadBoardState) {
-      void loadBoardState()
-        .then((remote) => {
-          if (!alive || !remote?.overrides) return
-          try {
-            const raw = window.localStorage.getItem('lt:session-board:overrides:v1')
-            const localParsed = raw ? JSON.parse(raw) : {}
-            const merged = mergeSessionBoardOverrides(localParsed, remote.overrides)
-            window.localStorage.setItem('lt:session-board:overrides:v1', JSON.stringify(merged))
-          } catch {
-            // ignore storage errors
-          }
-        })
-        .catch(() => {})
-    }
-    const loadActivity = window.lt?.sessions?.loadActivityState
-    if (!loadActivity) {
-      activityHydratedRef.current = true
-      return
-    }
-    void loadActivity()
-      .then((persisted) => {
-        if (!alive) return
-        activityHydratedRef.current = true
-        if (persisted?.sidebarActivity) {
-          setSidebarActivity((current) =>
-            mergeSidebarActivity(current, {
-              cases: persisted.sidebarActivity.cases,
-              tasks: persisted.sidebarActivity.tasks
+    let lastSyncAt = 0
+    let inFlight = false
+    const syncRemoteState = (minGapMs = 0): void => {
+      if (inFlight) return
+      const now = Date.now()
+      if (minGapMs > 0 && now - lastSyncAt < minGapMs) return
+      lastSyncAt = now
+      inFlight = true
+      const jobs: Promise<unknown>[] = []
+      const loadBoardState = window.lt?.sessions?.loadBoardState
+      if (loadBoardState) {
+        jobs.push(
+          loadBoardState()
+            .then((remote) => {
+              if (!alive || !remote?.overrides) return
+              try {
+                const raw = window.localStorage.getItem('lt:session-board:overrides:v1')
+                const localParsed = raw ? JSON.parse(raw) : {}
+                const merged = mergeSessionBoardOverrides(localParsed, remote.overrides)
+                window.localStorage.setItem('lt:session-board:overrides:v1', JSON.stringify(merged))
+              } catch {
+                // ignore storage errors
+              }
             })
-          )
-        }
-        const restoredVisits = parseSessionVisits(persisted?.sessionVisits)
-        if (restoredVisits.length) {
-          setSessionVisits((current) => mergeSessionVisits(current, restoredVisits))
-        }
-      })
-      .catch(() => {
+            .catch(() => {})
+        )
+      }
+      const loadActivity = window.lt?.sessions?.loadActivityState
+      if (!loadActivity) {
         activityHydratedRef.current = true
+      } else {
+        jobs.push(
+          loadActivity()
+            .then((persisted) => {
+              if (!alive) return
+              activityHydratedRef.current = true
+              if (persisted?.sidebarActivity) {
+                setSidebarActivity((current) =>
+                  mergeSidebarActivity(current, {
+                    cases: persisted.sidebarActivity.cases,
+                    tasks: persisted.sidebarActivity.tasks
+                  })
+                )
+              }
+              const restoredVisits = parseSessionVisits(persisted?.sessionVisits)
+              if (restoredVisits.length) {
+                setSessionVisits((current) => mergeSessionVisits(current, restoredVisits))
+              }
+            })
+            .catch(() => {
+              activityHydratedRef.current = true
+            })
+        )
+      }
+      void Promise.all(jobs).finally(() => {
+        inFlight = false
       })
+    }
+    syncRemoteState(0)
+    const onFocus = (): void => {
+      if (!document.hidden) syncRemoteState(15_000)
+    }
+    const onVisible = (): void => {
+      if (!document.hidden) syncRemoteState(15_000)
+    }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisible)
+    const timer = window.setInterval(() => {
+      if (!document.hidden) syncRemoteState(45_000)
+    }, 60_000)
     return () => {
       alive = false
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisible)
+      window.clearInterval(timer)
     }
   }, [])
   useEffect(() => {
@@ -1834,7 +1867,17 @@ export default function App(): JSX.Element {
     const saveActivity = window.lt?.sessions?.saveActivityState
     if (!saveActivity) return
     const timer = window.setTimeout(() => {
-      void saveActivity({ sessionVisits }).catch(() => {})
+      void saveActivity({ sessionVisits })
+        .then((res) => {
+          const synced = parseSessionVisits(res?.state?.sessionVisits)
+          if (synced.length) {
+            setSessionVisits((current) => {
+              const merged = mergeSessionVisits(current, synced)
+              return JSON.stringify(merged) === JSON.stringify(current) ? current : merged
+            })
+          }
+        })
+        .catch(() => {})
     }, 200)
     return () => window.clearTimeout(timer)
   }, [sessionVisits])
@@ -1844,7 +1887,18 @@ export default function App(): JSX.Element {
     const saveActivity = window.lt?.sessions?.saveActivityState
     if (!saveActivity) return
     const timer = window.setTimeout(() => {
-      void saveActivity({ sidebarActivity }).catch(() => {})
+      void saveActivity({ sidebarActivity })
+        .then((res) => {
+          if (res?.state?.sidebarActivity) {
+            setSidebarActivity((current) =>
+              mergeSidebarActivity(current, {
+                cases: res.state!.sidebarActivity.cases,
+                tasks: res.state!.sidebarActivity.tasks
+              })
+            )
+          }
+        })
+        .catch(() => {})
     }, 200)
     return () => window.clearTimeout(timer)
   }, [sidebarActivity])
@@ -4335,13 +4389,24 @@ export default function App(): JSX.Element {
     const caseHistoryKey = parentCase
       ? sessionListKey(parentCase.remotePath ?? parentCase.drafts, parentCase.ssh, sessionContextForTerm(currentCaseSessionSource(parentCase, sshProfiles)))
       : sessionListKey(term.cwd, term.ssh, sessionContextForTerm(term))
+    const portableCaseKey = typeof portableCaseActivityKey === 'function'
+      ? portableCaseActivityKey(
+          parentCase ? (parentCase.remotePath ?? parentCase.drafts) : term.cwd,
+          parentCase ? parentCase.ssh : term.ssh
+        )
+      : ''
+    const portableJsKey = (parentCase?.meta?.jsId || term.jsId) && typeof portableJsCaseActivityKey === 'function'
+      ? portableJsCaseActivityKey(parentCase?.meta?.jsId || term.jsId || '', parentCase ? parentCase.ssh : term.ssh)
+      : ''
     const sessionId = (term.agentProvider ?? term.autoAgent ?? 'claude') === 'claude' ? term.resumeSessionId : undefined
     const taskKey = sidebarTaskKey({ id: term.id, sessionId })
     setSidebarActivity((store) =>
       mergeSidebarActivity(store, {
         cases: {
           [caseHistoryKey]: patch,
-          ...(parentCaseId ? { [parentCaseId]: patch } : {})
+          ...(parentCaseId ? { [parentCaseId]: patch } : {}),
+          ...(portableCaseKey ? { [portableCaseKey]: patch } : {}),
+          ...(portableJsKey ? { [portableJsKey]: patch } : {})
         },
         tasks: {
           [taskKey]: patch,
@@ -7894,8 +7959,23 @@ export default function App(): JSX.Element {
       normalizedCasePathKey(entry.cwd) === normalizedCasePathKey(tab.remotePath ?? tab.drafts) &&
       (!tab.meta?.caseNumber || entry.caseNumber === tab.meta.caseNumber))
     const historyKey = sessionListKey(tab.remotePath ?? tab.drafts, tab.ssh, sessionContextForTerm(currentCaseSessionSource(tab, sshProfiles)))
+    const portableScope = typeof portableCaseActivityKey === 'function'
+      ? (portableCaseActivityKey(tab.remotePath ?? tab.drafts, tab.ssh) || undefined)
+      : undefined
+    const portableJsKey = tab.meta?.jsId && typeof portableJsCaseActivityKey === 'function'
+      ? portableJsCaseActivityKey(tab.meta.jsId, tab.ssh)
+      : ''
     const activity = typeof sidebarActivity !== 'undefined' ? sidebarActivity : undefined
-    const cachedCase = activity?.cases[historyKey] ?? activity?.cases[tab.id]
+    const cachedCaseSources = [
+      activity?.cases[historyKey],
+      activity?.cases[tab.id],
+      portableScope ? activity?.cases[portableScope] : undefined,
+      portableJsKey ? activity?.cases[portableJsKey] : undefined
+    ]
+    const cachedCase = {
+      updatedAt: Math.max(0, ...cachedCaseSources.map((s) => s?.updatedAt ?? 0)) || undefined,
+      lastPromptAt: Math.max(0, ...cachedCaseSources.map((s) => s?.lastPromptAt ?? 0)) || undefined
+    }
     const tasks: SidebarTask[] = termsForCaseTab(tab).map((term) => {
       const sessionId = (term.agentProvider ?? term.autoAgent ?? 'claude') === 'claude' ? term.resumeSessionId : undefined
       const cachedTask = (sessionId ? activity?.tasks[`session:${sessionId}`] : undefined) ?? activity?.tasks[term.id]
@@ -7941,6 +8021,7 @@ export default function App(): JSX.Element {
       updatedAt: caseUpdatedAt,
       ...(casePromptAt ? { lastPromptAt: casePromptAt } : {}),
       historyKey,
+      ...(portableScope ? { portableScope } : {}),
       unavailable: !!tab.profileId && !tab.ssh,
       tasks
     }
@@ -7948,6 +8029,7 @@ export default function App(): JSX.Element {
   const viewedCase = sidebarCases.find((item) => item.id === activeCaseTabId)
   const viewedTask = mode === 'explorer' ? viewedCase?.tasks.find((task) => task.id === activeTerm && task.active) : undefined
   const viewedScope = viewedCase?.historyKey ?? viewedCase?.id ?? ''
+  const viewedPortableScope = viewedCase?.portableScope
   useEffect(() => {
     if (!viewedTask || docOnly || termOnly) {
       lastViewedSessionRef.current.key = ''
@@ -7958,8 +8040,8 @@ export default function App(): JSX.Element {
     const revisit = previous.key !== key
     const openedAt = revisit ? Date.now() : previous.openedAt
     lastViewedSessionRef.current = { key, openedAt }
-    setSessionVisits((visits) => recordSessionVisit(visits, viewedScope, viewedTask, openedAt, revisit))
-  }, [viewedScope, viewedTask?.id, viewedTask?.sessionId, viewedTask?.title, viewedTask?.originDevice, docOnly, termOnly])
+    setSessionVisits((visits) => recordSessionVisit(visits, viewedScope, viewedTask, openedAt, revisit, viewedPortableScope))
+  }, [viewedScope, viewedPortableScope, viewedTask?.id, viewedTask?.sessionId, viewedTask?.title, viewedTask?.originDevice, docOnly, termOnly])
 
   const sidebarSessionSource = (id: string): TermTab | undefined => {
     const tab = sidebarCaseTabs.find((item) => item.id === id)
@@ -10638,6 +10720,8 @@ export default function App(): JSX.Element {
   // PC 실시간 세션 보드 현황과 로컬 오버라이드를 ~/.claude/legal-terminal-board-state.json에 동기화해 모바일과 일치시킨다.
   // 앱 재시작 직후 워크스페이스 복원이 끝나기 전 빈 배열([])로 저장된 현황을 덮어쓰지 않도록 보호한다.
   const hadLiveBoardSessionsRef = useRef(false)
+  const liveBoardSessionsRef = useRef<LiveSessionSnapshot[]>(liveBoardSessions)
+  liveBoardSessionsRef.current = liveBoardSessions
   useEffect(() => {
     const saveBoardState = window.lt?.sessions?.saveBoardState
     if (!saveBoardState) return
@@ -10646,7 +10730,7 @@ export default function App(): JSX.Element {
     } else if (!hadLiveBoardSessionsRef.current) {
       return
     }
-    const timer = window.setTimeout(() => {
+    const pushNow = (snapshots: LiveSessionSnapshot[]): void => {
       let localOverrides: Record<string, { state: 'done' | 'review'; at: number }> | undefined
       try {
         const raw = window.localStorage.getItem('lt:session-board:overrides:v1')
@@ -10657,9 +10741,29 @@ export default function App(): JSX.Element {
       } catch {
         // ignore
       }
-      void saveBoardState({ liveSnapshots: liveBoardSessions, overrides: localOverrides }).catch(() => {})
-    }, 600)
-    return () => window.clearTimeout(timer)
+      void saveBoardState({ liveSnapshots: snapshots, overrides: localOverrides })
+        .then((res) => {
+          if (!res?.state?.overrides) return
+          try {
+            const raw = window.localStorage.getItem('lt:session-board:overrides:v1')
+            const cur = raw ? JSON.parse(raw) : {}
+            const merged = mergeSessionBoardOverrides(cur, res.state.overrides)
+            window.localStorage.setItem('lt:session-board:overrides:v1', JSON.stringify(merged))
+          } catch {
+            // ignore
+          }
+        })
+        .catch(() => {})
+    }
+    const timer = window.setTimeout(() => pushNow(liveBoardSessions), 600)
+    const hasActiveRun = liveBoardSessions.some((s) => s.status === 'working' || s.status === 'question')
+    const heartbeat = hasActiveRun
+      ? window.setInterval(() => pushNow(liveBoardSessionsRef.current), 120_000)
+      : undefined
+    return () => {
+      window.clearTimeout(timer)
+      if (heartbeat !== undefined) window.clearInterval(heartbeat)
+    }
   }, [liveBoardSessions])
 
   // 메인 작업공간 상단 헤더 진입점: 모든 세션을 총괄하는 '세션 보드'
@@ -11132,6 +11236,12 @@ export default function App(): JSX.Element {
                     const caseHistoryKey = tab
                       ? sessionListKey(tab.remotePath ?? tab.drafts, tab.ssh, sessionContextForTerm(currentCaseSessionSource(tab, sshProfiles)))
                       : undefined
+                    const portableCaseKey = tab && typeof portableCaseActivityKey === 'function'
+                      ? portableCaseActivityKey(tab.remotePath ?? tab.drafts, tab.ssh)
+                      : ''
+                    const portableJsKey = tab?.meta?.jsId && typeof portableJsCaseActivityKey === 'function'
+                      ? portableJsCaseActivityKey(tab.meta.jsId, tab.ssh)
+                      : ''
                     const maxUpdatedAt = Math.max(0, ...entries.map((entry) => entry.mtime || 0))
                     const maxPromptAt = Math.max(0, ...entries.map((entry) => entry.lastPromptAt || 0))
                     const taskUpdates: Record<string, SidebarActivityTimestamps> = {}
@@ -11151,6 +11261,8 @@ export default function App(): JSX.Element {
                       mergeSidebarActivity(store, {
                         cases: {
                           ...(caseHistoryKey ? { [caseHistoryKey]: casePatch } : {}),
+                          ...(portableCaseKey ? { [portableCaseKey]: casePatch } : {}),
+                          ...(portableJsKey ? { [portableJsKey]: casePatch } : {}),
                           [id]: casePatch
                         },
                         tasks: taskUpdates

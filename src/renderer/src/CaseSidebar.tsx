@@ -55,6 +55,7 @@ export interface SidebarCase {
   updatedAt: number
   lastPromptAt?: number
   historyKey?: string
+  portableScope?: string
   tasks: SidebarTask[]
   unavailable?: boolean
 }

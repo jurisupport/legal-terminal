@@ -1268,13 +1268,14 @@ export interface LtApi {
     transcript: (sessionId: string, ssh?: SshConn, provider?: AgentProvider) => Promise<SessionTranscript | null>
     remember: (input: SessionRememberInput) => Promise<{ ok: boolean; error?: string }>
     byCase: (q: CaseActivityQuery) => Promise<Record<string, CaseActivity>>
-    workLog: (days?: number, options?: { quick?: boolean }) => Promise<WorkLogDay[]>
+    workLog: (days?: number, options?: { quick?: boolean; force?: boolean }) => Promise<WorkLogDay[]>
     workLogDepartments: () => Promise<WorkLogDepartment[]>
     loadBoardState: () => Promise<{
       version: 1
       updatedAt: number
       overrides: Record<string, { state: 'done' | 'review'; at: number }>
       liveSnapshots?: unknown[]
+      remoteLiveSnapshots?: unknown[]
     }>
     saveBoardState: (patch: {
       overrides?: Record<string, { state: 'done' | 'review'; at: number }>
@@ -1286,6 +1287,7 @@ export interface LtApi {
         updatedAt: number
         overrides: Record<string, { state: 'done' | 'review'; at: number }>
         liveSnapshots?: unknown[]
+        remoteLiveSnapshots?: unknown[]
       }
     }>
     loadActivityState: () => Promise<{
@@ -1319,7 +1321,18 @@ export interface LtApi {
         caseFilter?: string
         collapsedCases?: Record<string, boolean>
       }
-    }) => Promise<{ ok: boolean }>
+    }) => Promise<{
+      ok: boolean
+      state?: {
+        version: 1
+        updatedAt: number
+        sidebarActivity: {
+          cases: Record<string, { updatedAt?: number; lastPromptAt?: number }>
+          tasks: Record<string, { updatedAt?: number; lastPromptAt?: number }>
+        }
+        sessionVisits?: unknown[]
+      }
+    }>
     setDepartment: (input: SessionDepartmentInput) => Promise<{ ok: boolean; error?: string }>
     byFolder: (q: CaseActivityQuery) => Promise<FolderActivity[]>
   }

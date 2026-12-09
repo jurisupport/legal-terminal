@@ -1,10 +1,28 @@
 import { app } from 'electron'
-import { homedir } from 'os'
+import { randomUUID } from 'crypto'
+import { homedir, hostname } from 'os'
 import { dirname, join } from 'path'
 import { mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'fs/promises'
 import { execFile, spawn } from 'child_process'
 import type { SshProfile } from './settings'
 import { buildSshArgs, execPooledSsh } from './sshOptions'
+import {
+  extractOtherDeviceLiveSnapshots,
+  sanitizeLiveSnapshotsList,
+  type DeviceLiveSnapshotsBucket,
+  type LiveSessionSnapshot
+} from '../shared/sessionBoard'
+import {
+  fromRemoteHostActivityState,
+  mergePortableActivityMap,
+  mergePortableSessionVisits,
+  portableHostKey,
+  sanitizePortableActivityMap,
+  sanitizePortableSessionVisits,
+  toRemoteHostActivityPatch,
+  type PortableActivityPayload,
+  type PortableSessionVisit
+} from '../shared/activitySync'
 import {
   computeSearchText,
   fromRemoteLocalForm,
@@ -1681,7 +1699,7 @@ export async function listFolderActivity(q: CaseActivityQuery): Promise<FolderAc
 // 인덱스가 유실돼도 트랜스크립트는 남아 있으므로 파일을 직접 스캔한다.
 
 const WORK_LOG_SCAN_VERSION = 4 // 지시 정리 규칙이 바뀌면 올린다 (캐시 전체 재스캔). 3: 바뀐 파일·마지막 상태, 4: 원격도 작업 범위 블록 제거
-const REMOTE_WORK_LOG_TTL_MS = 10 * 60_000
+const REMOTE_WORK_LOG_TTL_MS = 60_000
 const REMOTE_WORK_LOG_TIMEOUT_MS = 45_000 // 서버 캐시가 비어 있으면 전체를 읽는다 (5천 개 기준 약 10초)
 
 interface WorkLogScanCacheEntry {
@@ -1960,33 +1978,29 @@ PY
 
 const remoteWorkLogInflight = new Map<string, Promise<SessionDayScan[]>>()
 
-async function scanRemoteWorkLog(ssh: SshConn, days: number): Promise<SessionDayScan[]> {
+async function scanRemoteWorkLog(ssh: SshConn, days: number, force = false): Promise<SessionDayScan[]> {
   const key = remoteSourceKey(ssh)
   await loadRemoteWorkLogCache()
   const cached = remoteWorkLogCache.get(key)
-  if (cached && freshRemoteWorkLog(cached, days)) return cached.sessions
-  const inflightKey = `${key}#${days}`
+  if (!force && cached && freshRemoteWorkLog(cached, days)) return cached.sessions
+  const inflightKey = `${key}#${days}${force ? '#force' : ''}`
   const inflight = remoteWorkLogInflight.get(inflightKey)
   if (inflight) return inflight
-  const run = new Promise<SessionDayScan[] | null>((resolve) => {
-    execFile(
-      sshBin,
-      [...buildSshArgs(ssh, { usage: 'oneshot' }), remoteWorkLogScript(days)],
-      { timeout: REMOTE_WORK_LOG_TIMEOUT_MS, windowsHide: true, maxBuffer: 64 * 1024 * 1024 },
-      (err, stdout) => {
-        if (err) {
-          resolve(null)
-          return
-        }
-        try {
-          const parsed = JSON.parse(stdout.trim() || '[]') as SessionDayScan[]
-          resolve(Array.isArray(parsed) ? parsed : null)
-        } catch {
-          resolve(null)
-        }
+  const run = execSessionSsh(
+    ssh,
+    remoteWorkLogScript(days),
+    REMOTE_WORK_LOG_TIMEOUT_MS,
+    64 * 1024 * 1024
+  )
+    .then((stdout): SessionDayScan[] | null => {
+      if (stdout === null) return null
+      try {
+        const parsed = JSON.parse(stdout.trim() || '[]') as SessionDayScan[]
+        return Array.isArray(parsed) ? parsed : null
+      } catch {
+        return null
       }
-    )
-  })
+    })
     .then((sessions) => {
       // 연결 실패면 옛 결과라도 돌려준다 — 서버가 잠깐 끊겼다고 원격 기록이 통째로 사라지지 않게.
       if (!sessions) return remoteWorkLogCache.get(key)?.sessions ?? []
@@ -2013,7 +2027,7 @@ async function cachedRemoteWorkLog(ssh: SshConn, days: number): Promise<SessionD
 
 // 작업일지·사건별 이력 공용 transcript 스캔 수집.
 // waitRemote=false면 원격 스캔은 캐시만 쓰고 만료 시 배경 갱신한다.
-async function collectWorkLogScans(days: number, waitRemote: boolean): Promise<WorkLogScanSource[]> {
+async function collectWorkLogScans(days: number, waitRemote: boolean, force = false): Promise<WorkLogScanSource[]> {
   const [settings, local] = await Promise.all([
     getSettings().catch(() => ({}) as { sshProfiles?: SshProfile[] }),
     scanLocalWorkLog(days)
@@ -2024,8 +2038,8 @@ async function collectWorkLogScans(days: number, waitRemote: boolean): Promise<W
       // 트랜스크립트 스캔과 병렬로 원격 인덱스도 동기화 — 제목·요약·사건 연결이 함께 온다.
       const sessions = waitRemote
         ? await Promise.all([
-            scanRemoteWorkLog(p, days).catch(() => [] as SessionDayScan[]),
-            syncRemoteSessionIndex(p).catch(() => {})
+            scanRemoteWorkLog(p, days, force).catch(() => [] as SessionDayScan[]),
+            syncRemoteSessionIndex(p, force ? 0 : REMOTE_INDEX_SYNC_TTL_MS).catch(() => {})
           ]).then(([s]) => s)
         : await cachedRemoteWorkLog(p, days)
       return { sourceKey: remoteSourceKey(p), profileId: p.id, sshLabel: p.label, sessions }
@@ -2068,9 +2082,9 @@ function syntheticScanMetas(
 export async function listWorkLog(
   days = 30,
   cards: WorkLogBoardCard[] = [],
-  options: { quick?: boolean } = {}
+  options: { quick?: boolean; force?: boolean } = {}
 ): Promise<WorkLogDay[]> {
-  const scans = await collectWorkLogScans(days, !options.quick)
+  const scans = await collectWorkLogScans(days, !options.quick, options.force === true)
   // 인덱스는 원격 동기화(collectWorkLogScans 내)가 끝난 뒤 읽어야 방금 당겨온 제목·요약이 보인다.
   const entries = await readSessionIndex()
   return mergeWorkLog(scans, entries, Date.now(), days, cards)
@@ -2186,7 +2200,52 @@ export async function listWorkLogDepartments(): Promise<WorkLogDepartment[]> {
   return [...byName.values()]
 }
 
-// ── PC↔모바일 세션 보드 상태(오버라이드 + 실시간 열린 탭 현황) 공용 파일 동기화 ──
+// ── PC↔모바일·다중 기기 세션 보드 상태(오버라이드 + 실시간 열린 탭 현황) 공용 파일 동기화 ──
+
+let cachedSyncDeviceId: string | null = null
+let syncDeviceIdPromise: Promise<string> | null = null
+
+async function getSyncDeviceId(): Promise<string> {
+  if (cachedSyncDeviceId) return cachedSyncDeviceId
+  if (!syncDeviceIdPromise) {
+    syncDeviceIdPromise = (async () => {
+      try {
+        const file = join(app.getPath('userData'), 'device-id.txt')
+        try {
+          const existing = (await readFile(file, 'utf8')).trim()
+          if (/^[a-zA-Z0-9._-]{8,128}$/.test(existing)) {
+            cachedSyncDeviceId = existing
+            return existing
+          }
+        } catch {
+          /* create below */
+        }
+        const created = `${hostname().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 32) || 'device'}-${randomUUID()}`
+        await mkdir(dirname(file), { recursive: true })
+        await writeFile(file, created, { encoding: 'utf8', mode: 0o600 })
+        cachedSyncDeviceId = created
+        return created
+      } catch {
+        const fallback = `${hostname().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 32) || 'device'}-${randomUUID()}`
+        cachedSyncDeviceId = fallback
+        return fallback
+      }
+    })()
+  }
+  return syncDeviceIdPromise
+}
+
+function dedupeSshProfilesByHost(profiles: SshProfile[]): { profile: SshProfile; profileIds: Set<string>; hostKey: string }[] {
+  const byHost = new Map<string, { profile: SshProfile; profileIds: Set<string>; hostKey: string }>()
+  for (const p of profiles) {
+    if (!p?.host || !p?.user) continue
+    const hostKey = portableHostKey(p)
+    const existing = byHost.get(hostKey)
+    if (existing) existing.profileIds.add(p.id)
+    else byHost.set(hostKey, { profile: p, profileIds: new Set([p.id]), hostKey })
+  }
+  return [...byHost.values()]
+}
 
 function sharedBoardStatePath(): string {
   return join(homedir(), '.claude', 'legal-terminal-board-state.json')
@@ -2228,109 +2287,214 @@ function mergeBoardOverridesMap(
   return sanitizeBoardOverrides({ ...a, ...b })
 }
 
-async function readLocalBoardState(): Promise<{
+function sanitizeDeviceBuckets(raw: unknown, now = Date.now()): Record<string, DeviceLiveSnapshotsBucket> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const entries: [string, DeviceLiveSnapshotsBucket][] = []
+  for (const [devId, bucket] of Object.entries(raw as Record<string, unknown>)) {
+    if (!devId || !bucket || typeof bucket !== 'object' || Array.isArray(bucket)) continue
+    const b = bucket as { updatedAt?: unknown; snapshots?: unknown }
+    const updatedAt = typeof b.updatedAt === 'number' && Number.isFinite(b.updatedAt) ? Math.trunc(b.updatedAt) : 0
+    if (updatedAt > 0 && now - updatedAt > 24 * 60 * 60_000) continue
+    entries.push([devId, { updatedAt, snapshots: sanitizeLiveSnapshotsList(b.snapshots, 300) }])
+  }
+  entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+  return Object.fromEntries(entries.slice(0, 16))
+}
+
+function combineDeviceBucketsToLiveSnapshots(buckets: Record<string, DeviceLiveSnapshotsBucket>): LiveSessionSnapshot[] {
+  const ordered = Object.values(buckets).sort((a, b) => b.updatedAt - a.updatedAt)
+  const seen = new Set<string>()
+  const out: LiveSessionSnapshot[] = []
+  for (const bucket of ordered) {
+    for (const snap of bucket.snapshots) {
+      const key = snap.sessionId ? `sid:${snap.profileId ?? 'local'}:${snap.sessionId}` : `tab:${snap.deviceId ?? ''}:${snap.tabId}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(snap)
+      if (out.length >= 300) return out
+    }
+  }
+  return out
+}
+
+function dedupeRemoteLiveSnapshots(lists: LiveSessionSnapshot[][]): LiveSessionSnapshot[] {
+  const seen = new Set<string>()
+  const out: LiveSessionSnapshot[] = []
+  for (const list of lists) {
+    for (const snap of list) {
+      const key = snap.sessionId
+        ? `sid:${snap.profileId ?? 'local'}:${snap.sessionId}`
+        : `tab:${snap.profileId ?? 'local'}:${snap.deviceId ?? ''}:${snap.tabId}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(snap)
+      if (out.length >= 300) return out
+    }
+  }
+  return out
+}
+
+interface LocalBoardStateFile {
   version: 1
   updatedAt: number
   overrides: Record<string, { state: 'done' | 'review'; at: number }>
-  liveSnapshots?: unknown[]
-}> {
+  liveSnapshots?: LiveSessionSnapshot[]
+  liveSnapshotsByDevice?: Record<string, DeviceLiveSnapshotsBucket>
+  remoteLiveSnapshots: LiveSessionSnapshot[]
+}
+
+async function readLocalBoardState(localDeviceId: string): Promise<LocalBoardStateFile> {
   try {
     const raw = JSON.parse(await readFile(sharedBoardStatePath(), 'utf8')) as {
       version?: number
       updatedAt?: number
       overrides?: unknown
       liveSnapshots?: unknown
+      liveSnapshotsByDevice?: unknown
     }
+    const buckets = sanitizeDeviceBuckets(raw?.liveSnapshotsByDevice)
+    const ownSnapshots = buckets[localDeviceId]?.snapshots
     return {
       version: 1,
       updatedAt: typeof raw?.updatedAt === 'number' ? raw.updatedAt : 0,
       overrides: sanitizeBoardOverrides(raw?.overrides),
-      liveSnapshots: Array.isArray(raw?.liveSnapshots) ? raw.liveSnapshots : undefined
+      liveSnapshots: ownSnapshots ?? (Array.isArray(raw?.liveSnapshots) ? sanitizeLiveSnapshotsList(raw.liveSnapshots) : undefined),
+      liveSnapshotsByDevice: Object.keys(buckets).length ? buckets : undefined,
+      remoteLiveSnapshots: extractOtherDeviceLiveSnapshots(raw, localDeviceId)
     }
   } catch {
-    return { version: 1, updatedAt: 0, overrides: {} }
+    return { version: 1, updatedAt: 0, overrides: {}, remoteLiveSnapshots: [] }
   }
 }
 
-function readRemoteBoardStateOverSsh(ssh: SshConn): Promise<Record<string, { state: 'done' | 'review'; at: number }>> {
-  return new Promise((resolve) => {
-    const cmd = "cat \"$HOME/.claude/legal-terminal-board-state.json\" 2>/dev/null || true"
-    execFile(
-      sshBin,
-      [...buildSshArgs(ssh, { usage: 'oneshot' }), cmd],
-      { timeout: 12_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
-      (err, stdout) => {
-        if (err || !stdout.trim()) {
-          resolve({})
-          return
-        }
-        try {
-          const parsed = JSON.parse(stdout.trim()) as { overrides?: unknown }
-          resolve(sanitizeBoardOverrides(parsed?.overrides))
-        } catch {
-          resolve({})
-        }
-      }
-    )
-  })
+async function readRemoteBoardStateOverSsh(
+  profile: SshProfile,
+  localDeviceId: string
+): Promise<{ overrides: Record<string, { state: 'done' | 'review'; at: number }>; remoteLiveSnapshots: LiveSessionSnapshot[] }> {
+  const cmd = 'cat "$HOME/.claude/legal-terminal-board-state.json" 2>/dev/null || true'
+  const stdout = await execSessionSsh(profile, cmd, 12_000, 4 * 1024 * 1024)
+  if (!stdout || !stdout.trim()) return { overrides: {}, remoteLiveSnapshots: [] }
+  try {
+    const parsed = JSON.parse(stdout.trim()) as {
+      overrides?: unknown
+      updatedAt?: unknown
+      liveSnapshots?: unknown
+      liveSnapshotsByDevice?: unknown
+    }
+    return {
+      overrides: sanitizeBoardOverrides(parsed?.overrides),
+      remoteLiveSnapshots: extractOtherDeviceLiveSnapshots(parsed, localDeviceId, {
+        profileId: profile.id,
+        sshLabel: profile.label
+      })
+    }
+  } catch {
+    return { overrides: {}, remoteLiveSnapshots: [] }
+  }
+}
+
+function remoteBoardMergeCommand(): string {
+  const py = [
+    'import json, os, sys, time',
+    "incoming = json.loads(sys.stdin.read() or '{}')",
+    "path = os.path.expanduser('~/.claude/legal-terminal-board-state.json')",
+    "cur = {'version': 1, 'updatedAt': 0, 'overrides': {}}",
+    'try:',
+    "    with open(path, encoding='utf-8') as fh:",
+    '        loaded = json.load(fh)',
+    '        if isinstance(loaded, dict): cur = loaded',
+    'except Exception: pass',
+    'now_ms = int(time.time() * 1000)',
+    'merged = {}',
+    'def put(k, v):',
+    '    prev = merged.get(k)',
+    "    if not prev or v['at'] >= prev['at']: merged[k] = v",
+    "for src in (cur.get('overrides'), incoming.get('overrides')):",
+    '    if not isinstance(src, dict): continue',
+    '    for k, v in src.items():',
+    '        if not isinstance(k, str) or not k or not isinstance(v, dict): continue',
+    "        st = v.get('state'); at = v.get('at')",
+    "        if st not in ('done', 'review') or not isinstance(at, (int, float)): continue",
+    "        entry = {'state': st, 'at': int(at)}",
+    '        put(k, entry)',
+    "        if k.startswith('session:') and k.rfind(':') > 8: put('sid:' + k[k.rfind(':')+1:], entry)",
+    "top = dict(sorted(merged.items(), key=lambda kv: kv[1]['at'], reverse=True)[:600])",
+    "cur['version'] = 1",
+    "cur['updatedAt'] = now_ms",
+    "cur['overrides'] = top",
+    "dev_id = incoming.get('deviceId') if isinstance(incoming.get('deviceId'), str) and incoming.get('deviceId') else 'legacy'",
+    "buckets = cur.get('liveSnapshotsByDevice') if isinstance(cur.get('liveSnapshotsByDevice'), dict) else {}",
+    "if not buckets and isinstance(cur.get('liveSnapshots'), list) and cur.get('liveSnapshots'):",
+    "    prev_at = int(cur.get('updatedAt') or now_ms)",
+    "    if now_ms - prev_at <= 86400000: buckets['legacy'] = {'updatedAt': prev_at, 'snapshots': cur['liveSnapshots'][:300]}",
+    'clean_buckets = {}',
+    'for dk, bv in buckets.items():',
+    '    if not isinstance(dk, str) or not dk or not isinstance(bv, dict): continue',
+    "    bat = bv.get('updatedAt'); bsnaps = bv.get('snapshots')",
+    '    if not isinstance(bat, (int, float)) or not isinstance(bsnaps, list): continue',
+    '    if now_ms - int(bat) > 86400000: continue',
+    "    clean_buckets[dk] = {'updatedAt': int(bat), 'snapshots': bsnaps[:300]}",
+    "if isinstance(incoming.get('liveSnapshots'), list):",
+    "    clean_buckets[dev_id] = {'updatedAt': now_ms, 'snapshots': incoming['liveSnapshots'][:300]}",
+    "sorted_buckets = dict(sorted(clean_buckets.items(), key=lambda kv: kv[1]['updatedAt'], reverse=True)[:16])",
+    "cur['liveSnapshotsByDevice'] = sorted_buckets",
+    'combined = []; seen = set()',
+    'for bv in sorted_buckets.values():',
+    "    for s in bv['snapshots']:",
+    '        if not isinstance(s, dict): continue',
+    "        sid = s.get('sessionId'); tid = s.get('tabId')",
+    "        k = ('sid:' + str(sid)) if isinstance(sid, str) and sid else ('tab:' + str(s.get('deviceId') or '') + ':' + str(tid or ''))",
+    '        if k in seen: continue',
+    '        seen.add(k); combined.append(s)',
+    '        if len(combined) >= 300: break',
+    '    if len(combined) >= 300: break',
+    "cur['liveSnapshots'] = combined",
+    'os.makedirs(os.path.dirname(path), exist_ok=True)',
+    "tmp = path + '.' + str(os.getpid()) + '.tmp'",
+    "with open(tmp, 'w', encoding='utf-8') as fh: json.dump(cur, fh, ensure_ascii=False)",
+    'os.replace(tmp, path)',
+    "print(json.dumps({'overrides': top, 'updatedAt': now_ms, 'liveSnapshotsByDevice': sorted_buckets}, ensure_ascii=False))"
+  ].join('\n')
+  return [
+    'mkdir -p "$HOME/.claude" 2>/dev/null',
+    'command -v python3 >/dev/null 2>&1 || exit 0',
+    `python3 -c ${shq(py)}`
+  ].join('\n')
 }
 
 function pushRemoteBoardStateOverSsh(
-  ssh: SshConn,
-  payload: { overrides: Record<string, { state: 'done' | 'review'; at: number }>; liveSnapshots?: unknown[] }
-): Promise<Record<string, { state: 'done' | 'review'; at: number }>> {
+  profile: SshProfile,
+  payload: {
+    deviceId: string
+    overrides: Record<string, { state: 'done' | 'review'; at: number }>
+    liveSnapshots?: LiveSessionSnapshot[]
+  }
+): Promise<{ overrides: Record<string, { state: 'done' | 'review'; at: number }>; remoteLiveSnapshots: LiveSessionSnapshot[] }> {
   return new Promise((resolve) => {
-    const py = [
-      'command -v python3 >/dev/null 2>&1 || exit 0',
-      "python3 - <<'PY'",
-      'import json, os, sys, time',
-      "incoming = json.loads(sys.stdin.read() or '{}')",
-      "path = os.path.expanduser('~/.claude/legal-terminal-board-state.json')",
-      "cur = {'version': 1, 'updatedAt': 0, 'overrides': {}}",
-      'try:',
-      "    with open(path, encoding='utf-8') as fh:",
-      '        loaded = json.load(fh)',
-      '        if isinstance(loaded, dict): cur = loaded',
-      'except Exception: pass',
-      'merged = {}',
-      'def put(k, v):',
-      '    prev = merged.get(k)',
-      "    if not prev or v['at'] >= prev['at']: merged[k] = v",
-      "for src in (cur.get('overrides'), incoming.get('overrides')):",
-      '    if not isinstance(src, dict): continue',
-      '    for k, v in src.items():',
-      '        if not isinstance(k, str) or not k or not isinstance(v, dict): continue',
-      "        st = v.get('state'); at = v.get('at')",
-      "        if st not in ('done', 'review') or not isinstance(at, (int, float)): continue",
-      "        entry = {'state': st, 'at': int(at)}",
-      '        put(k, entry)',
-      "        if k.startswith('session:') and k.rfind(':') > 8: put('sid:' + k[k.rfind(':')+1:], entry)",
-      "top = dict(sorted(merged.items(), key=lambda kv: kv[1]['at'], reverse=True)[:600])",
-      "cur['version'] = 1",
-      "cur['updatedAt'] = int(time.time() * 1000)",
-      "cur['overrides'] = top",
-      "if isinstance(incoming.get('liveSnapshots'), list): cur['liveSnapshots'] = incoming['liveSnapshots'][:300]",
-      'os.makedirs(os.path.dirname(path), exist_ok=True)',
-      "tmp = path + '.' + str(os.getpid()) + '.tmp'",
-      "with open(tmp, 'w', encoding='utf-8') as fh: json.dump(cur, fh, ensure_ascii=False)",
-      'os.replace(tmp, path)',
-      "print(json.dumps({'overrides': top}, ensure_ascii=False))",
-      'PY'
-    ].join('\n')
     const child = execFile(
       sshBin,
-      [...buildSshArgs(ssh, { usage: 'oneshot' }), py],
+      [...buildSshArgs(profile, { usage: 'oneshot' }), remoteBoardMergeCommand()],
       { timeout: 15_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout) => {
         if (err || !stdout.trim()) {
-          resolve({})
+          resolve({ overrides: {}, remoteLiveSnapshots: [] })
           return
         }
         try {
-          const parsed = JSON.parse(stdout.trim()) as { overrides?: unknown }
-          resolve(sanitizeBoardOverrides(parsed?.overrides))
+          const parsed = JSON.parse(stdout.trim()) as {
+            overrides?: unknown
+            updatedAt?: unknown
+            liveSnapshotsByDevice?: unknown
+          }
+          resolve({
+            overrides: sanitizeBoardOverrides(parsed?.overrides),
+            remoteLiveSnapshots: extractOtherDeviceLiveSnapshots(parsed, payload.deviceId, {
+              profileId: profile.id,
+              sshLabel: profile.label
+            })
+          })
         } catch {
-          resolve({})
+          resolve({ overrides: {}, remoteLiveSnapshots: [] })
         }
       }
     )
@@ -2375,46 +2539,6 @@ async function writeAtomicJson(file: string, data: unknown): Promise<void> {
   await rename(tmp, file)
 }
 
-function sanitizeActivityMap(raw: unknown): Record<string, PersistedActivityTimestamps> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-  const out: Record<string, PersistedActivityTimestamps> = {}
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (!k || !v || typeof v !== 'object' || Array.isArray(v)) continue
-    const rec = v as { updatedAt?: unknown; lastPromptAt?: unknown }
-    const updatedAt = typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) && rec.updatedAt > 0
-      ? Math.trunc(rec.updatedAt)
-      : undefined
-    const lastPromptAt = typeof rec.lastPromptAt === 'number' && Number.isFinite(rec.lastPromptAt) && rec.lastPromptAt > 0
-      ? Math.trunc(rec.lastPromptAt)
-      : undefined
-    if (updatedAt || lastPromptAt) {
-      out[k] = { ...(updatedAt ? { updatedAt } : {}), ...(lastPromptAt ? { lastPromptAt } : {}) }
-    }
-  }
-  const entries = Object.entries(out)
-  if (entries.length <= 400) return out
-  entries.sort((a, b) => Math.max(b[1].updatedAt ?? 0, b[1].lastPromptAt ?? 0) - Math.max(a[1].updatedAt ?? 0, a[1].lastPromptAt ?? 0))
-  return Object.fromEntries(entries.slice(0, 400))
-}
-
-function mergeActivityMap(
-  base: Record<string, PersistedActivityTimestamps>,
-  incoming?: Record<string, PersistedActivityTimestamps>
-): Record<string, PersistedActivityTimestamps> {
-  if (!incoming) return base
-  const merged: Record<string, PersistedActivityTimestamps> = { ...base }
-  for (const [k, v] of Object.entries(incoming)) {
-    if (!k || !v) continue
-    const prev = merged[k]
-    const updatedAt = Math.max(prev?.updatedAt ?? 0, v.updatedAt ?? 0) || undefined
-    const lastPromptAt = Math.max(prev?.lastPromptAt ?? 0, v.lastPromptAt ?? 0) || undefined
-    if (updatedAt || lastPromptAt) {
-      merged[k] = { ...(updatedAt ? { updatedAt } : {}), ...(lastPromptAt ? { lastPromptAt } : {}) }
-    }
-  }
-  return sanitizeActivityMap(merged)
-}
-
 function sanitizeBoardUiState(raw: unknown): PersistedActivityState['boardUi'] {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const rec = raw as Record<string, unknown>
@@ -2454,7 +2578,7 @@ function sanitizeBoardUiState(raw: unknown): PersistedActivityState['boardUi'] {
   }
 }
 
-export async function loadTaskActivityState(): Promise<PersistedActivityState> {
+async function readLocalActivityState(): Promise<PersistedActivityState> {
   try {
     const raw = JSON.parse(await readFile(sharedActivityStatePath(), 'utf8')) as {
       updatedAt?: unknown
@@ -2466,14 +2590,167 @@ export async function loadTaskActivityState(): Promise<PersistedActivityState> {
       version: 1,
       updatedAt: typeof raw?.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
       sidebarActivity: {
-        cases: sanitizeActivityMap(raw?.sidebarActivity?.cases),
-        tasks: sanitizeActivityMap(raw?.sidebarActivity?.tasks)
+        cases: sanitizePortableActivityMap(raw?.sidebarActivity?.cases),
+        tasks: sanitizePortableActivityMap(raw?.sidebarActivity?.tasks)
       },
-      sessionVisits: Array.isArray(raw?.sessionVisits) ? raw.sessionVisits.slice(0, 80) : undefined,
+      sessionVisits: Array.isArray(raw?.sessionVisits) ? sanitizePortableSessionVisits(raw.sessionVisits, 80) : undefined,
       boardUi: sanitizeBoardUiState(raw?.boardUi)
     }
   } catch {
     return { version: 1, updatedAt: 0, sidebarActivity: { cases: {}, tasks: {} } }
+  }
+}
+
+async function readRemoteActivityStateOverSsh(
+  profile: SshProfile,
+  hostKey: string
+): Promise<PortableActivityPayload | null> {
+  const cmd = 'cat "$HOME/.claude/legal-terminal-activity-state.json" 2>/dev/null || true'
+  const stdout = await execSessionSsh(profile, cmd, 12_000, 4 * 1024 * 1024)
+  if (!stdout || !stdout.trim()) return null
+  try {
+    const parsed = JSON.parse(stdout.trim()) as {
+      sidebarActivity?: { cases?: unknown; tasks?: unknown }
+      sessionVisits?: unknown
+    }
+    return fromRemoteHostActivityState(parsed, hostKey)
+  } catch {
+    return null
+  }
+}
+
+function remoteActivityMergeCommand(): string {
+  const py = [
+    'import json, os, sys, time',
+    "incoming = json.loads(sys.stdin.read() or '{}')",
+    "path = os.path.expanduser('~/.claude/legal-terminal-activity-state.json')",
+    "cur = {'version': 1, 'updatedAt': 0, 'sidebarActivity': {'cases': {}, 'tasks': {}}}",
+    'try:',
+    "    with open(path, encoding='utf-8') as fh:",
+    '        loaded = json.load(fh)',
+    '        if isinstance(loaded, dict): cur = loaded',
+    'except Exception: pass',
+    'def merge_map(base, inc):',
+    '    out = {}',
+    '    for src in (base, inc):',
+    '        if not isinstance(src, dict): continue',
+    '        for k, v in src.items():',
+    '            if not isinstance(k, str) or not k or not isinstance(v, dict): continue',
+    "            u = v.get('updatedAt'); p = v.get('lastPromptAt')",
+    '            u = int(u) if isinstance(u, (int, float)) and u > 0 else 0',
+    '            p = int(p) if isinstance(p, (int, float)) and p > 0 else 0',
+    '            if not u and not p: continue',
+    '            prev = out.get(k) or {}',
+    "            nu = max(prev.get('updatedAt', 0), u)",
+    "            np = max(prev.get('lastPromptAt', 0), p)",
+    '            rec = {}',
+    "            if nu: rec['updatedAt'] = nu",
+    "            if np: rec['lastPromptAt'] = np",
+    '            out[k] = rec',
+    "    items = sorted(out.items(), key=lambda kv: max(kv[1].get('updatedAt', 0), kv[1].get('lastPromptAt', 0)), reverse=True)[:400]",
+    '    return dict(items)',
+    'def visit_key(v):',
+    "    sc = v.get('portableScope') or v.get('scope') or ''",
+    "    t = v.get('task') if isinstance(v.get('task'), dict) else {}",
+    "    tid = t.get('sessionId') or t.get('id') or ''",
+    '    return (str(sc), str(tid))',
+    'def valid_visit(v):',
+    '    if not isinstance(v, dict): return False',
+    "    t = v.get('task')",
+    "    return isinstance(v.get('scope'), str) and bool(v.get('scope')) and isinstance(v.get('openedAt'), (int, float)) and isinstance(t, dict) and isinstance(t.get('id'), str) and isinstance(t.get('title'), str)",
+    "cur_sa = cur.get('sidebarActivity') if isinstance(cur.get('sidebarActivity'), dict) else {}",
+    "inc_sa = incoming.get('sidebarActivity') if isinstance(incoming.get('sidebarActivity'), dict) else {}",
+    "cases = merge_map(cur_sa.get('cases'), inc_sa.get('cases'))",
+    "tasks = merge_map(cur_sa.get('tasks'), inc_sa.get('tasks'))",
+    'visits = [v for v in (cur.get("sessionVisits") if isinstance(cur.get("sessionVisits"), list) else []) if valid_visit(v)]',
+    'for iv in (incoming.get("sessionVisits") if isinstance(incoming.get("sessionVisits"), list) else []):',
+    '    if not valid_visit(iv): continue',
+    '    ik = visit_key(iv)',
+    '    matched = -1',
+    '    for idx, ev in enumerate(visits):',
+    '        if visit_key(ev) == ik: matched = idx; break',
+    '    if matched == -1: visits.append(iv)',
+    "    elif not visits[matched].get('hidden') and not iv.get('hidden') and iv['openedAt'] > visits[matched]['openedAt']:",
+    '        keep_scope = visits[matched]["scope"] if visits[matched]["scope"].startswith("{") else iv["scope"]',
+    '        nv = dict(iv); nv["scope"] = keep_scope',
+    '        visits[matched] = nv',
+    "visible = sorted([v for v in visits if not v.get('hidden')], key=lambda x: x['openedAt'], reverse=True)[:80]",
+    "hidden = [v for v in visits if v.get('hidden')][:80]",
+    'merged_visits = visible + hidden',
+    "cur['version'] = 1",
+    "cur['updatedAt'] = int(time.time() * 1000)",
+    "cur['sidebarActivity'] = {'cases': cases, 'tasks': tasks}",
+    "cur['sessionVisits'] = merged_visits",
+    'os.makedirs(os.path.dirname(path), exist_ok=True)',
+    "tmp = path + '.' + str(os.getpid()) + '.tmp'",
+    "with open(tmp, 'w', encoding='utf-8') as fh: json.dump(cur, fh, ensure_ascii=False)",
+    'os.replace(tmp, path)',
+    "print(json.dumps({'sidebarActivity': cur['sidebarActivity'], 'sessionVisits': merged_visits}, ensure_ascii=False))"
+  ].join('\n')
+  return [
+    'mkdir -p "$HOME/.claude" 2>/dev/null',
+    'command -v python3 >/dev/null 2>&1 || exit 0',
+    `python3 -c ${shq(py)}`
+  ].join('\n')
+}
+
+function pushRemoteActivityStateOverSsh(
+  profile: SshProfile,
+  hostKey: string,
+  payload: PortableActivityPayload
+): Promise<PortableActivityPayload | null> {
+  return new Promise((resolve) => {
+    const child = execFile(
+      sshBin,
+      [...buildSshArgs(profile, { usage: 'oneshot' }), remoteActivityMergeCommand()],
+      { timeout: 15_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout.trim()) {
+          resolve(null)
+          return
+        }
+        try {
+          const parsed = JSON.parse(stdout.trim()) as {
+            sidebarActivity?: { cases?: unknown; tasks?: unknown }
+            sessionVisits?: unknown
+          }
+          resolve(fromRemoteHostActivityState(parsed, hostKey))
+        } catch {
+          resolve(null)
+        }
+      }
+    )
+    child.stdin?.end(JSON.stringify(payload))
+  })
+}
+
+export async function loadTaskActivityState(): Promise<PersistedActivityState> {
+  const [local, settings] = await Promise.all([
+    readLocalActivityState(),
+    getSettings().catch(() => ({}) as { sshProfiles?: SshProfile[] })
+  ])
+  const hosts = dedupeSshProfilesByHost(settings.sshProfiles ?? [])
+  if (!hosts.length) return local
+  const remotes = await Promise.all(
+    hosts.map(({ profile, hostKey }) => readRemoteActivityStateOverSsh(profile, hostKey).catch(() => null))
+  )
+  let cases = local.sidebarActivity.cases
+  let tasks = local.sidebarActivity.tasks
+  let visits: PortableSessionVisit[] = sanitizePortableSessionVisits(local.sessionVisits, 80)
+  for (const remote of remotes) {
+    if (!remote) continue
+    cases = mergePortableActivityMap(cases, remote.sidebarActivity.cases)
+    tasks = mergePortableActivityMap(tasks, remote.sidebarActivity.tasks)
+    if (remote.sessionVisits.length) {
+      visits = mergePortableSessionVisits(visits, remote.sessionVisits, 80)
+    }
+  }
+  return {
+    version: 1,
+    updatedAt: Math.max(local.updatedAt, Date.now()),
+    sidebarActivity: { cases, tasks },
+    sessionVisits: visits.length ? visits : local.sessionVisits,
+    boardUi: local.boardUi
   }
 }
 
@@ -2486,23 +2763,75 @@ export function saveTaskActivityState(patch: {
   boardUi?: PersistedActivityState['boardUi']
 }): Promise<{ ok: boolean; state: PersistedActivityState }> {
   const run = async (): Promise<{ ok: boolean; state: PersistedActivityState }> => {
-    const current = await loadTaskActivityState()
-    const next: PersistedActivityState = {
+    const [current, settings] = await Promise.all([
+      readLocalActivityState(),
+      getSettings().catch(() => ({}) as { sshProfiles?: SshProfile[] })
+    ])
+    let nextCases = mergePortableActivityMap(
+      current.sidebarActivity.cases,
+      sanitizePortableActivityMap(patch?.sidebarActivity?.cases)
+    )
+    let nextTasks = mergePortableActivityMap(
+      current.sidebarActivity.tasks,
+      sanitizePortableActivityMap(patch?.sidebarActivity?.tasks)
+    )
+    let nextVisits: PortableSessionVisit[] = Array.isArray(patch?.sessionVisits)
+      ? sanitizePortableSessionVisits(patch.sessionVisits, 80)
+      : sanitizePortableSessionVisits(current.sessionVisits, 80)
+    let next: PersistedActivityState = {
       version: 1,
       updatedAt: Date.now(),
-      sidebarActivity: {
-        cases: mergeActivityMap(current.sidebarActivity.cases, sanitizeActivityMap(patch?.sidebarActivity?.cases)),
-        tasks: mergeActivityMap(current.sidebarActivity.tasks, sanitizeActivityMap(patch?.sidebarActivity?.tasks))
-      },
-      sessionVisits: Array.isArray(patch?.sessionVisits) ? patch.sessionVisits.slice(0, 80) : current.sessionVisits,
+      sidebarActivity: { cases: nextCases, tasks: nextTasks },
+      sessionVisits: nextVisits.length || Array.isArray(patch?.sessionVisits) ? nextVisits : current.sessionVisits,
       boardUi: patch && 'boardUi' in patch ? sanitizeBoardUiState(patch.boardUi) : current.boardUi
     }
+    let localOk = false
     try {
       await writeAtomicJson(sharedActivityStatePath(), next)
-      return { ok: true, state: next }
+      localOk = true
     } catch {
-      return { ok: false, state: next }
+      localOk = false
     }
+    const syncablePatch = Boolean(patch?.sidebarActivity || Array.isArray(patch?.sessionVisits))
+    const hosts = syncablePatch ? dedupeSshProfilesByHost(settings.sshProfiles ?? []) : []
+    if (hosts.length) {
+      const remoteResults = await Promise.all(
+        hosts.map(({ profile, hostKey }) => {
+          const hostPatch = toRemoteHostActivityPatch(next, hostKey)
+          const hasData =
+            Object.keys(hostPatch.sidebarActivity.cases).length > 0 ||
+            Object.keys(hostPatch.sidebarActivity.tasks).length > 0 ||
+            hostPatch.sessionVisits.length > 0
+          if (!hasData) return Promise.resolve(null)
+          return pushRemoteActivityStateOverSsh(profile, hostKey, hostPatch).catch(() => null)
+        })
+      )
+      const beforeJson = JSON.stringify([nextCases, nextTasks, nextVisits])
+      for (const remote of remoteResults) {
+        if (!remote) continue
+        nextCases = mergePortableActivityMap(nextCases, remote.sidebarActivity.cases)
+        nextTasks = mergePortableActivityMap(nextTasks, remote.sidebarActivity.tasks)
+        if (remote.sessionVisits.length) {
+          nextVisits = mergePortableSessionVisits(nextVisits, remote.sessionVisits, 80)
+        }
+      }
+      if (JSON.stringify([nextCases, nextTasks, nextVisits]) !== beforeJson) {
+        next = {
+          version: 1,
+          updatedAt: Date.now(),
+          sidebarActivity: { cases: nextCases, tasks: nextTasks },
+          sessionVisits: nextVisits,
+          boardUi: next.boardUi
+        }
+        try {
+          await writeAtomicJson(sharedActivityStatePath(), next)
+          localOk = true
+        } catch {
+          /* keep previous localOk */
+        }
+      }
+    }
+    return { ok: localOk, state: next }
   }
   const queued = activityStateWriteChain.then(run, run)
   activityStateWriteChain = queued.then(() => undefined, () => undefined)
@@ -2513,23 +2842,32 @@ export async function loadSharedBoardState(): Promise<{
   version: 1
   updatedAt: number
   overrides: Record<string, { state: 'done' | 'review'; at: number }>
-  liveSnapshots?: unknown[]
+  liveSnapshots?: LiveSessionSnapshot[]
+  remoteLiveSnapshots?: LiveSessionSnapshot[]
 }> {
+  const deviceId = await getSyncDeviceId()
   const [local, settings] = await Promise.all([
-    readLocalBoardState(),
+    readLocalBoardState(deviceId),
     getSettings().catch(() => ({}) as { sshProfiles?: SshProfile[] })
   ])
-  const profiles = settings.sshProfiles ?? []
-  const remoteOverridesList = await Promise.all(
-    profiles.map((p) => readRemoteBoardStateOverSsh(p).catch(() => ({})))
+  const hosts = dedupeSshProfilesByHost(settings.sshProfiles ?? [])
+  const remoteResults = await Promise.all(
+    hosts.map(({ profile }) =>
+      readRemoteBoardStateOverSsh(profile, deviceId).catch(() => ({ overrides: {}, remoteLiveSnapshots: [] }))
+    )
   )
-  let merged = local.overrides
-  for (const r of remoteOverridesList) merged = mergeBoardOverridesMap(merged, r)
+  let mergedOverrides = local.overrides
+  const remoteLiveLists: LiveSessionSnapshot[][] = [local.remoteLiveSnapshots]
+  for (const r of remoteResults) {
+    mergedOverrides = mergeBoardOverridesMap(mergedOverrides, r.overrides)
+    if (r.remoteLiveSnapshots.length) remoteLiveLists.push(r.remoteLiveSnapshots)
+  }
   return {
     version: 1,
     updatedAt: Math.max(local.updatedAt, Date.now()),
-    overrides: merged,
-    liveSnapshots: local.liveSnapshots
+    overrides: mergedOverrides,
+    liveSnapshots: local.liveSnapshots,
+    remoteLiveSnapshots: dedupeRemoteLiveSnapshots(remoteLiveLists)
   }
 }
 
@@ -2542,7 +2880,8 @@ export function saveSharedBoardState(patch: {
     version: 1
     updatedAt: number
     overrides: Record<string, { state: 'done' | 'review'; at: number }>
-    liveSnapshots?: unknown[]
+    liveSnapshots?: LiveSessionSnapshot[]
+    remoteLiveSnapshots?: LiveSessionSnapshot[]
   }
 }> {
   const run = async (): Promise<{
@@ -2551,64 +2890,96 @@ export function saveSharedBoardState(patch: {
       version: 1
       updatedAt: number
       overrides: Record<string, { state: 'done' | 'review'; at: number }>
-      liveSnapshots?: unknown[]
+      liveSnapshots?: LiveSessionSnapshot[]
+      remoteLiveSnapshots?: LiveSessionSnapshot[]
     }
   }> => {
+    const deviceId = await getSyncDeviceId()
     const [current, settings] = await Promise.all([
-      readLocalBoardState(),
+      readLocalBoardState(deviceId),
       getSettings().catch(() => ({}) as { sshProfiles?: SshProfile[] })
     ])
+    const now = Date.now()
     let nextOverrides = patch?.overrides
       ? mergeBoardOverridesMap(current.overrides, sanitizeBoardOverrides(patch.overrides))
       : current.overrides
-    const nextLive = Array.isArray(patch?.liveSnapshots) ? patch.liveSnapshots.slice(0, 300) : current.liveSnapshots
+    const hasLivePatch = Array.isArray(patch?.liveSnapshots)
+    const nextOwnLive = hasLivePatch
+      ? sanitizeLiveSnapshotsList(patch.liveSnapshots, 300).map((s) => ({ ...s, deviceId }))
+      : current.liveSnapshots
+    const nextBuckets: Record<string, DeviceLiveSnapshotsBucket> = { ...(current.liveSnapshotsByDevice ?? {}) }
+    if (hasLivePatch && nextOwnLive) {
+      nextBuckets[deviceId] = { updatedAt: now, snapshots: nextOwnLive }
+    }
+    const combinedLocalLive = Object.keys(nextBuckets).length
+      ? combineDeviceBucketsToLiveSnapshots(nextBuckets)
+      : nextOwnLive
     const file = sharedBoardStatePath()
-    let next = {
+    const diskPayload = {
       version: 1 as const,
-      updatedAt: Date.now(),
+      updatedAt: now,
       overrides: nextOverrides,
-      liveSnapshots: nextLive
+      liveSnapshots: combinedLocalLive,
+      ...(Object.keys(nextBuckets).length ? { liveSnapshotsByDevice: nextBuckets } : {})
     }
     let localOk = false
     // Persist locally immediately BEFORE waiting on SSH so a crash or hang never drops board state.
     try {
-      await writeAtomicJson(file, next)
+      await writeAtomicJson(file, diskPayload)
       localOk = true
     } catch {
       localOk = false
     }
-    const profiles = settings.sshProfiles ?? []
-    if (profiles.length) {
+    const hosts = dedupeSshProfilesByHost(settings.sshProfiles ?? [])
+    const remoteLiveLists: LiveSessionSnapshot[][] = [current.remoteLiveSnapshots]
+    if (hosts.length) {
       const remoteMerged = await Promise.all(
-        profiles.map((p) => {
-          const profileLive = nextLive?.filter((item) => {
-            const rec = item as { profileId?: string } | null
-            return !rec?.profileId || rec.profileId === p.id
-          })
-          return pushRemoteBoardStateOverSsh(p, {
+        hosts.map(({ profile, profileIds }) => {
+          // Only push sessions that actually belong to this SSH host, in host-canonical plain-path form.
+          const hostLive =
+            hasLivePatch && nextOwnLive
+              ? nextOwnLive
+                  .filter((item) => Boolean(item.profileId && profileIds.has(item.profileId)))
+                  .map(({ profileId: _pid, sshLabel: _lbl, remoteLive: _rl, ...rest }) => ({
+                    ...rest,
+                    deviceId
+                  }))
+              : undefined
+          return pushRemoteBoardStateOverSsh(profile, {
+            deviceId,
             overrides: nextOverrides,
-            liveSnapshots: profileLive
-          }).catch(() => ({}))
+            ...(hostLive !== undefined ? { liveSnapshots: hostLive } : {})
+          }).catch(() => ({ overrides: {}, remoteLiveSnapshots: [] }))
         })
       )
       const beforeRemoteJson = JSON.stringify(nextOverrides)
-      for (const r of remoteMerged) nextOverrides = mergeBoardOverridesMap(nextOverrides, r)
+      for (const r of remoteMerged) {
+        nextOverrides = mergeBoardOverridesMap(nextOverrides, r.overrides)
+        if (r.remoteLiveSnapshots.length) remoteLiveLists.push(r.remoteLiveSnapshots)
+      }
       if (JSON.stringify(nextOverrides) !== beforeRemoteJson) {
-        next = {
-          version: 1 as const,
-          updatedAt: Date.now(),
-          overrides: nextOverrides,
-          liveSnapshots: nextLive
-        }
         try {
-          await writeAtomicJson(file, next)
+          await writeAtomicJson(file, {
+            ...diskPayload,
+            updatedAt: Date.now(),
+            overrides: nextOverrides
+          })
           localOk = true
         } catch {
           // keep previous localOk
         }
       }
     }
-    return { ok: localOk, state: next }
+    return {
+      ok: localOk,
+      state: {
+        version: 1 as const,
+        updatedAt: Date.now(),
+        overrides: nextOverrides,
+        liveSnapshots: nextOwnLive,
+        remoteLiveSnapshots: dedupeRemoteLiveSnapshots(remoteLiveLists)
+      }
+    }
   }
   const queued = boardStateWriteChain.then(run, run)
   boardStateWriteChain = queued.then(() => undefined, () => undefined)

@@ -18,11 +18,18 @@ export interface SessionBoardOverride {
 
 export type SessionBoardOverrides = Record<string, SessionBoardOverride>
 
+export interface DeviceLiveSnapshotsBucket {
+  updatedAt: number
+  snapshots: LiveSessionSnapshot[]
+}
+
 export interface SharedBoardState {
   version: 1
   updatedAt: number
   overrides: SessionBoardOverrides
   liveSnapshots?: LiveSessionSnapshot[]
+  liveSnapshotsByDevice?: Record<string, DeviceLiveSnapshotsBucket>
+  remoteLiveSnapshots?: LiveSessionSnapshot[]
 }
 
 function extractSessionIdFromOverrideKey(key: string): string | undefined {
@@ -101,6 +108,10 @@ export interface LiveSessionSnapshot {
   attention: boolean
   createdAt?: number
   updatedAt?: number
+  /** True when this live snapshot was synced from another device via SSH/shared file. */
+  remoteLive?: boolean
+  deviceId?: string
+  syncedAt?: number
 }
 
 export interface SessionBoardItem {
@@ -108,6 +119,7 @@ export interface SessionBoardItem {
   overrideKey: string
   lane: SessionBoardLane
   isLive: boolean
+  isRemoteLive?: boolean
   tabId?: string
   sessionId?: string
   title: string
@@ -344,6 +356,197 @@ function mergeWorkLogDays(days: WorkLogDay[], cutoffMs: number): WorkLogItem[] {
   return [...bySession.values()]
 }
 
+const LIVE_SESSION_STATUSES = new Set<LiveSessionSnapshot['status']>([
+  'idle',
+  'working',
+  'done',
+  'doneWithoutReply',
+  'question',
+  'error'
+])
+
+/** Remote snapshots older than this are dropped so closed/abandoned devices do not linger forever. */
+export const REMOTE_LIVE_BUCKET_TTL_MS = 24 * 60 * 60_000
+/** A remote 'working' status without heartbeat for this long is downgraded to 'idle'. */
+export const REMOTE_WORKING_STALE_MS = 10 * 60_000
+
+function stripRemoteUriPrefix(cwd: string): string {
+  const m = /^ssh:\/\/[^/]+(\/.*)$/.exec(cwd)
+  return m ? m[1] : cwd
+}
+
+export function sanitizeLiveSessionSnapshot(raw: unknown): LiveSessionSnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  const tabId = typeof r.tabId === 'string' && r.tabId.trim() ? r.tabId.trim() : ''
+  const cwd = typeof r.cwd === 'string' && r.cwd.trim() ? r.cwd.trim() : ''
+  const title = typeof r.title === 'string' ? r.title : ''
+  const kind = r.kind === 'terminal' ? 'terminal' : r.kind === 'agent' ? 'agent' : null
+  const status =
+    typeof r.status === 'string' && LIVE_SESSION_STATUSES.has(r.status as LiveSessionSnapshot['status'])
+      ? (r.status as LiveSessionSnapshot['status'])
+      : null
+  if (!tabId || !cwd || !kind || !status) return null
+  const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined)
+  const num = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.trunc(v) : undefined
+  const originDevice =
+    r.originDevice === 'android' || r.originDevice === 'desktop' ? r.originDevice : undefined
+  return {
+    tabId,
+    sessionId: str(r.sessionId),
+    title,
+    sessionTitle: str(r.sessionTitle),
+    kind,
+    provider: str(r.provider),
+    cwd,
+    caseNumber: str(r.caseNumber),
+    caseName: str(r.caseName),
+    client: str(r.client),
+    opponent: str(r.opponent),
+    partyNames: str(r.partyNames),
+    folderName: str(r.folderName),
+    profileId: str(r.profileId),
+    sshLabel: str(r.sshLabel),
+    originDevice,
+    contextKind: str(r.contextKind),
+    status,
+    attention: r.attention === true,
+    createdAt: num(r.createdAt),
+    updatedAt: num(r.updatedAt),
+    ...(r.remoteLive === true ? { remoteLive: true } : {}),
+    ...(str(r.deviceId) ? { deviceId: str(r.deviceId) } : {}),
+    ...(num(r.syncedAt) ? { syncedAt: num(r.syncedAt) } : {})
+  }
+}
+
+export function sanitizeLiveSnapshotsList(raw: unknown, max = 300): LiveSessionSnapshot[] {
+  if (!Array.isArray(raw)) return []
+  const out: LiveSessionSnapshot[] = []
+  for (const item of raw) {
+    const clean = sanitizeLiveSessionSnapshot(item)
+    if (clean) out.push(clean)
+    if (out.length >= max) break
+  }
+  return out
+}
+
+export function extractOtherDeviceLiveSnapshots(
+  rawState: unknown,
+  localDeviceId: string,
+  opts: { profileId?: string; sshLabel?: string; now?: number } = {}
+): LiveSessionSnapshot[] {
+  if (!rawState || typeof rawState !== 'object' || Array.isArray(rawState)) return []
+  const now = opts.now ?? Date.now()
+  const state = rawState as {
+    updatedAt?: unknown
+    liveSnapshots?: unknown
+    liveSnapshotsByDevice?: unknown
+  }
+  const collected: LiveSessionSnapshot[] = []
+  const pushFromBucket = (deviceId: string, bucketUpdatedAt: number, list: unknown): void => {
+    if (deviceId && localDeviceId && deviceId === localDeviceId) return
+    if (bucketUpdatedAt > 0 && now - bucketUpdatedAt > REMOTE_LIVE_BUCKET_TTL_MS) return
+    for (const snap of sanitizeLiveSnapshotsList(list)) {
+      if (snap.deviceId && localDeviceId && snap.deviceId === localDeviceId) continue
+      const effectiveUpdatedAt = Math.max(snap.updatedAt ?? 0, bucketUpdatedAt || 0) || undefined
+      const workingStale =
+        snap.status === 'working' &&
+        bucketUpdatedAt > 0 &&
+        now - bucketUpdatedAt > REMOTE_WORKING_STALE_MS
+      const cwd = opts.profileId ? stripRemoteUriPrefix(snap.cwd) : snap.cwd
+      // Only accept POSIX paths when mapping snapshots from a remote SSH host.
+      if (opts.profileId && !cwd.startsWith('/')) continue
+      collected.push({
+        ...snap,
+        cwd,
+        profileId: opts.profileId ?? snap.profileId,
+        sshLabel: opts.sshLabel ?? snap.sshLabel,
+        status: workingStale ? 'idle' : snap.status,
+        updatedAt: snap.updatedAt ?? effectiveUpdatedAt,
+        remoteLive: true,
+        deviceId: deviceId || snap.deviceId,
+        syncedAt: bucketUpdatedAt || now
+      })
+    }
+  }
+
+  const byDevice = state.liveSnapshotsByDevice
+  if (byDevice && typeof byDevice === 'object' && !Array.isArray(byDevice)) {
+    const entries = Object.entries(byDevice as Record<string, unknown>).sort((a, b) => {
+      const atA = typeof (a[1] as { updatedAt?: unknown })?.updatedAt === 'number' ? ((a[1] as { updatedAt: number }).updatedAt) : 0
+      const atB = typeof (b[1] as { updatedAt?: unknown })?.updatedAt === 'number' ? ((b[1] as { updatedAt: number }).updatedAt) : 0
+      return atB - atA
+    })
+    for (const [deviceId, bucket] of entries) {
+      if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) continue
+      const b = bucket as { updatedAt?: unknown; snapshots?: unknown }
+      const bucketAt = typeof b.updatedAt === 'number' && Number.isFinite(b.updatedAt) ? Math.trunc(b.updatedAt) : 0
+      pushFromBucket(deviceId, bucketAt, b.snapshots)
+    }
+  } else if (Array.isArray(state.liveSnapshots)) {
+    // Legacy single-array board-state file (e.g. from older desktop or mobile app).
+    const fileAt = typeof state.updatedAt === 'number' && Number.isFinite(state.updatedAt) ? Math.trunc(state.updatedAt) : 0
+    pushFromBucket('', fileAt, state.liveSnapshots)
+  }
+
+  return collected.slice(0, 300)
+}
+
+function statusUrgencyRank(status: LiveSessionSnapshot['status']): number {
+  if (status === 'working') return 4
+  if (status === 'question' || status === 'error') return 3
+  if (status === 'done' || status === 'doneWithoutReply') return 2
+  return 1
+}
+
+export function mergeLiveSessionSnapshots(
+  local: readonly LiveSessionSnapshot[],
+  remote: readonly LiveSessionSnapshot[]
+): LiveSessionSnapshot[] {
+  if (!remote.length) return [...local]
+  const out = local.map((snap) => ({ ...snap }))
+  const bySessionId = new Map<string, number>()
+  const byTab = new Map<string, number>()
+  out.forEach((snap, idx) => {
+    if (snap.sessionId) bySessionId.set(`${snap.profileId ?? 'local'}:${snap.sessionId}`, idx)
+    byTab.set(`${snap.profileId ?? 'local'}:${snap.tabId}`, idx)
+  })
+  const remoteSeen = new Set<string>()
+  for (const rem of remote) {
+    const scope = rem.profileId ?? 'local'
+    const sidKey = rem.sessionId ? `${scope}:${rem.sessionId}` : undefined
+    const tabKey = `${scope}:${rem.tabId}`
+    const matchIdx = (sidKey !== undefined ? bySessionId.get(sidKey) : undefined) ?? byTab.get(tabKey)
+    if (matchIdx !== undefined) {
+      const cur = out[matchIdx]
+      const remTs = rem.updatedAt ?? rem.syncedAt ?? 0
+      const curTs = cur.updatedAt ?? cur.createdAt ?? 0
+      const adoptStatus =
+        (remTs > curTs + 1000 && statusUrgencyRank(rem.status) >= statusUrgencyRank(cur.status)) ||
+        (cur.status === 'idle' && (rem.status === 'working' || rem.status === 'question' || rem.status === 'error'))
+      out[matchIdx] = {
+        ...cur,
+        ...(adoptStatus ? { status: rem.status, attention: rem.attention || cur.attention } : {}),
+        updatedAt: Math.max(curTs, remTs) || cur.updatedAt,
+        sessionTitle: cur.sessionTitle || rem.sessionTitle,
+        caseNumber: cur.caseNumber || rem.caseNumber,
+        caseName: cur.caseName || rem.caseName,
+        partyNames: cur.partyNames || rem.partyNames
+      }
+      continue
+    }
+    const dedupeKey = sidKey ?? `${scope}:${rem.deviceId ?? ''}:${rem.tabId}`
+    if (remoteSeen.has(dedupeKey)) continue
+    remoteSeen.add(dedupeKey)
+    const idx = out.length
+    out.push({ ...rem, remoteLive: true })
+    if (sidKey) bySessionId.set(sidKey, idx)
+    byTab.set(tabKey, idx)
+  }
+  return out
+}
+
 export function buildSessionBoardItems(
   liveSessions: LiveSessionSnapshot[],
   workLogDays: WorkLogDay[],
@@ -427,11 +630,14 @@ export function buildSessionBoardItems(
       caseId.caseLabel
 
     items.push({
-      key: `live:${live.tabId}`,
+      key: live.remoteLive
+        ? `remote-live:${live.profileId ?? 'local'}:${live.deviceId ?? ''}:${live.sessionId || live.tabId}`
+        : `live:${live.tabId}`,
       overrideKey,
       lane: classified.lane,
       isLive: true,
-      tabId: live.tabId,
+      isRemoteLive: Boolean(live.remoteLive),
+      tabId: live.remoteLive ? undefined : live.tabId,
       sessionId: resolvedSessionId,
       title: displayTitle,
       summary: matchedLog?.workSummary,

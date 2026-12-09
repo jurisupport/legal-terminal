@@ -4,7 +4,9 @@ import {
   buildSessionBoardItems,
   filterSessionBoardItems,
   groupSessionBoardByCase,
+  mergeLiveSessionSnapshots,
   mergeSessionBoardOverrides,
+  sanitizeLiveSnapshotsList,
   summarizeSessionBoard,
   type LiveSessionSnapshot,
   type SessionBoardCaseRef,
@@ -91,6 +93,7 @@ let cachedWorkLogDays: WorkLogDay[] | null = null
 let cachedWindowDays = 0
 let cachedCaseDirectory: SessionBoardCaseRef[] | null = null
 let cachedBoardUi: (PersistedBoardUi & { query: string }) | null = null
+let cachedRemoteLiveSnapshots: LiveSessionSnapshot[] | null = null
 
 function sanitizeBoardUi(raw: unknown): PersistedBoardUi | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
@@ -263,6 +266,7 @@ function SessionCard({
           {item.statusBadge}
         </span>
         {item.sshLabel && <span className="sb-pill sb-pill-ssh">SSH · {item.sshLabel}</span>}
+        {item.isRemoteLive && <span className="sb-pill">다른 기기</span>}
         {item.originDevice === 'android' && <span className="sb-pill sb-pill-mobile">모바일</span>}
         {item.isGeneralChat && !item.sshLabel && <span className="sb-pill">일반 질문</span>}
       </div>
@@ -317,13 +321,13 @@ function SessionCard({
           )}
           <button
             type="button"
-            className={`sb-card-jump${item.isLive ? ' primary' : ''}`}
+            className={`sb-card-jump${item.isLive && !item.isRemoteLive ? ' primary' : ''}`}
             onClick={(e) => {
               e.stopPropagation()
               onPrimaryAction()
             }}
           >
-            {item.isLive ? '세션 열기 ↗' : '이어하기 ↗'}
+            {item.isLive && !item.isRemoteLive ? '세션 열기 ↗' : '이어하기 ↗'}
           </button>
         </div>
       </div>
@@ -528,6 +532,7 @@ function SessionDetailDialog({
               {item.statusBadge}
             </span>
             {item.sshLabel && <span className="sb-pill sb-pill-ssh">SSH · {item.sshLabel}</span>}
+            {item.isRemoteLive && <span className="sb-pill">다른 기기</span>}
             {item.originDevice === 'android' && <span className="sb-pill sb-pill-mobile">모바일</span>}
             {item.provider && <span className="sb-pill">{item.provider}</span>}
           </div>
@@ -877,10 +882,15 @@ export default function SessionBoard({
   const [workLogDays, setWorkLogDays] = useState<WorkLogDay[]>(() => cachedWorkLogDays ?? [])
   const [caseDirectory, setCaseDirectory] = useState<SessionBoardCaseRef[]>(() => cachedCaseDirectory ?? [])
   const [overrides, setOverrides] = useState<SessionBoardOverrides>(() => loadOverrides())
+  const [remoteLiveSnapshots, setRemoteLiveSnapshots] = useState<LiveSessionSnapshot[]>(
+    () => cachedRemoteLiveSnapshots ?? []
+  )
   const [draggingKey, setDraggingKey] = useState<string | null>(null)
   const [dropLane, setDropLane] = useState<SessionBoardLane | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [refreshNonce, setRefreshNonce] = useState(0)
+  const [autoSyncNonce, setAutoSyncNonce] = useState(0)
+  const prevRefreshNonceRef = useRef(0)
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
   const [collapsedCases, setCollapsedCases] = useState<Record<string, boolean>>(() => initialBoardUi?.collapsedCases ?? {})
   const [newSessionOpen, setNewSessionOpen] = useState(false)
@@ -943,13 +953,40 @@ export default function SessionBoard({
   const requiredDays = PERIOD_DAYS[period]
 
   useEffect(() => {
+    let lastAutoSyncAt = Date.now()
+    const triggerSync = (minGapMs: number): void => {
+      if (document.hidden) return
+      const now = Date.now()
+      if (now - lastAutoSyncAt < minGapMs) return
+      lastAutoSyncAt = now
+      setAutoSyncNonce((n) => n + 1)
+    }
+    const onFocus = (): void => triggerSync(5_000)
+    const onVisibility = (): void => {
+      if (!document.hidden) triggerSync(5_000)
+    }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisibility)
+    const timer = window.setInterval(() => triggerSync(20_000), 25_000)
+    return () => {
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.clearInterval(timer)
+    }
+  }, [])
+
+  useEffect(() => {
     const api = window.lt?.sessions?.workLog
     if (!api) return
     let alive = true
     let settled = false
     const daysToFetch = Math.max(requiredDays, cachedWindowDays || 7)
-    setRefreshing(true)
-    if (!cachedWorkLogDays || cachedWindowDays < requiredDays) {
+    const isManualRefresh = refreshNonce !== prevRefreshNonceRef.current
+    prevRefreshNonceRef.current = refreshNonce
+    const isBackgroundSync = autoSyncNonce > 0 && !isManualRefresh
+    const forceRemote = isManualRefresh || autoSyncNonce > 0
+    if (!isBackgroundSync) setRefreshing(true)
+    if (!isBackgroundSync && (!cachedWorkLogDays || cachedWindowDays < requiredDays)) {
       api(daysToFetch, { quick: true })
         .then((res) => {
           if (!alive || settled) return
@@ -959,7 +996,7 @@ export default function SessionBoard({
         })
         .catch(() => {})
     }
-    api(daysToFetch)
+    api(daysToFetch, forceRemote ? { force: true } : undefined)
       .then((res) => {
         settled = true
         if (!alive) return
@@ -971,12 +1008,12 @@ export default function SessionBoard({
         settled = true
       })
       .finally(() => {
-        if (alive) setRefreshing(false)
+        if (alive && !isBackgroundSync) setRefreshing(false)
       })
     return () => {
       alive = false
     }
-  }, [requiredDays, refreshNonce])
+  }, [requiredDays, refreshNonce, autoSyncNonce])
 
   useEffect(() => {
     const loadBoardState = window.lt?.sessions?.loadBoardState
@@ -986,6 +1023,11 @@ export default function SessionBoard({
     void loadBoardState()
       .then((remote) => {
         if (!alive || !remote) return
+        if (Array.isArray(remote.remoteLiveSnapshots)) {
+          const cleanRemote = sanitizeLiveSnapshotsList(remote.remoteLiveSnapshots)
+          cachedRemoteLiveSnapshots = cleanRemote
+          setRemoteLiveSnapshots(cleanRemote)
+        }
         setOverrides((prev) => {
           const merged = mergeSessionBoardOverrides(prev, remote.overrides)
           saveOverrides(merged)
@@ -999,7 +1041,7 @@ export default function SessionBoard({
     return () => {
       alive = false
     }
-  }, [refreshNonce])
+  }, [refreshNonce, autoSyncNonce])
 
   useEffect(() => {
     const listCases = window.lt?.js?.listCases
@@ -1022,9 +1064,14 @@ export default function SessionBoard({
     }
   }, [refreshNonce])
 
+  const combinedLiveSessions = useMemo(
+    () => mergeLiveSessionSnapshots(liveSessions, remoteLiveSnapshots),
+    [liveSessions, remoteLiveSnapshots]
+  )
+
   const allItems = useMemo(
-    () => buildSessionBoardItems(liveSessions, workLogDays, period, Date.now(), caseDirectory, overrides),
-    [liveSessions, workLogDays, period, caseDirectory, overrides]
+    () => buildSessionBoardItems(combinedLiveSessions, workLogDays, period, Date.now(), caseDirectory, overrides),
+    [combinedLiveSessions, workLogDays, period, caseDirectory, overrides]
   )
 
   const summary = useMemo(() => summarizeSessionBoard(allItems), [allItems])
@@ -1069,7 +1116,24 @@ export default function SessionBoard({
         next[`tab:${item.tabId}`] = { state: targetState, at: stamp }
       }
       saveOverrides(next)
-      void window.lt?.sessions?.saveBoardState?.({ overrides: next }).catch(() => {})
+      void window.lt?.sessions
+        ?.saveBoardState?.({ overrides: next })
+        .then((res) => {
+          if (!res?.state) return
+          if (Array.isArray(res.state.remoteLiveSnapshots)) {
+            const cleanRemote = sanitizeLiveSnapshotsList(res.state.remoteLiveSnapshots)
+            cachedRemoteLiveSnapshots = cleanRemote
+            setRemoteLiveSnapshots(cleanRemote)
+          }
+          if (res.state.overrides) {
+            setOverrides((cur) => {
+              const merged = mergeSessionBoardOverrides(cur, res.state.overrides)
+              saveOverrides(merged)
+              return merged
+            })
+          }
+        })
+        .catch(() => {})
       return next
     })
   }
@@ -1166,6 +1230,7 @@ export default function SessionBoard({
         <div className="sb-timeline-wrap" ref={timelineWrapRef} onScroll={onTimelineScroll}>
           <WorkLogView
             full
+            refreshNonce={refreshNonce}
             sshProfiles={sshProfiles}
             onResume={(entry, options) => {
               if (!entry.cwd) return

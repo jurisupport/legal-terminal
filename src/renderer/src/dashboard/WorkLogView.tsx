@@ -136,7 +136,8 @@ export default function WorkLogView({
   sshProfiles = [],
   onOpenFile,
   onOpenBoard,
-  onHandoff
+  onHandoff,
+  refreshNonce = 0
 }: {
   onResume?: (e: WorkLogItem, options?: { newTab?: boolean }) => void
   full?: boolean
@@ -145,12 +146,14 @@ export default function WorkLogView({
   onOpenBoard?: (workspace: string) => void
   /** Opens the work board form with a drafted instruction, and the department to start with. */
   onHandoff?: (e: WorkLogItem, text: string, team?: string) => void
+  refreshNonce?: number
 }): JSX.Element {
   const [daysData, setDaysData] = useState<WorkLogDay[] | null>(() => workLogMemo.get(WORK_LOG_DAYS) ?? null)
   const [failed, setFailed] = useState(false)
   const [windowDays, setWindowDays] = useState(WORK_LOG_DAYS)
   const [extending, setExtending] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [autoSyncNonce, setAutoSyncNonce] = useState(0)
   const [menu, setMenu] = useState<{ x: number; y: number; item: WorkLogItem } | null>(null)
   const [period, setPeriod] = useState<Period>(full ? 'today' : 'month')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
@@ -159,9 +162,30 @@ export default function WorkLogView({
   const [selected, setSelected] = useState<{ key: string; date: string } | null>(null)
 
   useEffect(() => {
+    let lastTriggerAt = Date.now()
+    const trigger = (): void => {
+      if (document.hidden) return
+      const now = Date.now()
+      if (now - lastTriggerAt < 15_000) return
+      lastTriggerAt = now
+      setAutoSyncNonce((n) => n + 1)
+    }
+    const visible = (): void => {
+      if (!document.hidden) trigger()
+    }
+    window.addEventListener('focus', trigger)
+    document.addEventListener('visibilitychange', visible)
+    return () => {
+      window.removeEventListener('focus', trigger)
+      document.removeEventListener('visibilitychange', visible)
+    }
+  }, [])
+
+  useEffect(() => {
     let alive = true
     let settled = false
     const memo = workLogMemo.get(windowDays)
+    const force = refreshNonce > 0 || autoSyncNonce > 0
     const show = (r: WorkLogDay[]): void => {
       workLogMemo.set(windowDays, r)
       if (!alive) return
@@ -173,7 +197,7 @@ export default function WorkLogView({
     else setExtending(true)
     setRefreshing(true)
     // 기억한 결과가 없으면 원격은 앱이 저장해 둔 결과로 먼저 그린다 — 서버를 다시 읽는 동안 비워 두지 않는다.
-    if (!memo) {
+    if (!memo && !force) {
       window.lt.sessions
         .workLog(windowDays, { quick: true })
         .then((r) => {
@@ -182,7 +206,7 @@ export default function WorkLogView({
         .catch(() => {})
     }
     window.lt.sessions
-      .workLog(windowDays)
+      .workLog(windowDays, force ? { force: true } : undefined)
       .then((r) => {
         settled = true
         show(r)
@@ -199,7 +223,7 @@ export default function WorkLogView({
     return () => {
       alive = false
     }
-  }, [windowDays])
+  }, [windowDays, refreshNonce, autoSyncNonce])
   useEffect(() => {
     if (!menu) return
     const close = (): void => setMenu(null)

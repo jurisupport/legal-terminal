@@ -1,0 +1,366 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import vm from 'node:vm'
+import ts from 'typescript'
+import {
+  buildSessionBoardItems,
+  extractOtherDeviceLiveSnapshots,
+  mergeLiveSessionSnapshots,
+  mergeSessionBoardOverrides,
+  REMOTE_LIVE_BUCKET_TTL_MS,
+  REMOTE_WORKING_STALE_MS
+} from '../src/shared/sessionBoard.ts'
+import {
+  fromRemoteHostActivityState,
+  mergePortableActivityMap,
+  mergePortableSessionVisits,
+  portableCaseActivityKey,
+  portableHostKey,
+  portableJsCaseActivityKey,
+  toRemoteHostActivityPatch
+} from '../src/shared/activitySync.ts'
+import {
+  mergeSessionVisits,
+  recentSidebarTasks,
+  recordSessionVisit
+} from '../src/renderer/src/sidebarNavigation.ts'
+
+const now = 1_800_000_000_000
+
+// 1. Multi-device remote live snapshots extraction & staleness handling
+{
+  const rawRemoteFile = {
+    version: 1,
+    updatedAt: now,
+    liveSnapshotsByDevice: {
+      'dev-self': {
+        updatedAt: now,
+        snapshots: [
+          { tabId: 'local-tab', sessionId: 'sid-self', title: '내 탭', kind: 'agent', cwd: '/srv/caseA', status: 'working', attention: false }
+        ]
+      },
+      'dev-other-fresh': {
+        updatedAt: now - 30_000,
+        snapshots: [
+          { tabId: 'tab-remote-1', sessionId: 'sid-r1', title: '원격 작업중', kind: 'agent', cwd: '/srv/caseB', status: 'working', attention: false, updatedAt: now - 10_000 },
+          { tabId: 'tab-remote-2', sessionId: 'sid-r2', title: '외부 URI 정리', kind: 'agent', cwd: 'ssh://foreign-prof/srv/caseC', status: 'question', attention: true, updatedAt: now - 5_000 }
+        ]
+      },
+      'dev-other-stale-working': {
+        updatedAt: now - REMOTE_WORKING_STALE_MS - 60_000,
+        snapshots: [
+          { tabId: 'tab-stale', sessionId: 'sid-stale', title: '중단 추정', kind: 'agent', cwd: '/srv/caseD', status: 'working', attention: false }
+        ]
+      },
+      'dev-expired': {
+        updatedAt: now - REMOTE_LIVE_BUCKET_TTL_MS - 1_000,
+        snapshots: [
+          { tabId: 'tab-old', sessionId: 'sid-old', title: '만료됨', kind: 'agent', cwd: '/srv/caseE', status: 'idle', attention: false }
+        ]
+      }
+    }
+  }
+
+  const extracted = extractOtherDeviceLiveSnapshots(rawRemoteFile, 'dev-self', {
+    profileId: 'prof-office',
+    sshLabel: '사무실 서버',
+    now
+  })
+
+  assert.equal(extracted.length, 3, 'excludes own device and >24h expired device')
+  assert.equal(extracted.some((s) => s.sessionId === 'sid-self'), false)
+  assert.equal(extracted.some((s) => s.sessionId === 'sid-old'), false)
+
+  const r1 = extracted.find((s) => s.sessionId === 'sid-r1')
+  assert.equal(r1?.status, 'working')
+  assert.equal(r1?.profileId, 'prof-office')
+  assert.equal(r1?.sshLabel, '사무실 서버')
+  assert.equal(r1?.remoteLive, true)
+
+  const r2 = extracted.find((s) => s.sessionId === 'sid-r2')
+  assert.equal(r2?.cwd, '/srv/caseC', 'strips foreign ssh:// profile prefix')
+  assert.equal(r2?.status, 'question')
+
+  const stale = extracted.find((s) => s.sessionId === 'sid-stale')
+  assert.equal(stale?.status, 'idle', 'downgrades stale working snapshot to idle')
+}
+
+// 2. Merging local + remote live snapshots into SessionBoard items
+{
+  const local = [
+    {
+      tabId: 'my-tab-1',
+      sessionId: 'sid-shared',
+      title: '공유 세션',
+      kind: 'agent',
+      cwd: '/srv/case1',
+      profileId: 'prof-office',
+      sshLabel: '사무실 서버',
+      status: 'idle',
+      attention: false,
+      updatedAt: now - 60_000
+    }
+  ]
+  const remote = [
+    {
+      tabId: 'other-tab-1',
+      sessionId: 'sid-shared',
+      title: '공유 세션',
+      kind: 'agent',
+      cwd: '/srv/case1',
+      profileId: 'prof-office',
+      sshLabel: '사무실 서버',
+      status: 'working',
+      attention: false,
+      updatedAt: now - 2_000,
+      remoteLive: true,
+      deviceId: 'dev-b'
+    },
+    {
+      tabId: 'other-tab-2',
+      sessionId: 'sid-remote-only',
+      title: '다른 기기 전용 세션',
+      kind: 'agent',
+      cwd: '/srv/case2',
+      profileId: 'prof-office',
+      sshLabel: '사무실 서버',
+      status: 'question',
+      attention: true,
+      updatedAt: now - 1_000,
+      remoteLive: true,
+      deviceId: 'dev-b'
+    }
+  ]
+
+  const merged = mergeLiveSessionSnapshots(local, remote)
+  assert.equal(merged.length, 2)
+  const shared = merged.find((s) => s.sessionId === 'sid-shared')
+  assert.equal(shared?.tabId, 'my-tab-1', 'preserves local tabId for locally open session')
+  assert.equal(shared?.remoteLive, undefined, 'keeps local session non-remote')
+  assert.equal(shared?.status, 'working', 'adopts fresher active status from remote device')
+
+  const remoteOnly = merged.find((s) => s.sessionId === 'sid-remote-only')
+  assert.equal(remoteOnly?.remoteLive, true)
+
+  const overrides = mergeSessionBoardOverrides(
+    { 'sid:sid-remote-only': { state: 'done', at: now - 10_000 } },
+    { 'sid:sid-done-card': { state: 'done', at: now } }
+  )
+  const items = buildSessionBoardItems(merged, [], 'week', now, [], overrides)
+  const sharedCard = items.find((i) => i.sessionId === 'sid-shared')
+  const remoteCard = items.find((i) => i.sessionId === 'sid-remote-only')
+
+  assert.equal(sharedCard?.lane, 'running')
+  assert.equal(sharedCard?.tabId, 'my-tab-1')
+  assert.equal(sharedCard?.isRemoteLive, false)
+
+  assert.equal(remoteCard?.lane, 'review', 'question status beats done override')
+  assert.equal(remoteCard?.isRemoteLive, true)
+  assert.equal(remoteCard?.tabId, undefined, 'remote-only live item does not expose foreign tabId')
+}
+
+// 3. SSH Activity state portable key round-trip (Device A -> Host -> Device B)
+{
+  const sshA = { user: 'lawyer', host: 'office.example', port: 22 }
+  const sshB = { user: 'lawyer', host: 'office.example', port: 22 }
+  const otherHost = { user: 'lawyer', host: 'other.example', port: 22 }
+  const hostKeyA = portableHostKey(sshA)
+  const hostKeyB = portableHostKey(sshB)
+  assert.equal(hostKeyA, hostKeyB)
+
+  const caseKeyA = portableCaseActivityKey('/Users/office/cases/2026가합100/', sshA)
+  const jsKeyA = portableJsCaseActivityKey('case-100', sshA)
+  const otherCaseKey = portableCaseActivityKey('/Users/other/cases/999', otherHost)
+  const legacyScopeA = JSON.stringify({
+    cwd: '/Users/office/cases/2026가합200',
+    ssh: { host: 'office.example', user: 'lawyer', port: 22, identityFile: '/Users/macA/.ssh/id_ed25519' },
+    context: null,
+    limit: 40
+  })
+
+  const deviceAState = {
+    sidebarActivity: {
+      cases: {
+        [caseKeyA]: { updatedAt: now - 5_000, lastPromptAt: now - 6_000 },
+        [jsKeyA]: { updatedAt: now - 5_000 },
+        [legacyScopeA]: { updatedAt: now - 4_000, lastPromptAt: now - 4_000 },
+        [otherCaseKey]: { updatedAt: now - 1_000 },
+        'cwd:/Users/macA/local-only': { updatedAt: now - 1_000 }
+      },
+      tasks: {
+        'session:sid-100': { updatedAt: now - 3_000, lastPromptAt: now - 3_500 },
+        'local-tab-only': { updatedAt: now - 1_000 }
+      }
+    },
+    sessionVisits: recordSessionVisit(
+      [],
+      legacyScopeA,
+      { id: 't1', sessionId: 'sid-100', title: '준비서면 검토', mtime: now - 2_000 },
+      now - 2_000,
+      true,
+      caseKeyA
+    )
+  }
+
+  const hostPatch = toRemoteHostActivityPatch(deviceAState, hostKeyA)
+  assert.deepEqual(hostPatch.sidebarActivity.cases['cwd:/Users/office/cases/2026가합100'], {
+    updatedAt: now - 5_000,
+    lastPromptAt: now - 6_000
+  })
+  assert.deepEqual(hostPatch.sidebarActivity.cases['cwd:/Users/office/cases/2026가합200'], {
+    updatedAt: now - 4_000,
+    lastPromptAt: now - 4_000
+  })
+  assert.equal(hostPatch.sidebarActivity.cases['case:case-100']?.updatedAt, now - 5_000)
+  assert.equal(hostPatch.sidebarActivity.cases['cwd:/Users/other/cases/999'], undefined, 'does not leak other SSH host cases')
+  assert.equal(hostPatch.sidebarActivity.cases['cwd:/Users/macA/local-only'], undefined, 'does not leak local-only cases')
+  assert.equal(hostPatch.sidebarActivity.tasks['session:sid-100']?.updatedAt, now - 3_000)
+  assert.equal(hostPatch.sidebarActivity.tasks['local-tab-only'], undefined)
+  assert.equal(hostPatch.sessionVisits.length, 1)
+  assert.equal(hostPatch.sessionVisits[0].scope, 'cwd:/Users/office/cases/2026가합100')
+
+  // Device B pulls from Host
+  const pulledOnB = fromRemoteHostActivityState(hostPatch, hostKeyB)
+  const caseKeyB = portableCaseActivityKey('/Users/office/cases/2026가합100', sshB)
+  assert.equal(pulledOnB.sidebarActivity.cases[caseKeyB]?.updatedAt, now - 5_000)
+  assert.equal(pulledOnB.sidebarActivity.cases[caseKeyB]?.lastPromptAt, now - 6_000)
+  assert.equal(pulledOnB.sidebarActivity.tasks['session:sid-100']?.updatedAt, now - 3_000)
+  assert.equal(pulledOnB.sessionVisits[0]?.portableScope, caseKeyB)
+
+  // Merging on Device B and matching recentSidebarTasks with a different local historyKey
+  const mergedCases = mergePortableActivityMap({ [caseKeyB]: { updatedAt: now - 10_000 } }, pulledOnB.sidebarActivity.cases)
+  assert.equal(mergedCases[caseKeyB]?.updatedAt, now - 5_000)
+
+  const mergedVisits = mergePortableSessionVisits([], pulledOnB.sessionVisits)
+  const sidebarVisits = mergeSessionVisits([], mergedVisits)
+  const recents = recentSidebarTasks(
+    [
+      {
+        id: 'remote:prof-B:/Users/office/cases/2026가합100',
+        title: '2026가합100',
+        subtitle: '',
+        open: true,
+        noticeCount: 0,
+        active: false,
+        updatedAt: now - 5_000,
+        historyKey: JSON.stringify({ cwd: '/Users/office/cases/2026가합100', ssh: { host: 'office.example', user: 'lawyer', port: 22, identityFile: 'C:\\Users\\winB\\.ssh\\id_rsa' } }),
+        portableScope: caseKeyB,
+        tasks: []
+      }
+    ],
+    sidebarVisits
+  )
+  assert.equal(recents.length, 1, 'matches synced session visit across different identityFile/profileId via portableScope')
+  assert.equal(recents[0].task.sessionId, 'sid-100')
+}
+
+// 4. End-to-end verification of the host-side Python merge scripts embedded in src/main/sessions.ts
+{
+  const source = readFileSync(new URL('../src/main/sessions.ts', import.meta.url), 'utf8')
+  const parsed = ts.createSourceFile('sessions.ts', source, ts.ScriptTarget.Latest, true)
+  const names = ['shq', 'remoteBoardMergeCommand', 'remoteActivityMergeCommand']
+  const declarations = parsed.statements.filter(
+    (node) => ts.isFunctionDeclaration(node) && names.includes(node.name?.text)
+  )
+  assert.equal(declarations.length, names.length, 'found host merge command builders')
+  const api = vm.runInNewContext(
+    ts.transpileModule(
+      declarations.map((node) => node.getText(parsed)).join('\n') +
+        '\n({ remoteBoardMergeCommand, remoteActivityMergeCommand })',
+      { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }
+    ).outputText,
+    { exports: {} }
+  )
+
+  const boardPy = api.remoteBoardMergeCommand()
+  const activityPy = api.remoteActivityMergeCommand()
+  const hostHome = mkdtempSync(join(tmpdir(), 'lt-sync-host-'))
+  try {
+    const runBoardPush = (payload) =>
+      JSON.parse(
+        execFileSync('/bin/sh', ['-c', boardPy], {
+          env: { ...process.env, HOME: hostHome },
+          input: JSON.stringify(payload),
+          encoding: 'utf8'
+        })
+      )
+    // Device A pushes its live snapshot & override
+    const r1 = runBoardPush({
+      deviceId: 'dev-A',
+      overrides: { 'session:local:sid-1': { state: 'done', at: 1000 } },
+      liveSnapshots: [
+        { tabId: 'tA', sessionId: 'sid-A', title: 'A 작업', kind: 'agent', cwd: '/srv/caseA', status: 'working', attention: false, deviceId: 'dev-A' }
+      ]
+    })
+    assert.equal(r1.overrides['sid:sid-1'].state, 'done')
+    assert.equal(r1.liveSnapshotsByDevice['dev-A'].snapshots.length, 1)
+
+    // Device B pushes its OWN live snapshot without wiping Device A's bucket
+    const r2 = runBoardPush({
+      deviceId: 'dev-B',
+      overrides: { 'sid:sid-1': { state: 'review', at: 2000 } },
+      liveSnapshots: [
+        { tabId: 'tB', sessionId: 'sid-B', title: 'B 작업', kind: 'agent', cwd: '/srv/caseB', status: 'question', attention: true, deviceId: 'dev-B' }
+      ]
+    })
+    assert.equal(r2.overrides['sid:sid-1'].state, 'review', 'newer override wins')
+    assert.equal(r2.liveSnapshotsByDevice['dev-A'].snapshots.length, 1, 'Device A bucket preserved')
+    assert.equal(r2.liveSnapshotsByDevice['dev-B'].snapshots.length, 1, 'Device B bucket stored')
+
+    // Verify combined backward-compatible liveSnapshots written on disk has both devices
+    const diskBoard = JSON.parse(readFileSync(join(hostHome, '.claude', 'legal-terminal-board-state.json'), 'utf8'))
+    assert.equal(diskBoard.liveSnapshots.length, 2, 'backward-compatible liveSnapshots combines both devices')
+
+    // Device A closes all tabs -> clears ONLY Device A's bucket
+    const r3 = runBoardPush({
+      deviceId: 'dev-A',
+      overrides: {},
+      liveSnapshots: []
+    })
+    assert.equal(r3.liveSnapshotsByDevice['dev-A'].snapshots.length, 0)
+    assert.equal(r3.liveSnapshotsByDevice['dev-B'].snapshots.length, 1, 'Device B untouched when Device A clears')
+
+    // Host-side activity merge preserves host boardUi and merges cases/tasks/visits
+    const runActivityPush = (payload) =>
+      JSON.parse(
+        execFileSync('/bin/sh', ['-c', activityPy], {
+          env: { ...process.env, HOME: hostHome },
+          input: JSON.stringify(payload),
+          encoding: 'utf8'
+        })
+      )
+    const a1 = runActivityPush({
+      sidebarActivity: {
+        cases: { 'cwd:/srv/caseA': { updatedAt: 1000, lastPromptAt: 900 } },
+        tasks: { 'session:sid-A': { updatedAt: 1000 } }
+      },
+      sessionVisits: [
+        { scope: 'cwd:/srv/caseA', portableScope: 'cwd:/srv/caseA', openedAt: 1000, task: { id: 'tA', sessionId: 'sid-A', title: '초안', mtime: 1000 } }
+      ]
+    })
+    assert.equal(a1.sidebarActivity.cases['cwd:/srv/caseA'].updatedAt, 1000)
+
+    const a2 = runActivityPush({
+      sidebarActivity: {
+        cases: { 'cwd:/srv/caseA': { updatedAt: 2000 }, 'cwd:/srv/caseB': { updatedAt: 1500, lastPromptAt: 1400 } },
+        tasks: { 'session:sid-A': { updatedAt: 500, lastPromptAt: 1800 } }
+      },
+      sessionVisits: [
+        { scope: 'cwd:/srv/caseA', portableScope: 'cwd:/srv/caseA', openedAt: 2500, task: { id: 'tA2', sessionId: 'sid-A', title: '초안 수정', mtime: 2500 } }
+      ]
+    })
+    assert.equal(a2.sidebarActivity.cases['cwd:/srv/caseA'].updatedAt, 2000)
+    assert.equal(a2.sidebarActivity.cases['cwd:/srv/caseA'].lastPromptAt, 900, 'preserves older lastPromptAt when newer patch omits it')
+    assert.equal(a2.sidebarActivity.tasks['session:sid-A'].updatedAt, 1000, 'max updatedAt preserved')
+    assert.equal(a2.sidebarActivity.tasks['session:sid-A'].lastPromptAt, 1800, 'new lastPromptAt merged')
+    assert.equal(a2.sessionVisits.length, 1, 'dedupes visit by portableScope + sessionId')
+    assert.equal(a2.sessionVisits[0].openedAt, 2500)
+  } finally {
+    rmSync(hostHome, { recursive: true, force: true })
+  }
+}
+
+console.log('verify-board-activity-sync: all assertions passed')
