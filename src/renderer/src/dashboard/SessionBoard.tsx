@@ -16,7 +16,16 @@ import {
   type SessionBoardSourceFilter,
   type SessionBoardView
 } from '../../../shared/sessionBoard'
-import type { JsCase, SessionTranscript, SshConn, SshProfile, WorkLogDay } from '../env'
+import type {
+  AgentProvider,
+  AgentSessionSnapshot,
+  JsCase,
+  SessionTranscript,
+  SessionTranscriptMessage,
+  SshConn,
+  SshProfile,
+  WorkLogDay
+} from '../env'
 import { partyNames as formatJsParties } from './caseUtils'
 import { BoardMarkdown } from './BoardMarkdown'
 import WorkLogView from './WorkLogView'
@@ -354,6 +363,46 @@ function TranscriptPreviewMessage({
   )
 }
 
+function mergePreviewMessages(
+  disk: SessionTranscriptMessage[],
+  live: SessionTranscriptMessage[]
+): SessionTranscriptMessage[] {
+  if (disk.length === 0) return live
+  if (live.length === 0) return disk
+  const merged = [...disk]
+  const norm = (s: string): string => s.replace(/\s+/g, ' ').trim()
+  const diskTailStart = Math.max(0, merged.length - 12)
+  let overlapLiveEnd = -1
+  for (let li = live.length - 1; li >= 0; li -= 1) {
+    const lm = live[li]
+    const lNorm = norm(lm.text)
+    let matchedIdx = -1
+    for (let di = merged.length - 1; di >= diskTailStart; di -= 1) {
+      const dm = merged[di]
+      if (dm.role !== lm.role) continue
+      const dNorm = norm(dm.text)
+      if (dm.id === lm.id || dNorm === lNorm || (lm.role === 'assistant' && dNorm && lNorm.startsWith(dNorm))) {
+        matchedIdx = di
+        break
+      }
+    }
+    if (matchedIdx >= 0) {
+      if (lm.role === 'assistant' && lm.text.length > merged[matchedIdx].text.length) {
+        merged[matchedIdx] = { ...merged[matchedIdx], text: lm.text }
+      }
+      overlapLiveEnd = li
+      break
+    }
+  }
+  if (overlapLiveEnd >= 0) {
+    for (let li = overlapLiveEnd + 1; li < live.length; li += 1) {
+      merged.push(live[li])
+    }
+    return merged
+  }
+  return [...merged, ...live]
+}
+
 function SessionDetailDialog({
   item,
   sshProfiles,
@@ -375,6 +424,7 @@ function SessionDetailDialog({
 }): JSX.Element {
   const ref = useRef<HTMLDialogElement>(null)
   const [transcript, setTranscript] = useState<SessionTranscript | null>(null)
+  const [liveSnapshot, setLiveSnapshot] = useState<AgentSessionSnapshot | null>(null)
   const [loadingTranscript, setLoadingTranscript] = useState(false)
 
   useEffect(() => {
@@ -387,35 +437,77 @@ function SessionDetailDialog({
   }, [])
 
   useEffect(() => {
-    const supportsClaudeTranscript = !item.provider || item.provider === 'claude'
-    if (!item.sessionId || !supportsClaudeTranscript || !window.lt?.sessions?.transcript) {
+    const transcriptProvider: AgentProvider | null =
+      item.provider === 'antigravity'
+        ? 'antigravity'
+        : !item.provider || item.provider === 'claude'
+          ? 'claude'
+          : null
+    const canFetchLive = Boolean(item.isLive && item.tabId && window.lt?.agent?.snapshot)
+    const canFetchDisk = Boolean(transcriptProvider && window.lt?.sessions?.transcript)
+    if (!canFetchLive && (!item.sessionId || !canFetchDisk)) {
       setTranscript(null)
+      setLiveSnapshot(null)
       setLoadingTranscript(false)
       return
     }
     let alive = true
+    setTranscript(null)
+    setLiveSnapshot(null)
     setLoadingTranscript(true)
     const ssh = profileToSsh(sshProfiles.find((p) => p.id === item.profileId))
-    void window.lt.sessions
-      .transcript(item.sessionId, ssh)
-      .then((res) => {
-        if (alive) setTranscript(res)
-      })
-      .catch(() => {
-        if (alive) setTranscript(null)
-      })
-      .finally(() => {
+    void (async () => {
+      try {
+        let snapshotSession: AgentSessionSnapshot | null = null
+        if (canFetchLive && item.tabId) {
+          const snapRes = await window.lt.agent
+            .snapshot(item.tabId, { includeMessages: true })
+            .catch(() => null)
+          if (!alive) return
+          if (snapRes?.ok && snapRes.session) {
+            snapshotSession = snapRes.session
+            setLiveSnapshot(snapRes.session)
+          }
+        }
+        const effectiveSessionId = item.sessionId || snapshotSession?.resumeSessionId
+        if (effectiveSessionId && canFetchDisk && transcriptProvider) {
+          const res = await window.lt.sessions
+            .transcript(effectiveSessionId, ssh, transcriptProvider === 'antigravity' ? 'antigravity' : undefined)
+            .catch(() => null)
+          if (alive) setTranscript(res)
+        }
+      } finally {
         if (alive) setLoadingTranscript(false)
-      })
+      }
+    })()
     return () => {
       alive = false
     }
-  }, [item.sessionId, item.profileId, sshProfiles])
+  }, [item.isLive, item.tabId, item.sessionId, item.profileId, item.provider, sshProfiles])
 
-  const previewMessages = useMemo(() => {
-    const msgs = transcript?.messages ?? []
-    return msgs.slice(-6)
-  }, [transcript])
+  const allMessages = useMemo(
+    () => mergePreviewMessages(transcript?.messages ?? [], liveSnapshot?.messages ?? []),
+    [transcript, liveSnapshot]
+  )
+
+  const previewMessages = useMemo(() => allMessages.slice(-6), [allMessages])
+
+  const effectiveCount = useMemo(() => {
+    if (item.count > 0) return item.count
+    const userMsgCount = allMessages.filter((m) => m.role === 'user').length
+    return Math.max(liveSnapshot?.turnCount ?? 0, userMsgCount)
+  }, [item.count, liveSnapshot, allMessages])
+
+  const effectiveSummary = useMemo(() => {
+    if (item.summary || item.firstText) return item.summary || item.firstText || ''
+    if (liveSnapshot?.firstUserText) return liveSnapshot.firstUserText
+    return allMessages.find((m) => m.role === 'user')?.text ?? ''
+  }, [item.summary, item.firstText, liveSnapshot, allMessages])
+
+  const effectiveFiles = useMemo(
+    () => (item.files.length > 0 ? item.files : (transcript?.files ?? [])),
+    [item.files, transcript]
+  )
 
   return (
     <dialog
@@ -459,10 +551,10 @@ function SessionDetailDialog({
             <span>작업 경로</span>
             <strong title={item.cwd || ''}>{item.cwd || '—'}</strong>
           </div>
-          {item.count > 0 && (
+          {effectiveCount > 0 && (
             <div>
               <span>지시 횟수</span>
-              <strong>{item.count}회</strong>
+              <strong>{effectiveCount}회</strong>
             </div>
           )}
           {item.costUsd !== undefined && item.costUsd > 0 && (
@@ -473,12 +565,12 @@ function SessionDetailDialog({
           )}
         </div>
 
-        {(item.summary || item.firstText) && (
+        {effectiveSummary && (
           <section className="sb-detail-section">
             <h3>작업 요약</h3>
             <div className="sb-detail-summary">
               <BoardMarkdown
-                text={item.summary || item.firstText || ''}
+                text={effectiveSummary}
                 variant="block"
                 cwd={item.cwd}
                 onOpenFile={(path) => onOpenFile(path, item.profileId)}
@@ -488,11 +580,11 @@ function SessionDetailDialog({
           </section>
         )}
 
-        {item.files.length > 0 && (
+        {effectiveFiles.length > 0 && (
           <section className="sb-detail-section">
-            <h3>작성 · 수정한 파일 ({item.files.length})</h3>
+            <h3>작성 · 수정한 파일 ({effectiveFiles.length})</h3>
             <div className="sb-file-list">
-              {item.files.map((f) => (
+              {effectiveFiles.map((f) => (
                 <button
                   key={f.path}
                   type="button"
@@ -510,7 +602,7 @@ function SessionDetailDialog({
 
         <section className="sb-detail-section">
           <h3>최근 대화 미리보기</h3>
-          {loadingTranscript && <p className="sb-muted">대화 기록을 불러오는 중…</p>}
+          {loadingTranscript && previewMessages.length === 0 && <p className="sb-muted">대화 기록을 불러오는 중…</p>}
           {!loadingTranscript && previewMessages.length === 0 && (
             <p className="sb-muted">
               {item.isLive

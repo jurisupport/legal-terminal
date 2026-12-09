@@ -1053,8 +1053,10 @@ ipcMain.handle(
     return listSessions(p.cwd, limit, p.ssh, p.context)
   }
 )
-ipcMain.handle('sessions:transcript', (_e, p: { sessionId: string; ssh?: SshProfile }) =>
-  readSessionTranscript(p.sessionId, p.ssh)
+ipcMain.handle(
+  'sessions:transcript',
+  (_e, p: { sessionId: string; ssh?: SshProfile; provider?: 'claude' | 'codex' | 'antigravity' }) =>
+    readSessionTranscript(p.sessionId, p.ssh, p.provider)
 )
 ipcMain.handle('sessions:remember', (_e, p: Parameters<typeof rememberSessionMeta>[0]) =>
   rememberSessionMeta(p)

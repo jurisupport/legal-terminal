@@ -459,11 +459,13 @@ interface SessionTranscriptMessage {
   id: string
   role: 'user' | 'assistant'
   text: string
+  timestamp?: number
 }
 
 interface SessionTranscript {
   sessionId: string
   messages: SessionTranscriptMessage[]
+  files?: { path: string; kind: 'write' | 'edit' }[]
   model?: string
   mtime: number
   truncated?: boolean
@@ -716,6 +718,10 @@ interface AgentWorktreeForkResult extends AgentCommandResult {
   branchName?: string
 }
 
+interface AgentSessionSnapshotOptions {
+  includeMessages?: boolean
+}
+
 interface AgentSessionSnapshot {
   workspaceContext?: AgentWorkspaceContext
   id: string
@@ -725,6 +731,10 @@ interface AgentSessionSnapshot {
   provider: AgentProvider
   source: 'local' | 'ssh'
   resumeSessionId?: string
+  firstUserText?: string
+  turnCount?: number
+  model?: string
+  messages?: SessionTranscriptMessage[]
 }
 
 interface AgentSessionSnapshotResult extends AgentCommandResult {
@@ -1356,8 +1366,8 @@ const api = {
       limit?: number
     ): Promise<SessionListEntry[]> =>
       ipcRenderer.invoke('sessions:list', { cwd, ssh, context, limit }),
-    transcript: (sessionId: string, ssh?: SshConn): Promise<SessionTranscript | null> =>
-      ipcRenderer.invoke('sessions:transcript', { sessionId, ssh }),
+    transcript: (sessionId: string, ssh?: SshConn, provider?: AgentProvider): Promise<SessionTranscript | null> =>
+      ipcRenderer.invoke('sessions:transcript', { sessionId, ssh, ...(provider ? { provider } : {}) }),
     remember: (input: SessionRememberInput): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke('sessions:remember', input),
     byCase: (q: CaseActivityQuery): Promise<Record<string, CaseActivity>> =>
@@ -1416,8 +1426,8 @@ const api = {
   agent: {
     create: (opts: AgentCreateOptions): Promise<AgentCommandResult> =>
       ipcRenderer.invoke('agent:create', opts),
-    snapshot: (sessionId: string): Promise<AgentSessionSnapshotResult> =>
-      ipcRenderer.invoke('agent:snapshot', sessionId),
+    snapshot: (sessionId: string, opts?: AgentSessionSnapshotOptions): Promise<AgentSessionSnapshotResult> =>
+      opts ? ipcRenderer.invoke('agent:snapshot', sessionId, opts) : ipcRenderer.invoke('agent:snapshot', sessionId),
     moveTranscript: (input: AgentTranscriptMoveInput): Promise<AgentTranscriptMoveResult> =>
       ipcRenderer.invoke('agent:moveTranscript', input),
     worktreeFork: (input: AgentWorktreeForkInput): Promise<AgentWorktreeForkResult> =>

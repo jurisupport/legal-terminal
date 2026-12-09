@@ -70,6 +70,17 @@ export interface AgentWorktreeForkResult extends AgentCommandResult {
   branchName?: string
 }
 
+export interface AgentSessionPreviewMessage {
+  id: string
+  role: 'user' | 'assistant'
+  text: string
+  timestamp?: number
+}
+
+export interface AgentSessionSnapshotOptions {
+  includeMessages?: boolean
+}
+
 export interface AgentSessionSnapshot {
   id: string
   cwd: string
@@ -79,6 +90,10 @@ export interface AgentSessionSnapshot {
   source: AgentSource
   resumeSessionId?: string
   workspaceContext?: AgentWorkspaceContext
+  firstUserText?: string
+  turnCount?: number
+  model?: string
+  messages?: AgentSessionPreviewMessage[]
 }
 
 export interface AgentSessionSnapshotResult extends AgentCommandResult {

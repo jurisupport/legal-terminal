@@ -66,6 +66,21 @@ const liveSessions = [
     status: 'done',
     attention: true,
     createdAt: now - 8 * 60000
+  },
+  {
+    tabId: 'tab-ag',
+    sessionId: 'sess-ag-1234',
+    title: '일반 질문',
+    kind: 'agent',
+    provider: 'antigravity',
+    cwd: '/cases/2026가합55012',
+    caseNumber: '2026가합55012',
+    caseName: '임대차보증금',
+    profileId: 'office',
+    sshLabel: '사무실 맥미니',
+    status: 'idle',
+    attention: false,
+    createdAt: now - 15 * 60000
   }
 ]
 
@@ -123,40 +138,82 @@ const workLogDays = [
 ]
 
 window.events = []
+window.transcriptCalls = []
+window.snapshotCalls = []
 window.lt = {
+  agent: {
+    snapshot: async (tabId, opts) => {
+      window.snapshotCalls.push([tabId, !!opts?.includeMessages])
+      if (tabId === 'tab-ag') {
+        return {
+          ok: true,
+          session: {
+            id: tabId,
+            cwd: '/cases/2026가합55012',
+            provider: 'antigravity',
+            source: 'ssh',
+            resumeSessionId: 'sess-ag-1234',
+            firstUserText: '임대차 보증금 지연손해금 기산일을 정리해 주세요.',
+            turnCount: 2,
+            messages: [
+              { id: 'live-u2', role: 'user', text: '보증금 반환 청구서 초안도 만들어 주세요.' },
+              { id: 'live-a2', role: 'assistant', text: '보증금 반환 청구서 초안을 작성했습니다.' }
+            ]
+          }
+        }
+      }
+      return { ok: false }
+    }
+  },
   sessions: {
     workLog: async () => workLogDays,
-    transcript: async (sessionId) => ({
-      sessionId,
-      messages: [
-        { id: 'm1', role: 'user', text: '**핵심 판례**와 입증취지를 정리해 주세요. (\`항소이유서.md\` 참고)' },
-        {
-          id: 'm2',
-          role: 'assistant',
-          text: [
-            '## 판례 조사 요약',
-            '',
-            '요청하신 **대법원 판례 4건**과 증거 대조표를 정리했습니다. [판례요약.md](판례요약.md)에도 반영했습니다.',
-            '',
-            '- **소멸시효 중단**: 재판상 청구 및 최고 효력 검토',
-            '- \`항소이유서.md\` 제3장 논거 보강 완료',
-            '',
-            '| 사건번호 | 핵심 쟁점 | 결론 |',
-            '| --- | --- | --- |',
-            '| 대법원 2021다245678 | 소멸시효 중단 범위 | 일부 승소 |',
-            '| 대법원 2019다299800 | 변제충당 순서 | 원심 파기 |',
-            '',
-            '\`\`\`ts',
-            'const interestRate = 0.12',
-            '\`\`\`',
-            '',
-            '> 추가 확인이 필요한 쟁점은 다음 변론기일 전까지 보완하겠습니다.',
-            '',
-            '세부 검토 메모: '.repeat(45)
-          ].join('\\n')
+    transcript: async (sessionId, ssh, provider) => {
+      window.transcriptCalls.push([sessionId, provider || 'claude', ssh?.host || 'local'])
+      if (provider === 'antigravity') {
+        return {
+          sessionId,
+          model: 'gemini-4-neon-high',
+          mtime: now,
+          files: [{ path: '/cases/2026가합55012/청구서_초안.md', kind: 'write' }],
+          messages: [
+            { id: 'ag-0', role: 'user', text: '임대차 보증금 지연손해금 기산일을 정리해 주세요.' },
+            { id: 'ag-1', role: 'assistant', text: '명도 완료 다음 날부터 연 12% 지연손해금이 기산됩니다.' },
+            { id: 'ag-2', role: 'user', text: '보증금 반환 청구서 초안도 만들어 주세요.' }
+          ]
         }
-      ]
-    })
+      }
+      return {
+        sessionId,
+        messages: [
+          { id: 'm1', role: 'user', text: '**핵심 판례**와 입증취지를 정리해 주세요. (\`항소이유서.md\` 참고)' },
+          {
+            id: 'm2',
+            role: 'assistant',
+            text: [
+              '## 판례 조사 요약',
+              '',
+              '요청하신 **대법원 판례 4건**과 증거 대조표를 정리했습니다. [판례요약.md](판례요약.md)에도 반영했습니다.',
+              '',
+              '- **소멸시효 중단**: 재판상 청구 및 최고 효력 검토',
+              '- \`항소이유서.md\` 제3장 논거 보강 완료',
+              '',
+              '| 사건번호 | 핵심 쟁점 | 결론 |',
+              '| --- | --- | --- |',
+              '| 대법원 2021다245678 | 소멸시효 중단 범위 | 일부 승소 |',
+              '| 대법원 2019다299800 | 변제충당 순서 | 원심 파기 |',
+              '',
+              '\`\`\`ts',
+              'const interestRate = 0.12',
+              '\`\`\`',
+              '',
+              '> 추가 확인이 필요한 쟁점은 다음 변론기일 전까지 보완하겠습니다.',
+              '',
+              '세부 검토 메모: '.repeat(45)
+            ].join('\\n')
+          }
+        ]
+      }
+    }
   },
   js: {
     listCases: async () => ({
@@ -228,20 +285,20 @@ window.uiCheck = async () => {
     throw new Error('Timeout: ' + msg)
   }
   const check = (cond, msg) => { if (!cond) throw new Error(msg) }
-  await wait(() => document.querySelectorAll('.sb-card').length === 5, '5 unified cards (3 live + 2 past, sess-run deduplicated)')
+  await wait(() => document.querySelectorAll('.sb-card').length === 6, '6 unified cards (4 live + 2 past, sess-run deduplicated)')
   await wait(() => document.querySelector('.sb-lane-running .sb-card-case')?.textContent?.includes('김철수 / 박영희'), 'party names shown next to case number and case name')
   check(document.querySelectorAll('.sb-lane').length === 3, '3 intuitive lanes (진행 중 / 확인 필요 / 완료)')
   check(document.querySelectorAll('.sb-lane-running .sb-card').length === 1, '1 running card')
-  check(document.querySelectorAll('.sb-lane-review .sb-card').length === 3, '3 review cards (question + live AI done + unfinished)')
+  check(document.querySelectorAll('.sb-lane-review .sb-card').length === 4, '4 review cards (question + live AI done + antigravity idle + unfinished)')
   check(document.querySelectorAll('.sb-lane-done .sb-card').length === 1, '1 done card')
 
   // 1-click "✓ 완료" moves card from 확인 필요 -> 완료
   document.querySelector('.sb-lane-review .sb-card-done-btn').click()
-  await wait(() => document.querySelectorAll('.sb-lane-review .sb-card').length === 2 && document.querySelectorAll('.sb-lane-done .sb-card').length === 2, '1-click complete moves card to done lane')
+  await wait(() => document.querySelectorAll('.sb-lane-review .sb-card').length === 3 && document.querySelectorAll('.sb-lane-done .sb-card').length === 2, '1-click complete moves card to done lane')
 
   // 1-click "↩ 다시 확인" moves card back from 완료 -> 확인 필요
   document.querySelector('.sb-lane-done .sb-card-reopen-btn').click()
-  await wait(() => document.querySelectorAll('.sb-lane-review .sb-card').length === 3 && document.querySelectorAll('.sb-lane-done .sb-card').length === 1, '1-click reopen moves card back to review lane')
+  await wait(() => document.querySelectorAll('.sb-lane-review .sb-card').length === 4 && document.querySelectorAll('.sb-lane-done .sb-card').length === 1, '1-click reopen moves card back to review lane')
 
   // Cards render markdown as rich text without raw syntax markers or nested <a>
   const doneCard = document.querySelector('.sb-lane-done .sb-card')
@@ -271,6 +328,42 @@ window.uiCheck = async () => {
   check(window.events.at(-1)[0] === 'openFile', 'file chip opens file')
   document.querySelector('.sb-dialog .sb-dialog-head button').click()
   await wait(() => !document.querySelector('.sb-dialog[open]'), 'detail modal closed')
+
+  // Open detail modal on Antigravity card and verify merged disk + live preview, summary, count, and files
+  const agCard = [...document.querySelectorAll('.sb-lane-review .sb-card')].find((el) =>
+    el.querySelector('.sb-card-title')?.textContent?.includes('일반 질문')
+  )
+  check(!!agCard, 'antigravity card rendered in review lane')
+  agCard.click()
+  await wait(
+    () => document.querySelector('.sb-dialog[open]')?.textContent?.includes('보증금 반환 청구서 초안을 작성했습니다.'),
+    'antigravity live + disk transcript preview rendered'
+  )
+  const agDialog = document.querySelector('.sb-dialog[open]')
+  check(
+    window.snapshotCalls.some((c) => c[0] === 'tab-ag' && c[1] === true),
+    'antigravity detail fetches live snapshot with includeMessages'
+  )
+  check(
+    window.transcriptCalls.some((c) => c[0] === 'sess-ag-1234' && c[1] === 'antigravity' && c[2] === '10.0.0.2'),
+    'antigravity detail fetches remote antigravity transcript'
+  )
+  check(
+    agDialog.querySelector('.sb-detail-summary')?.textContent?.includes('임대차 보증금 지연손해금 기산일을 정리해 주세요.'),
+    'antigravity detail shows fallback work summary from user prompt'
+  )
+  check(
+    agDialog.querySelector('.sb-meta-grid')?.textContent?.includes('2회'),
+    'antigravity detail shows turn count'
+  )
+  check(
+    agDialog.querySelector('.sb-file-chip')?.textContent?.includes('청구서_초안.md'),
+    'antigravity detail shows files from transcript'
+  )
+  const agMsgs = [...agDialog.querySelectorAll('.sb-transcript-preview .sb-msg')]
+  check(agMsgs.length === 4, 'antigravity merged preview deduplicates overlapping prompt (expected 4, got ' + agMsgs.length + ')')
+  agDialog.querySelector('.sb-dialog-head button').click()
+  await wait(() => !document.querySelector('.sb-dialog[open]'), 'antigravity detail modal closed')
 
   // Direct 1-click jump from running live card
   document.querySelector('.sb-lane-running .sb-card-jump').click()

@@ -554,6 +554,7 @@ export interface SessionTranscriptMessage {
 export interface SessionTranscript {
   sessionId: string
   messages: SessionTranscriptMessage[]
+  files?: { path: string; kind: 'write' | 'edit' }[]
   model?: string
   mtime: number
   truncated?: boolean
@@ -657,6 +658,10 @@ export interface AgentWorktreeForkResult extends AgentCommandResult {
   branchName?: string
 }
 
+export interface AgentSessionSnapshotOptions {
+  includeMessages?: boolean
+}
+
 export interface AgentSessionSnapshot {
   workspaceContext?: AgentWorkspaceContext
   id: string
@@ -666,6 +671,10 @@ export interface AgentSessionSnapshot {
   provider: AgentProvider
   source: 'local' | 'ssh'
   resumeSessionId?: string
+  firstUserText?: string
+  turnCount?: number
+  model?: string
+  messages?: SessionTranscriptMessage[]
 }
 
 export interface AgentSessionSnapshotResult extends AgentCommandResult {
@@ -1256,7 +1265,7 @@ export interface LtApi {
       context?: SessionSearchContext,
       limit?: number
     ) => Promise<SessionListEntry[]>
-    transcript: (sessionId: string, ssh?: SshConn) => Promise<SessionTranscript | null>
+    transcript: (sessionId: string, ssh?: SshConn, provider?: AgentProvider) => Promise<SessionTranscript | null>
     remember: (input: SessionRememberInput) => Promise<{ ok: boolean; error?: string }>
     byCase: (q: CaseActivityQuery) => Promise<Record<string, CaseActivity>>
     workLog: (days?: number, options?: { quick?: boolean }) => Promise<WorkLogDay[]>
@@ -1316,7 +1325,7 @@ export interface LtApi {
   }
   agent: {
     create: (opts: AgentCreateOptions) => Promise<AgentCommandResult>
-    snapshot: (sessionId: string) => Promise<AgentSessionSnapshotResult>
+    snapshot: (sessionId: string, opts?: AgentSessionSnapshotOptions) => Promise<AgentSessionSnapshotResult>
     // Claude 대화 기록을 cwd의 projects 폴더로 옮긴다(cwd가 바뀐 과거 세션을 이어 열 때).
     moveTranscript: (input: AgentTranscriptMoveInput) => Promise<AgentTranscriptMoveResult>
     worktreeFork: (input: AgentWorktreeForkInput) => Promise<AgentWorktreeForkResult>

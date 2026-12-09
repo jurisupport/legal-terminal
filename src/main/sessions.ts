@@ -142,10 +142,13 @@ export interface SessionTranscriptMessage {
 export interface SessionTranscript {
   sessionId: string
   messages: SessionTranscriptMessage[]
+  files?: { path: string; kind: 'write' | 'edit' }[]
   model?: string
   mtime: number
   truncated?: boolean
 }
+
+export type SessionTranscriptProvider = 'claude' | 'codex' | 'antigravity'
 
 interface SessionMeta extends SessionMetaInput {
   key: string
@@ -210,7 +213,7 @@ function recordValue(value: unknown): Record<string, unknown> | undefined {
 }
 
 function safeSessionId(sessionId: string): boolean {
-  return /^[A-Za-z0-9._-]{8,200}$/.test(sessionId)
+  return /^[A-Za-z0-9._-]{8,200}$/.test(sessionId) && !sessionId.includes('..')
 }
 
 function clipTranscriptText(text: string): string {
@@ -1118,21 +1121,279 @@ function parseTranscriptMessages(
   return { messages: messages.slice(-MAX_SESSION_HISTORY_MESSAGES), model }
 }
 
+function antigravityTranscriptCandidates(sessionId: string): string[] {
+  const home = homedir()
+  return [
+    join(home, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs', 'transcript_full.jsonl'),
+    join(home, '.gemini', 'antigravity', 'brain', sessionId, '.system_generated', 'logs', 'transcript_full.jsonl'),
+    join(home, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl'),
+    join(home, '.gemini', 'antigravity', 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl')
+  ]
+}
+
+function unquoteToolArg(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (typeof parsed === 'string') return parsed.trim() || undefined
+    } catch {
+      /* keep raw string */
+    }
+  }
+  return trimmed
+}
+
+function isInternalAntigravityPath(filePath: string): boolean {
+  return /[\\/]\.gemini[\\/]antigravity(?:-cli)?[\\/]brain[\\/]/i.test(filePath)
+}
+
+function extractAntigravityUserText(raw: string): string | undefined {
+  const requestMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(raw)
+  const inner = requestMatch
+    ? requestMatch[1]
+    : raw
+        .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
+        .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
+        .replace(/<\/?USER_REQUEST>/gi, '')
+  return (
+    cleanUserInstruction(inner, true) ??
+    (inner.includes('[legal-terminal attachments]') ? '[첨부 자료]' : undefined)
+  )
+}
+
+export function parseAntigravityTranscriptMessages(
+  content: string,
+  sessionId: string
+): { messages: SessionTranscriptMessage[]; model?: string; files?: { path: string; kind: 'write' | 'edit' }[] } {
+  const messages: SessionTranscriptMessage[] = []
+  const fileMap = new Map<string, { path: string; kind: 'write' | 'edit' }>()
+  let model: string | undefined
+  let lineIndex = 0
+  for (const line of content.split('\n')) {
+    lineIndex += 1
+    if (!line.trim() || !line.includes('{')) continue
+    let entry: Record<string, unknown>
+    try {
+      entry = JSON.parse(line) as Record<string, unknown>
+    } catch {
+      continue
+    }
+    const type = typeof entry.type === 'string' ? entry.type : ''
+    const stepKey = typeof entry.step_index === 'number' ? String(entry.step_index) : String(lineIndex)
+    const timestamp =
+      typeof entry.created_at === 'number'
+        ? entry.created_at
+        : typeof entry.created_at === 'string'
+          ? Date.parse(entry.created_at)
+          : NaN
+
+    if (type === 'USER_INPUT' && typeof entry.content === 'string') {
+      const visibleText = extractAntigravityUserText(entry.content)
+      if (!visibleText) continue
+      messages.push({
+        id: `${sessionId}-ag-${stepKey}`,
+        role: 'user',
+        text: clipTranscriptText(visibleText),
+        ...(Number.isFinite(timestamp) ? { timestamp } : {})
+      })
+      continue
+    }
+
+    if (type === 'PLANNER_RESPONSE') {
+      if (typeof entry.model === 'string' && entry.model) model = entry.model
+      if (Array.isArray(entry.tool_calls)) {
+        for (const rawCall of entry.tool_calls) {
+          const call = recordValue(rawCall)
+          const name = typeof call?.name === 'string' ? call.name : ''
+          if (name !== 'write_file' && name !== 'edit_file') continue
+          const args = recordValue(call?.args)
+          const targetPath = unquoteToolArg(args?.Path ?? args?.path)
+          if (!targetPath || isInternalAntigravityPath(targetPath)) continue
+          const kind: 'write' | 'edit' = name === 'write_file' ? 'write' : 'edit'
+          if (!fileMap.has(targetPath) && fileMap.size >= 30) continue
+          fileMap.set(targetPath, { path: targetPath, kind })
+        }
+      }
+      if (typeof entry.content === 'string') {
+        const text = entry.content.trim()
+        if (!text) continue
+        messages.push({
+          id: `${sessionId}-ag-${stepKey}`,
+          role: 'assistant',
+          text: clipTranscriptText(text),
+          ...(Number.isFinite(timestamp) ? { timestamp } : {})
+        })
+      }
+    }
+  }
+  const files = [...fileMap.values()]
+  return {
+    messages: messages.slice(-MAX_SESSION_HISTORY_MESSAGES),
+    model,
+    ...(files.length > 0 ? { files } : {})
+  }
+}
+
+async function readRemoteAntigravityTranscript(ssh: SshConn, sessionId: string): Promise<TranscriptRead | null> {
+  if (!safeSessionId(sessionId)) return null
+  const cacheKey = `antigravity:${sshCacheKey(ssh)}:${sessionId}`
+  const cached = remoteTranscriptReadCache.get(cacheKey)
+  const pyFilter = [
+    'import base64, json, sys',
+    'path = sys.argv[1]',
+    'out = []',
+    'file_entries = []',
+    'seen_files = set()',
+    'with open(path, "r", encoding="utf-8", errors="replace") as fh:',
+    '    for line in fh:',
+    '        if not line.strip() or "{" not in line: continue',
+    '        try: d = json.loads(line)',
+    '        except Exception: continue',
+    '        t = d.get("type")',
+    '        if t == "USER_INPUT" and isinstance(d.get("content"), str):',
+    '            out.append({"step_index": d.get("step_index"), "type": t, "created_at": d.get("created_at"), "content": d["content"][-120000:]})',
+    '        elif t == "PLANNER_RESPONSE":',
+    '            tcs = []',
+    '            for tc in (d.get("tool_calls") or []):',
+    '                if isinstance(tc, dict) and tc.get("name") in ("write_file", "edit_file"):',
+    '                    args = tc.get("args") or {}',
+    '                    p = args.get("Path") or args.get("path")',
+    '                    if isinstance(p, str) and p.strip():',
+    '                        tcs.append({"name": tc["name"], "args": {"Path": p}})',
+    '            content = d.get("content") if isinstance(d.get("content"), str) and d.get("content").strip() else None',
+    '            if content:',
+    '                item = {"step_index": d.get("step_index"), "type": t, "created_at": d.get("created_at"), "model": d.get("model"), "content": content[:40000]}',
+    '                if tcs: item["tool_calls"] = tcs',
+    '                out.append(item)',
+    '            elif tcs:',
+    '                for tc in tcs:',
+    '                    p = tc["args"]["Path"]',
+    '                    if p not in seen_files and len(seen_files) < 30:',
+    '                        seen_files.add(p)',
+    '                        file_entries.append({"step_index": d.get("step_index"), "type": t, "model": d.get("model"), "tool_calls": [tc]})',
+    'payload = "\\n".join(json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in (file_entries + out[-100:]))',
+    'sys.stdout.write(base64.b64encode(payload.encode("utf-8")).decode("ascii"))'
+  ].join('\n')
+  const script = `
+sid=${shq(sessionId)}
+cached_f=${shq(cached?.remotePath ?? '')}
+cached_m=${shq(cached?.mtimeRaw ?? '')}
+cached_s=${shq(cached?.sizeRaw ?? '')}
+f=''
+if [ -n "$cached_f" ] && [ -f "$cached_f" ]; then
+  f="$cached_f"
+else
+  for cand in \
+    "$HOME/.gemini/antigravity-cli/brain/$sid/.system_generated/logs/transcript_full.jsonl" \
+    "$HOME/.gemini/antigravity/brain/$sid/.system_generated/logs/transcript_full.jsonl" \
+    "$HOME/.gemini/antigravity-cli/brain/$sid/.system_generated/logs/transcript.jsonl" \
+    "$HOME/.gemini/antigravity/brain/$sid/.system_generated/logs/transcript.jsonl"; do
+    if [ -f "$cand" ]; then
+      f="$cand"
+      break
+    fi
+  done
+fi
+[ -n "$f" ] || exit 0
+size=$(wc -c < "$f" 2>/dev/null | tr -d '[:space:]')
+size=\${size:-0}
+m=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)
+if [ -n "$cached_f" ] && [ "$f" = "$cached_f" ] && [ "$m" = "$cached_m" ] && [ "$size" = "$cached_s" ]; then
+  printf 'U\\n'
+  exit 0
+fi
+if command -v python3 >/dev/null 2>&1; then
+  printf '0\\t%s\\t%s\\t%s\\t' "$m" "$size" "$(printf '%s' "$f" | base64 | tr -d '\\n\\r')"
+  python3 -c ${shq(pyFilter)} "$f" 2>/dev/null
+elif [ "$size" -gt ${MAX_SESSION_TRANSCRIPT_BYTES} ]; then
+  printf '1\\t%s\\t%s\\t%s\\t' "$m" "$size" "$(printf '%s' "$f" | base64 | tr -d '\\n\\r')"
+  tail -c ${MAX_SESSION_TRANSCRIPT_BYTES} "$f" | base64 | tr -d '\\n\\r'
+else
+  printf '0\\t%s\\t%s\\t%s\\t' "$m" "$size" "$(printf '%s' "$f" | base64 | tr -d '\\n\\r')"
+  cat "$f" | base64 | tr -d '\\n\\r'
+fi
+printf '\\n'
+`.trim()
+  const stdout = await execSessionSsh(ssh, script, 20000, MAX_REMOTE_TRANSCRIPT_BUFFER)
+  if (!stdout || !stdout.trim()) return null
+  const trimmed = stdout.trim()
+  if (trimmed === 'U' && cached) return cached.read
+  const [truncatedRaw, mtimeRaw, sizeRaw, pathB64, b64] = trimmed.split('\t')
+  if (b64 === undefined) return null
+  const mtime = Number(mtimeRaw) * 1000
+  const size = Number(sizeRaw)
+  try {
+    const remotePath = pathB64 ? Buffer.from(pathB64, 'base64').toString('utf8') : (cached?.remotePath ?? '')
+    const read: TranscriptRead = {
+      content: b64 ? Buffer.from(b64, 'base64').toString('utf8') : '',
+      mtime: Number.isFinite(mtime) ? mtime : 0,
+      size: Number.isFinite(size) ? size : 0,
+      truncated: truncatedRaw === '1'
+    }
+    if (remotePath) {
+      setBoundedCache(remoteTranscriptReadCache, cacheKey, { remotePath, mtimeRaw, sizeRaw, read })
+    }
+    return read
+  } catch {
+    return null
+  }
+}
+
+async function readLocalAntigravityTranscript(sessionId: string): Promise<TranscriptRead | null> {
+  if (!safeSessionId(sessionId)) return null
+  const cacheKey = `antigravity:${sessionId}`
+  let file: string | undefined
+  let fileStat: { size: number; mtimeMs: number } | undefined
+  for (const candidate of antigravityTranscriptCandidates(sessionId)) {
+    const st = await stat(candidate).catch(() => undefined)
+    if (st && st.isFile()) {
+      file = candidate
+      fileStat = st
+      break
+    }
+  }
+  if (!file || !fileStat) return null
+  const cached = localTranscriptReadCache.get(cacheKey)
+  if (cached && cached.file === file && cached.mtime === fileStat.mtimeMs && cached.size === fileStat.size) {
+    return cached.read
+  }
+  const read = await readTail(file, MAX_SESSION_TRANSCRIPT_BYTES, fileStat)
+  setBoundedCache(localTranscriptReadCache, cacheKey, {
+    file,
+    mtime: fileStat.mtimeMs,
+    size: fileStat.size,
+    read
+  })
+  return read
+}
+
 export async function readSessionTranscript(
   sessionId: string,
-  ssh?: SshConn
+  ssh?: SshConn,
+  provider: SessionTranscriptProvider = 'claude'
 ): Promise<SessionTranscript | null> {
   if (!sessionId || !safeSessionId(sessionId)) return null
-  const transcript = await readTranscript(sessionId, ssh)
+  if (provider === 'codex') return null
+  const isAntigravity = provider === 'antigravity'
+  const transcript = isAntigravity
+    ? ssh
+      ? await readRemoteAntigravityTranscript(ssh, sessionId)
+      : await readLocalAntigravityTranscript(sessionId)
+    : await readTranscript(sessionId, ssh)
   if (!transcript) return null
-  const cacheKey = `${sshCacheKey(ssh)}:${sessionId}`
+  const cacheKey = `${isAntigravity ? 'antigravity:' : ''}${sshCacheKey(ssh)}:${sessionId}`
   const cached = parsedSessionTranscriptCache.get(cacheKey)
   if (cached && cached.mtime === transcript.mtime && cached.size === transcript.size) {
     return cached.transcript
   }
   const parsed: SessionTranscript = {
     sessionId,
-    ...parseTranscriptMessages(transcript.content, sessionId),
+    ...(isAntigravity
+      ? parseAntigravityTranscriptMessages(transcript.content, sessionId)
+      : parseTranscriptMessages(transcript.content, sessionId)),
     mtime: transcript.mtime,
     truncated: transcript.truncated
   }

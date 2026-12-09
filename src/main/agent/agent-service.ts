@@ -38,6 +38,8 @@ import type {
   AgentPermissionRequest,
   AgentProvider,
   AgentSendInput,
+  AgentSessionPreviewMessage,
+  AgentSessionSnapshotOptions,
   AgentSessionSnapshotResult,
   AgentSlashCommand,
   AgentSshConn,
@@ -160,6 +162,7 @@ interface AgentSession {
   assistantMessages: Set<string>
   assistantText: Map<string, string>
   assistantStreamed: Set<string>
+  previewMessages?: AgentSessionPreviewMessage[]
   startedTools: Set<string>
   proposedDiffTools?: Set<string>
   claudeTasks?: Map<string, ClaudeTask>
@@ -1636,6 +1639,65 @@ function requestUserDialog(
   })
 }
 
+const MAX_SESSION_PREVIEW_MESSAGES = 60
+const MAX_SESSION_PREVIEW_CHARS = 20_000
+
+function clipSessionPreviewText(text: string): string {
+  if (text.length <= MAX_SESSION_PREVIEW_CHARS) return text
+  return `${text.slice(0, MAX_SESSION_PREVIEW_CHARS)}\n\n[이전 세션 메시지가 길어 일부만 표시됩니다.]`
+}
+
+function recordSessionPreviewMessage(session: AgentSession, event: AgentEvent): void {
+  const previewMessages = (session.previewMessages ??= [])
+  if (event.type === 'message:user') {
+    const text = event.text.trim() || (event.attachments?.length ? '[첨부 자료]' : '')
+    if (!text) return
+    const existing = previewMessages.find((m) => m.id === event.messageId && m.role === 'user')
+    if (existing) {
+      existing.text = text.slice(0, MAX_SESSION_PREVIEW_CHARS + 1)
+      if (event.timestamp !== undefined) existing.timestamp = event.timestamp
+    } else {
+      previewMessages.push({
+        id: event.messageId,
+        role: 'user',
+        text: text.slice(0, MAX_SESSION_PREVIEW_CHARS + 1),
+        ...(event.timestamp !== undefined ? { timestamp: event.timestamp } : {})
+      })
+    }
+  } else if (event.type === 'message:assistant_delta' && event.text) {
+    const existing = previewMessages.find((m) => m.id === event.messageId && m.role === 'assistant')
+    if (existing) {
+      if (existing.text.length <= MAX_SESSION_PREVIEW_CHARS) {
+        existing.text = (existing.text + event.text).slice(0, MAX_SESSION_PREVIEW_CHARS + 1)
+      }
+    } else {
+      previewMessages.push({
+        id: event.messageId,
+        role: 'assistant',
+        text: event.text.slice(0, MAX_SESSION_PREVIEW_CHARS + 1),
+        timestamp: Date.now()
+      })
+    }
+  } else if (event.type === 'message:assistant_replace') {
+    const existing = previewMessages.find((m) => m.id === event.messageId && m.role === 'assistant')
+    if (existing) {
+      existing.text = event.text.slice(0, MAX_SESSION_PREVIEW_CHARS + 1)
+    } else if (event.text.trim()) {
+      previewMessages.push({
+        id: event.messageId,
+        role: 'assistant',
+        text: event.text.slice(0, MAX_SESSION_PREVIEW_CHARS + 1),
+        timestamp: Date.now()
+      })
+    }
+  } else {
+    return
+  }
+  if (previewMessages.length > MAX_SESSION_PREVIEW_MESSAGES) {
+    previewMessages.splice(0, previewMessages.length - MAX_SESSION_PREVIEW_MESSAGES)
+  }
+}
+
 function emit(session: AgentSession, event: AgentEvent): void {
   if (event.type === 'status') {
     session.lastStatus = event.status
@@ -1644,6 +1706,7 @@ function emit(session: AgentSession, event: AgentEvent): void {
     }
   }
   if (session.managedSecrets?.size) event = redactManagedSecrets(event, session.managedSecrets)
+  recordSessionPreviewMessage(session, event)
   if (event.type === 'tool:start' && managedToolName(event.name)) {
     session.managedToolIds ??= new Map()
     session.managedToolIds.set(event.toolId, `mcp__${MANAGED_MCP}__${managedToolName(event.name)}`)
@@ -4607,6 +4670,9 @@ async function runAntigravityMessage(
   }
   if (running.signal.aborted || session.detached || session.running !== running) return
   completeAssistant(session, assistantMessageId)
+  if (!session.remoteHistoricalRestore) {
+    session.turnCount = (session.turnCount ?? 0) + 1
+  }
   emit(session, { type: 'status', sessionId, status: 'done' })
   emit(session, { type: 'status', sessionId, status: 'idle' })
 }
@@ -5350,6 +5416,7 @@ export function createAgentSession(opts: AgentCreateOptions, webContents: WebCon
     assistantMessages: new Set(),
     assistantText: new Map(),
     assistantStreamed: new Set(),
+    previewMessages: [],
     startedTools: new Set(),
     queue: [],
     codexActiveWork: new Set(),
@@ -5393,9 +5460,24 @@ export function createAgentSession(opts: AgentCreateOptions, webContents: WebCon
   return { ok: true }
 }
 
-export function getAgentSessionSnapshot(sessionId: string): AgentSessionSnapshotResult {
+export function getAgentSessionSnapshot(
+  sessionId: string,
+  opts?: AgentSessionSnapshotOptions
+): AgentSessionSnapshotResult {
   const session = sessions.get(sessionId)
   if (!session) return { ok: false, error: 'Agent 세션을 찾을 수 없습니다.' }
+  const includeMessages = Boolean(opts?.includeMessages)
+  const messages = includeMessages
+    ? (session.previewMessages ?? [])
+        .filter((m) => m.text.trim().length > 0)
+        .slice(-40)
+        .map((m) => ({
+          id: m.id,
+          role: m.role,
+          text: clipSessionPreviewText(m.text),
+          ...(m.timestamp !== undefined ? { timestamp: m.timestamp } : {})
+        }))
+    : undefined
   return {
     ok: true,
     session: {
@@ -5406,7 +5488,15 @@ export function getAgentSessionSnapshot(sessionId: string): AgentSessionSnapshot
       provider: session.provider,
       source: session.source,
       resumeSessionId: session.resumeSessionId,
-      workspaceContext: session.workspaceContext
+      workspaceContext: session.workspaceContext,
+      ...(includeMessages
+        ? {
+            firstUserText: session.firstUserText,
+            turnCount: session.turnCount,
+            model: session.model,
+            messages
+          }
+        : {})
     }
   }
 }
@@ -6643,7 +6733,9 @@ export function reconnectAgentSessions(): void {
 
 export function registerAgentIpc(ipcMain: IpcMain): void {
   ipcMain.handle('agent:create', (e, opts: AgentCreateOptions) => createAgentSession(opts, e.sender))
-  ipcMain.handle('agent:snapshot', (_e, sessionId: string) => getAgentSessionSnapshot(sessionId))
+  ipcMain.handle('agent:snapshot', (_e, sessionId: string, opts?: AgentSessionSnapshotOptions) =>
+    getAgentSessionSnapshot(sessionId, opts)
+  )
   ipcMain.handle('agent:moveTranscript', (_e, input: TranscriptMoveInput) => moveClaudeTranscript(input))
   ipcMain.handle('agent:worktreeFork', (_e, input: AgentWorktreeForkInput) =>
     createAgentWorktreeFork(input)
