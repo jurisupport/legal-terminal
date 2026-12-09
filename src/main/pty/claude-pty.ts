@@ -7,11 +7,54 @@ import { buildSshArgs as buildCliSshArgs } from '../sshOptions'
 interface Session {
   proc: pty.IPty
   viewers: Map<number, WebContents>
-  buffer: string
+  bufferChunks: string[]
+  bufferChars: number
+  pendingOut: string
+  flushTimer: ReturnType<typeof setTimeout> | null
 }
 
 const sessions = new Map<string, Session>()
 const MAX_REPLAY_CHARS = 200_000
+const PTY_FLUSH_INTERVAL_MS = 8
+const PTY_FLUSH_IMMEDIATE_CHARS = 16_384
+
+function appendReplayBuffer(session: Session, data: string): void {
+  if (!data) return
+  session.bufferChunks.push(data)
+  session.bufferChars += data.length
+  if (session.bufferChars > MAX_REPLAY_CHARS * 1.25) {
+    const joined = session.bufferChunks.join('').slice(-MAX_REPLAY_CHARS)
+    session.bufferChunks = joined ? [joined] : []
+    session.bufferChars = joined.length
+  }
+}
+
+function readReplayBuffer(session: Session): string {
+  if (session.bufferChunks.length === 0) return ''
+  if (session.bufferChunks.length > 1 || session.bufferChars > MAX_REPLAY_CHARS) {
+    const joined = session.bufferChunks.join('').slice(-MAX_REPLAY_CHARS)
+    session.bufferChunks = joined ? [joined] : []
+    session.bufferChars = joined.length
+  }
+  return session.bufferChunks[0] ?? ''
+}
+
+function flushPendingPtyData(id: string, session: Session): void {
+  if (session.flushTimer) {
+    clearTimeout(session.flushTimer)
+    session.flushTimer = null
+  }
+  const data = session.pendingOut
+  if (!data) return
+  session.pendingOut = ''
+  for (const [viewerId, viewer] of session.viewers) {
+    if (viewer.isDestroyed()) {
+      session.viewers.delete(viewerId)
+      continue
+    }
+    viewer.send('pty:data', { id, data })
+  }
+}
 
 const defaultShell =
   process.platform === 'win32'
@@ -157,21 +200,31 @@ export function createPty(opts: CreatePtyOptions, webContents: WebContents): voi
     }
     return
   }
-  const session: Session = { proc, viewers: new Map(), buffer: agentBlocked ? NO_CWD_AGENT_NOTICE : '' }
+  const initialBuffer = agentBlocked ? NO_CWD_AGENT_NOTICE : ''
+  const session: Session = {
+    proc,
+    viewers: new Map(),
+    bufferChunks: initialBuffer ? [initialBuffer] : [],
+    bufferChars: initialBuffer.length,
+    pendingOut: '',
+    flushTimer: null
+  }
   sessions.set(id, session)
   attachPty(id, webContents)
 
   proc.onData((data) => {
-    session.buffer = (session.buffer + data).slice(-MAX_REPLAY_CHARS)
-    for (const [viewerId, viewer] of session.viewers) {
-      if (viewer.isDestroyed()) {
-        session.viewers.delete(viewerId)
-        continue
-      }
-      viewer.send('pty:data', { id, data })
+    appendReplayBuffer(session, data)
+    session.pendingOut += data
+    if (session.pendingOut.length >= PTY_FLUSH_IMMEDIATE_CHARS) {
+      flushPendingPtyData(id, session)
+      return
+    }
+    if (!session.flushTimer) {
+      session.flushTimer = setTimeout(() => flushPendingPtyData(id, session), PTY_FLUSH_INTERVAL_MS)
     }
   })
   proc.onExit(({ exitCode }) => {
+    flushPendingPtyData(id, session)
     for (const [viewerId, viewer] of session.viewers) {
       if (viewer.isDestroyed()) {
         session.viewers.delete(viewerId)
@@ -192,9 +245,11 @@ export function createPty(opts: CreatePtyOptions, webContents: WebContents): voi
 export function attachPty(id: string, webContents: WebContents): boolean {
   const session = sessions.get(id)
   if (!session || webContents.isDestroyed()) return false
+  flushPendingPtyData(id, session)
   session.viewers.set(webContents.id, webContents)
   webContents.once('destroyed', () => detachPty(id, webContents))
-  if (session.buffer) webContents.send('pty:data', { id, data: session.buffer })
+  const replay = readReplayBuffer(session)
+  if (replay) webContents.send('pty:data', { id, data: replay })
   return true
 }
 
@@ -217,6 +272,11 @@ export function resizePty(id: string, cols: number, rows: number): void {
 export function killPty(id: string): void {
   const s = sessions.get(id)
   if (s) {
+    if (s.flushTimer) {
+      clearTimeout(s.flushTimer)
+      s.flushTimer = null
+    }
+    s.pendingOut = ''
     const pid = s.proc.pid
     try {
       s.proc.kill()

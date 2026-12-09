@@ -56,9 +56,10 @@ function codeLanguageLabel(pre: HTMLPreElement): string | undefined {
   return language ? language.replace(/^plaintext$/i, 'text') : undefined
 }
 
-function highlightCodeElement(code: HTMLElement, language: string | undefined): void {
+function highlightCodeElement(code: HTMLElement, language: string | undefined, streaming?: boolean): void {
   const source = code.textContent ?? ''
   if (!source || source.length > HIGHLIGHT_CODE_LIMIT) return
+  if (streaming && (!language || !hljs.getLanguage(language))) return
   try {
     const result =
       language && hljs.getLanguage(language)
@@ -72,7 +73,11 @@ function highlightCodeElement(code: HTMLElement, language: string | undefined): 
   }
 }
 
-export function renderMarkdownForDisplay(text: string, renderer?: Renderer): string {
+export function renderMarkdownForDisplay(
+  text: string,
+  renderer?: Renderer,
+  opts?: { streaming?: boolean }
+): string {
   const host = document.createElement('div')
   host.innerHTML = renderMarkdown(text, renderer)
   const codeBlocks = Array.from(host.querySelectorAll('pre'))
@@ -101,7 +106,7 @@ export function renderMarkdownForDisplay(text: string, renderer?: Renderer): str
     toolbar.appendChild(button)
 
     const code = pre.querySelector('code')
-    if (code instanceof HTMLElement) highlightCodeElement(code, language)
+    if (code instanceof HTMLElement) highlightCodeElement(code, language, opts?.streaming)
 
     pre.replaceWith(wrap)
     wrap.appendChild(toolbar)

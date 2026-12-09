@@ -1376,6 +1376,38 @@ const api = {
       liveSnapshots?: unknown[]
     }): Promise<{ ok: boolean; state: { version: 1; updatedAt: number; overrides: Record<string, { state: 'done' | 'review'; at: number }>; liveSnapshots?: unknown[] } }> =>
       ipcRenderer.invoke('sessions:saveBoardState', patch),
+    loadActivityState: (): Promise<{
+      version: 1
+      updatedAt: number
+      sidebarActivity: {
+        cases: Record<string, { updatedAt?: number; lastPromptAt?: number }>
+        tasks: Record<string, { updatedAt?: number; lastPromptAt?: number }>
+      }
+      sessionVisits?: unknown[]
+      boardUi?: {
+        view?: 'kanban' | 'cases' | 'timeline'
+        period?: 'today' | 'week' | 'month'
+        sourceFilter?: 'all' | 'live' | 'local' | 'ssh' | 'android'
+        quickFilter?: 'all' | 'running' | 'review' | 'done'
+        caseFilter?: string
+        collapsedCases?: Record<string, boolean>
+      }
+    }> => ipcRenderer.invoke('sessions:loadActivityState'),
+    saveActivityState: (patch: {
+      sidebarActivity?: {
+        cases?: Record<string, { updatedAt?: number; lastPromptAt?: number }>
+        tasks?: Record<string, { updatedAt?: number; lastPromptAt?: number }>
+      }
+      sessionVisits?: unknown[]
+      boardUi?: {
+        view?: 'kanban' | 'cases' | 'timeline'
+        period?: 'today' | 'week' | 'month'
+        sourceFilter?: 'all' | 'live' | 'local' | 'ssh' | 'android'
+        quickFilter?: 'all' | 'running' | 'review' | 'done'
+        caseFilter?: string
+        collapsedCases?: Record<string, boolean>
+      }
+    }): Promise<{ ok: boolean }> => ipcRenderer.invoke('sessions:saveActivityState', patch),
     setDepartment: (input: SessionDepartmentInput): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke('sessions:setDepartment', input),
     byFolder: (q: CaseActivityQuery): Promise<FolderActivity[]> =>

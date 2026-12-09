@@ -153,9 +153,24 @@ const afterOverride = buildSessionBoardItems(live, workLogDays, 'week', now, cas
 assert.equal(afterOverride.find((i) => i.tabId === 't-done')?.lane, 'done', 'Manual done moves card to done lane')
 assert.equal(afterOverride.find((i) => i.sessionId === 'sess-android')?.lane, 'review', 'Manual reopen moves card back to review')
 
+// After crash/restart with preserved createdAt/updatedAt, manually completed open session stays in 'done'
+const afterRestart = buildSessionBoardItems(
+  live.map((s) => (s.tabId === 't-done' ? { ...s, status: 'idle', attention: false, updatedAt: now - 60_000 } : s)),
+  [],
+  'week',
+  now + 10 * 60_000,
+  caseDirectory,
+  overrides
+)
+assert.equal(
+  afterRestart.find((i) => i.tabId === 't-done')?.lane,
+  'done',
+  'Restored open session with preserved timestamps must remain in done lane after restart'
+)
+
 // New activity after manual done automatically returns to review/running!
 const woken = buildSessionBoardItems(
-  live.map((s) => (s.tabId === 't-done' ? { ...s, createdAt: now + 10_000 } : s)),
+  live.map((s) => (s.tabId === 't-done' ? { ...s, updatedAt: now + 10_000 } : s)),
   workLogDays,
   'week',
   now + 10_000,

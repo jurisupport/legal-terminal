@@ -54,7 +54,7 @@ import {
   searchRemoteDirs,
   testSshConnection
 } from './ssh'
-import { disposeSshControlMasters } from './sshOptions'
+import { disposeSshControlMasters, registerPooledSshExecutor } from './sshOptions'
 import {
   isRemote,
   parseRemote,
@@ -76,6 +76,7 @@ import {
   rfsDelete,
   clearRemoteDirCache as clearRemoteFsDirCache,
   disposeRemote,
+  execPooledSshCommand,
   type RfsReadProgress
 } from './remoteFs'
 import type { SshProfile } from './settings'
@@ -88,7 +89,9 @@ import {
   listWorkLog,
   listWorkLogDepartments,
   loadSharedBoardState,
+  loadTaskActivityState,
   saveSharedBoardState,
+  saveTaskActivityState,
   setSessionDepartment,
   readSessionTranscript,
   rememberSessionMeta,
@@ -344,6 +347,7 @@ function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boo
       rendererRecoveryRequested = false
       closeGuardReady = false
       lastRendererRecoveryAt = Date.now()
+      flushDefaultSessionStorageNow()
       win.webContents.reload()
       return
     }
@@ -353,6 +357,7 @@ function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boo
     const now = Date.now()
     if (now - lastRendererRecoveryAt >= 30_000) {
       lastRendererRecoveryAt = now
+      flushDefaultSessionStorageNow()
       win.webContents.reload()
       return
     }
@@ -1063,8 +1068,37 @@ setBoardWorkLogReader(async (team) => {
   return departmentDayDigest(days, team, dateKeyLocal(Date.now()))
 })
 ipcMain.handle('sessions:workLogDepartments', () => listWorkLogDepartments())
+let storageFlushTimer: ReturnType<typeof setTimeout> | undefined
+function flushDefaultSessionStorageNow(): void {
+  if (storageFlushTimer) {
+    clearTimeout(storageFlushTimer)
+    storageFlushTimer = undefined
+  }
+  try {
+    if (app.isReady()) session.defaultSession.flushStorageData()
+  } catch {
+    // Ignore storage flush errors during shutdown or early startup.
+  }
+}
+function scheduleDefaultSessionStorageFlush(): void {
+  if (storageFlushTimer) return
+  storageFlushTimer = setTimeout(() => {
+    storageFlushTimer = undefined
+    flushDefaultSessionStorageNow()
+  }, 250)
+  storageFlushTimer.unref?.()
+}
+
 ipcMain.handle('sessions:loadBoardState', () => loadSharedBoardState())
-ipcMain.handle('sessions:saveBoardState', (_e, patch: Parameters<typeof saveSharedBoardState>[0]) => saveSharedBoardState(patch))
+ipcMain.handle('sessions:saveBoardState', (_e, patch: Parameters<typeof saveSharedBoardState>[0]) => {
+  scheduleDefaultSessionStorageFlush()
+  return saveSharedBoardState(patch)
+})
+ipcMain.handle('sessions:loadActivityState', () => loadTaskActivityState())
+ipcMain.handle('sessions:saveActivityState', (_e, patch: Parameters<typeof saveTaskActivityState>[0]) => {
+  scheduleDefaultSessionStorageFlush()
+  return saveTaskActivityState(patch)
+})
 ipcMain.handle('sessions:setDepartment', (_e, input: Parameters<typeof setSessionDepartment>[0]) => setSessionDepartment(input))
 ipcMain.handle('sessions:workLog', async (_e, p: { days?: number; quick?: boolean } | undefined) => {
   const days = p?.days ?? 30
@@ -1325,7 +1359,7 @@ function startFsWatcher(sender: WebContents, id: string, dir: string): void {
     const changedPath = filename ? join(dir, filename.toString()) : undefined
     item.timer = setTimeout(() => {
       if (!sender.isDestroyed()) sender.send('fs:changed', { id, dir, path: changedPath, eventType })
-    }, 150)
+    }, 300)
   }
 
   let watcher: FSWatcher
@@ -3126,6 +3160,7 @@ ipcMain.on('pty:kill', (_e, { id }: { id: string }) => killPty(id))
 
 let stopWorkBoards: (() => void) | undefined
 app.on('before-quit', () => {
+  flushDefaultSessionStorageNow()
   stopWorkBoards?.()
   disposeClaudeRemoteControls()
   void disposeProjectMcp()
@@ -3137,6 +3172,7 @@ app.on('before-quit', () => {
 })
 
 app.whenReady().then(() => {
+  registerPooledSshExecutor(execPooledSshCommand)
   stopWorkBoards = registerWorkBoards()
   powerMonitor.on('resume', reconnectAgentSessions)
   registerMediaProtocol(session.defaultSession)

@@ -230,8 +230,9 @@ export function reorderSidebarTasks(
   return moveCaseTab(base, fromKey, toKey)
 }
 
-export function readSessionVisits(): SessionVisit[] {
-  return readSaved(SESSION_VISITS_KEY).flatMap<SessionVisit>((raw) => {
+export function parseSessionVisits(items: unknown): SessionVisit[] {
+  if (!Array.isArray(items)) return []
+  return items.flatMap<SessionVisit>((raw) => {
     if (!raw || typeof raw !== 'object') return []
     const { scope, task, openedAt, hidden } = raw as Partial<SessionVisit>
     if (typeof scope !== 'string' || typeof openedAt !== 'number' || !Number.isFinite(openedAt) ||
@@ -242,6 +243,26 @@ export function readSessionVisits(): SessionVisit[] {
       originDevice: task.originDevice === 'android' || task.originDevice === 'desktop' ? task.originDevice : undefined
     } }]
   })
+}
+
+export function readSessionVisits(): SessionVisit[] {
+  return parseSessionVisits(readSaved(SESSION_VISITS_KEY))
+}
+
+export function mergeSessionVisits(local: readonly SessionVisit[], persisted: readonly SessionVisit[]): SessionVisit[] {
+  if (!persisted.length) return [...local]
+  const merged = [...local]
+  for (const visit of persisted) {
+    const idx = merged.findIndex((item) => item.scope === visit.scope && sameTask(item.task, visit.task))
+    if (idx === -1) {
+      merged.push(visit)
+    } else if (!merged[idx].hidden && !visit.hidden && visit.openedAt > merged[idx].openedAt) {
+      merged[idx] = visit
+    }
+  }
+  const visible = merged.filter((v) => !v.hidden).sort((a, b) => b.openedAt - a.openedAt).slice(0, 100)
+  const hidden = merged.filter((v) => v.hidden)
+  return [...visible, ...hidden]
 }
 
 function sameTask(a: SidebarTask, b: SidebarTask): boolean {

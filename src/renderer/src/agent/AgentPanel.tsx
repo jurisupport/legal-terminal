@@ -2111,6 +2111,19 @@ export default function AgentPanel({
   const [items, setItems] = useState<TimelineItem[]>([])
   const taskChangesRef = useRef(onTasksChanged)
   taskChangesRef.current = onTasksChanged
+  const onStatusRef = useRef(onStatus)
+  onStatusRef.current = onStatus
+  const onOpenFileRef = useRef(onOpenFile)
+  onOpenFileRef.current = onOpenFile
+  const hasOpenFile = Boolean(onOpenFile)
+  const stableOnOpenFile = useMemo(
+    () => (hasOpenFile ? (path: string, title?: string) => onOpenFileRef.current?.(path, title) : undefined),
+    [hasOpenFile]
+  )
+  const mediaContext = useMemo(
+    () => ({ cwd, remote: Boolean(ssh), profileId }),
+    [cwd, profileId, ssh]
+  )
   const noticeContextRef = useRef<NoticeContext>({})
   const changedTaskCalls = useRef(new Set<string>())
   const taskTurnRunning = useRef(false)
@@ -2446,6 +2459,64 @@ export default function AgentPanel({
   }, [setNewOutputNotice])
 
   useEffect(() => {
+    const onStatus = (...args: Parameters<NonNullable<AgentPanelProps['onStatus']>>): void =>
+      onStatusRef.current?.(...args)
+    let pendingEvents: AgentEvent[] = []
+    let flushTimer: number | null = null
+    const coalesceTimelineBatch = (rawBatch: AgentEvent[]): AgentEvent[] => {
+      const batch: AgentEvent[] = []
+      let deltaMsgId: string | undefined
+      let deltaParts: string[] = []
+      let deltaTemplate: AgentEvent | undefined
+      const flushDelta = (): void => {
+        if (!deltaTemplate) return
+        batch.push({ ...deltaTemplate, text: deltaParts.join('') })
+        deltaMsgId = undefined
+        deltaParts = []
+        deltaTemplate = undefined
+      }
+      for (const item of rawBatch) {
+        if (item.type === 'message:assistant_delta') {
+          const msgId = stringValue(item.messageId)
+          if (deltaTemplate && msgId === deltaMsgId) {
+            deltaParts.push(stringValue(item.text) ?? '')
+            continue
+          }
+          flushDelta()
+          deltaTemplate = item
+          deltaMsgId = msgId
+          deltaParts = [stringValue(item.text) ?? '']
+          continue
+        }
+        flushDelta()
+        batch.push(item)
+      }
+      flushDelta()
+      return batch
+    }
+    const flushPendingEvents = (asTransition: boolean): void => {
+      if (flushTimer !== null) {
+        if (typeof window?.clearTimeout === 'function') window.clearTimeout(flushTimer)
+        flushTimer = null
+      }
+      if (pendingEvents.length === 0) return
+      const batch = coalesceTimelineBatch(pendingEvents)
+      pendingEvents = []
+      const onlyDeltas = asTransition && batch.every(
+        (item) => item.type === 'message:assistant_delta' || item.type === 'message:assistant_replace'
+      )
+      const apply = (): void =>
+        setItems((prev) => batch.reduce((acc, itemEvent) => reduceTimeline(acc, itemEvent, agentLabel), prev))
+      if (onlyDeltas) startTransition(apply)
+      else apply()
+    }
+    const isBatchableTimelineEvent = (type: string): boolean =>
+      type === 'message:assistant_delta' ||
+      type === 'message:assistant_replace' ||
+      type === 'process:event' ||
+      type === 'tool:start' ||
+      type === 'tool:input' ||
+      type === 'tool:done'
     const off = window.lt.agent.onEvent((event) => {
       if (eventSessionId(event) !== id) return
       const hasReply = event.type === 'status' && event.status === 'done' && !!noticeContextRef.current.reply?.trim()
@@ -2519,11 +2590,13 @@ export default function AgentPanel({
         }
       }
       if (event.type !== 'raw') {
-        const updateTimeline = (): void => setItems((prev) => reduceTimeline(prev, event, agentLabel))
-        if (event.type === 'message:assistant_delta' || event.type === 'message:assistant_replace') {
-          startTransition(updateTimeline)
+        pendingEvents.push(event)
+        if (isBatchableTimelineEvent(event.type) && typeof window?.setTimeout === 'function') {
+          if (flushTimer === null) {
+            flushTimer = window.setTimeout(() => flushPendingEvents(true), 32)
+          }
         } else {
-          updateTimeline()
+          flushPendingEvents(false)
         }
       }
       if (event.type === 'status') {
@@ -2549,8 +2622,15 @@ export default function AgentPanel({
         }
       }
     })
-    return off
-  }, [agentLabel, cwd, id, onStatus, profileId, ssh, workspaceContext?.todoManagement])
+    return () => {
+      if (flushTimer !== null) {
+        if (typeof window?.clearTimeout === 'function') window.clearTimeout(flushTimer)
+        flushTimer = null
+      }
+      pendingEvents = []
+      off()
+    }
+  }, [agentLabel, cwd, id, profileId, ssh, workspaceContext?.todoManagement])
 
   useEffect(() => {
     if (!settingsLoaded) return
@@ -3705,8 +3785,8 @@ export default function AgentPanel({
     setAuthActive(false)
     setItems((current) => interruptedTimelineItems(current))
     setStatus('idle')
-    onStatus?.('done', '작업이 중지되었습니다', false)
-  }, [disarmEscInterrupt, id, onStatus])
+    onStatusRef.current?.('done', '작업이 중지되었습니다', false)
+  }, [disarmEscInterrupt, id])
 
   useEffect(() => {
     if (!visible || !interruptible) {
@@ -3848,7 +3928,7 @@ export default function AgentPanel({
     }
   }
 
-  const copyCodeBlock = async (code: string): Promise<boolean> => {
+  const copyCodeBlock = useCallback(async (code: string): Promise<boolean> => {
     try {
       await navigator.clipboard.writeText(code)
       setCopyFeedback('코드 복사됨')
@@ -3859,7 +3939,7 @@ export default function AgentPanel({
       setError('코드를 클립보드에 복사할 수 없습니다.')
       return false
     }
-  }
+  }, [])
 
   const copySelection = (event: ClipboardEvent<HTMLDivElement>): void => {
     const selection = window.getSelection()
@@ -4268,7 +4348,7 @@ export default function AgentPanel({
                   </div>
                   {item.planMarkdown && (
                     <MarkdownMessage text={item.planMarkdown} onCopyCode={copyCodeBlock}
-                      mediaContext={{ cwd, remote: !!ssh, profileId }} active={visible} onOpenFile={onOpenFile} />
+                      mediaContext={mediaContext} active={visible} onOpenFile={stableOnOpenFile} />
                   )}
                 </section>
               )
@@ -4345,9 +4425,9 @@ export default function AgentPanel({
                       text={item.text}
                       streaming={item.status === 'streaming'}
                       onCopyCode={copyCodeBlock}
-                      mediaContext={{ cwd, remote: !!ssh, profileId }}
+                      mediaContext={mediaContext}
                       active={visible}
-                      onOpenFile={onOpenFile}
+                      onOpenFile={stableOnOpenFile}
                     />
                   )}
                   {cancelled && <div className="agent-msg-cancelled">중지됨</div>}
@@ -4633,7 +4713,7 @@ export default function AgentPanel({
               {item.kind !== 'diff' && item.text && <pre className="agent-card-text">{item.text}</pre>}
               {item.kind === 'permission' && item.planMarkdown && (
                 <MarkdownMessage text={item.planMarkdown} onCopyCode={copyCodeBlock}
-                  mediaContext={{ cwd, remote: !!ssh, profileId }} active={visible} onOpenFile={onOpenFile} />
+                  mediaContext={mediaContext} active={visible} onOpenFile={stableOnOpenFile} />
               )}
               {item.kind === 'permission' && !item.planMarkdown && item.diff && (
                 <DiffPreview

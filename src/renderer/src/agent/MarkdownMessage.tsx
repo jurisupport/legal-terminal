@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type MouseEvent } from 'react'
+import { memo, useMemo, useRef, useState, type MouseEvent } from 'react'
 import { Renderer } from 'marked'
 import { renderMarkdownForDisplay } from './markdown'
 import { AgentMediaPreview } from './AgentMediaPreview'
@@ -12,7 +12,7 @@ function fileLinkPath(href: string, context: AgentMediaContext): string | undefi
   return resolveAgentMediaPath(path, context, true)
 }
 
-export function MarkdownMessage({
+export const MarkdownMessage = memo(function MarkdownMessage({
   text,
   streaming,
   onCopyCode,
@@ -64,7 +64,7 @@ export function MarkdownMessage({
       return referenceLink(path, path, false) ?? Renderer.prototype.codespan.call(this, token)
     }
     const host = document.createElement('div')
-    host.innerHTML = renderMarkdownForDisplay(text, renderer)
+    host.innerHTML = renderMarkdownForDisplay(text, renderer, { streaming })
     for (const code of host.querySelectorAll('code')) {
       if (code.closest('pre, a')) continue
       const value = code.textContent ?? ''
@@ -81,7 +81,7 @@ export function MarkdownMessage({
       link.appendChild(code)
     }
     return { html: host.innerHTML, references, files }
-  }, [text, mediaContext?.cwd, mediaContext?.remote, mediaContext?.profileId])
+  }, [text, streaming, mediaContext?.cwd, mediaContext?.remote, mediaContext?.profileId])
 
   const copyCode = async (button: HTMLButtonElement): Promise<void> => {
     const block = button.closest('.agent-code-block')
@@ -160,4 +160,4 @@ export function MarkdownMessage({
       )}</div>}
     </div>
   )
-}
+})

@@ -66,20 +66,72 @@ const PERIOD_DAYS: Record<SessionBoardPeriod, number> = {
 }
 
 const OVERRIDES_STORAGE_KEY = 'lt:session-board:overrides:v1'
+const BOARD_UI_STORAGE_KEY = 'lt:session-board:ui:v1'
 
-// 보드를 닫았다 다시 열어도 즉시 표시되도록 마지막 조회 결과와 보기 상태를 메모리에 유지한다.
-let cachedWorkLogDays: WorkLogDay[] | null = null
-let cachedWindowDays = 0
-let cachedCaseDirectory: SessionBoardCaseRef[] | null = null
-let cachedBoardUi: {
+interface PersistedBoardUi {
   view: SessionBoardView
   period: SessionBoardPeriod
   sourceFilter: SessionBoardSourceFilter
   quickFilter: SessionBoardQuickFilter
   caseFilter: string
-  query: string
   collapsedCases: Record<string, boolean>
-} | null = null
+}
+
+// 보드를 닫았다 다시 열어도 즉시 표시되도록 마지막 조회 결과와 보기 상태를 메모리에 유지한다.
+let cachedWorkLogDays: WorkLogDay[] | null = null
+let cachedWindowDays = 0
+let cachedCaseDirectory: SessionBoardCaseRef[] | null = null
+let cachedBoardUi: (PersistedBoardUi & { query: string }) | null = null
+
+function sanitizeBoardUi(raw: unknown): PersistedBoardUi | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const view: SessionBoardView =
+    rec.view === 'kanban' || rec.view === 'cases' || rec.view === 'timeline' ? rec.view : 'kanban'
+  const period: SessionBoardPeriod =
+    rec.period === 'today' || rec.period === 'week' || rec.period === 'month' ? rec.period : 'week'
+  const sourceFilter: SessionBoardSourceFilter =
+    rec.sourceFilter === 'all' ||
+    rec.sourceFilter === 'live' ||
+    rec.sourceFilter === 'local' ||
+    rec.sourceFilter === 'ssh' ||
+    rec.sourceFilter === 'android'
+      ? rec.sourceFilter
+      : 'all'
+  const quickFilter: SessionBoardQuickFilter =
+    rec.quickFilter === 'all' ||
+    rec.quickFilter === 'running' ||
+    rec.quickFilter === 'review' ||
+    rec.quickFilter === 'done'
+      ? rec.quickFilter
+      : 'all'
+  const caseFilter = typeof rec.caseFilter === 'string' ? rec.caseFilter : ''
+  const collapsedCases: Record<string, boolean> = {}
+  if (rec.collapsedCases && typeof rec.collapsedCases === 'object' && !Array.isArray(rec.collapsedCases)) {
+    for (const [k, v] of Object.entries(rec.collapsedCases as Record<string, unknown>)) {
+      if (typeof v === 'boolean') collapsedCases[k] = v
+    }
+  }
+  return { view, period, sourceFilter, quickFilter, caseFilter, collapsedCases }
+}
+
+function loadSavedBoardUi(): PersistedBoardUi | null {
+  try {
+    const raw = window.localStorage.getItem(BOARD_UI_STORAGE_KEY)
+    if (!raw) return null
+    return sanitizeBoardUi(JSON.parse(raw))
+  } catch {
+    return null
+  }
+}
+
+function saveBoardUiLocal(ui: PersistedBoardUi): void {
+  try {
+    window.localStorage.setItem(BOARD_UI_STORAGE_KEY, JSON.stringify(ui))
+  } catch {
+    // Ignore storage quota errors in restricted contexts.
+  }
+}
 
 function loadOverrides(): SessionBoardOverrides {
   try {
@@ -335,8 +387,10 @@ function SessionDetailDialog({
   }, [])
 
   useEffect(() => {
-    if (!item.sessionId || !window.lt?.sessions?.transcript) {
+    const supportsClaudeTranscript = !item.provider || item.provider === 'claude'
+    if (!item.sessionId || !supportsClaudeTranscript || !window.lt?.sessions?.transcript) {
       setTranscript(null)
+      setLoadingTranscript(false)
       return
     }
     let alive = true
@@ -716,16 +770,17 @@ export default function SessionBoard({
   onOpenCase,
   onOpenFolder
 }: SessionBoardProps): JSX.Element {
+  const initialBoardUi = useMemo(() => cachedBoardUi ?? loadSavedBoardUi(), [])
   const [view, setView] = useState<SessionBoardView>(() =>
-    initialView === 'timeline' ? 'timeline' : (cachedBoardUi?.view ?? initialView ?? 'kanban')
+    initialView === 'timeline' ? 'timeline' : (initialBoardUi?.view ?? initialView ?? 'kanban')
   )
   useEffect(() => {
     if (initialView === 'timeline') setView('timeline')
   }, [initialView])
-  const [period, setPeriod] = useState<SessionBoardPeriod>(() => cachedBoardUi?.period ?? 'week')
-  const [sourceFilter, setSourceFilter] = useState<SessionBoardSourceFilter>(() => cachedBoardUi?.sourceFilter ?? 'all')
-  const [quickFilter, setQuickFilter] = useState<SessionBoardQuickFilter>(() => cachedBoardUi?.quickFilter ?? 'all')
-  const [caseFilter, setCaseFilter] = useState(() => cachedBoardUi?.caseFilter ?? '')
+  const [period, setPeriod] = useState<SessionBoardPeriod>(() => initialBoardUi?.period ?? 'week')
+  const [sourceFilter, setSourceFilter] = useState<SessionBoardSourceFilter>(() => initialBoardUi?.sourceFilter ?? 'all')
+  const [quickFilter, setQuickFilter] = useState<SessionBoardQuickFilter>(() => initialBoardUi?.quickFilter ?? 'all')
+  const [caseFilter, setCaseFilter] = useState(() => initialBoardUi?.caseFilter ?? '')
   const [query, setQuery] = useState(() => cachedBoardUi?.query ?? '')
   const [workLogDays, setWorkLogDays] = useState<WorkLogDay[]>(() => cachedWorkLogDays ?? [])
   const [caseDirectory, setCaseDirectory] = useState<SessionBoardCaseRef[]>(() => cachedCaseDirectory ?? [])
@@ -735,7 +790,7 @@ export default function SessionBoard({
   const [refreshing, setRefreshing] = useState(false)
   const [refreshNonce, setRefreshNonce] = useState(0)
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
-  const [collapsedCases, setCollapsedCases] = useState<Record<string, boolean>>(() => cachedBoardUi?.collapsedCases ?? {})
+  const [collapsedCases, setCollapsedCases] = useState<Record<string, boolean>>(() => initialBoardUi?.collapsedCases ?? {})
   const [newSessionOpen, setNewSessionOpen] = useState(false)
   const casesViewRef = useRef<HTMLDivElement | null>(null)
   const timelineWrapRef = useRef<HTMLDivElement | null>(null)
@@ -748,8 +803,41 @@ export default function SessionBoard({
     timelineWrapRef,
     view === 'timeline' ? 'session-board:timeline' : null
   )
+  const boardUiHydratedRef = useRef(Boolean(initialBoardUi))
   useEffect(() => {
-    cachedBoardUi = { view, period, sourceFilter, quickFilter, caseFilter, query, collapsedCases }
+    if (boardUiHydratedRef.current) return
+    const loadActivity = window.lt?.sessions?.loadActivityState
+    if (!loadActivity) return
+    let alive = true
+    void loadActivity()
+      .then((persisted) => {
+        if (!alive || boardUiHydratedRef.current) return
+        boardUiHydratedRef.current = true
+        const ui = sanitizeBoardUi(persisted?.boardUi)
+        if (!ui) return
+        if (initialView !== 'timeline') setView(ui.view)
+        setPeriod(ui.period)
+        setSourceFilter(ui.sourceFilter)
+        setQuickFilter(ui.quickFilter)
+        setCaseFilter(ui.caseFilter)
+        setCollapsedCases(ui.collapsedCases)
+        saveBoardUiLocal(ui)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [initialView])
+  useEffect(() => {
+    const persisted: PersistedBoardUi = { view, period, sourceFilter, quickFilter, caseFilter, collapsedCases }
+    cachedBoardUi = { ...persisted, query }
+    saveBoardUiLocal(persisted)
+    const saveActivity = window.lt?.sessions?.saveActivityState
+    if (!saveActivity) return
+    const timer = window.setTimeout(() => {
+      void saveActivity({ boardUi: persisted }).catch(() => {})
+    }, 250)
+    return () => window.clearTimeout(timer)
   }, [view, period, sourceFilter, quickFilter, caseFilter, query, collapsedCases])
   useLayoutEffect(() => {
     if (view !== 'kanban') return

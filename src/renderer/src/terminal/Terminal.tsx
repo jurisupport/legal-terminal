@@ -139,9 +139,20 @@ const installWindowsImeCorrection = (term: XTerm, platform: string): WindowsImeC
   const element = term.element
   const textarea = term.textarea
   let active = true
+  let composing = false
   let claudeWorking = false
   let inputAnchor: ImeAnchor | null = null
+  let cachedMetrics: CellMetrics | null = null
+  let rafId = 0
+  let lastOffset = ''
+  let lastAnchorLeft = ''
+  let lastAnchorTop = ''
   element.classList.add(WIN_IME_FIX_CLASS)
+
+  const getCellMetrics = (): CellMetrics | null => {
+    if (!cachedMetrics) cachedMetrics = measureCellMetrics(term)
+    return cachedMetrics
+  }
 
   const refreshInputAnchor = (preferCursor: boolean): ImeAnchor | null => {
     const promptAnchor = findClaudeInputAnchor(term, inputAnchor, preferCursor)
@@ -154,44 +165,72 @@ const installWindowsImeCorrection = (term: XTerm, platform: string): WindowsImeC
   }
 
   const clearFixedAnchor = (): void => {
+    if (!lastAnchorLeft && !lastAnchorTop && !element.classList.contains(WIN_IME_FIXED_CLASS)) return
     element.classList.remove(WIN_IME_FIXED_CLASS)
     element.style.removeProperty('--lt-ime-anchor-left')
     element.style.removeProperty('--lt-ime-anchor-top')
+    lastAnchorLeft = ''
+    lastAnchorTop = ''
   }
 
   const syncCorrection = (): void => {
-    if (!active || !element.classList.contains(WIN_IME_COMPOSING_CLASS)) return
-    const metrics = measureCellMetrics(term)
+    if (!active || !composing) return
+    const metrics = getCellMetrics()
     const cursorX = term.buffer.active.cursorX
-    const offset = metrics && cursorX > 0 ? metrics.width : 0
-    element.style.setProperty('--lt-ime-cell-width', `${offset}px`)
+    const offset = `${metrics && cursorX > 0 ? metrics.width : 0}px`
+    if (offset !== lastOffset) {
+      element.style.setProperty('--lt-ime-cell-width', offset)
+      lastOffset = offset
+    }
 
     const anchor = refreshInputAnchor(!claudeWorking)
     if (claudeWorking && metrics && anchor) {
       const fixedRow = clamp(anchor.row, 0, Math.max(0, term.rows - 1))
       const fixedCol = clamp(anchor.col, 0, Math.max(0, term.cols - 1))
+      const nextLeft = `${fixedCol * metrics.width}px`
+      const nextTop = `${fixedRow * metrics.height}px`
       element.classList.add(WIN_IME_FIXED_CLASS)
-      element.style.setProperty('--lt-ime-anchor-left', `${fixedCol * metrics.width}px`)
-      element.style.setProperty('--lt-ime-anchor-top', `${fixedRow * metrics.height}px`)
+      if (nextLeft !== lastAnchorLeft) {
+        element.style.setProperty('--lt-ime-anchor-left', nextLeft)
+        lastAnchorLeft = nextLeft
+      }
+      if (nextTop !== lastAnchorTop) {
+        element.style.setProperty('--lt-ime-anchor-top', nextTop)
+        lastAnchorTop = nextTop
+      }
     } else {
       clearFixedAnchor()
     }
   }
 
-  const scheduleCorrection = (): void => {
-    syncCorrection()
-    requestAnimationFrame(syncCorrection)
-    window.setTimeout(syncCorrection, 0)
+  const scheduleCorrection = (immediate = false): void => {
+    if (!active || !composing) return
+    if (immediate) syncCorrection()
+    if (rafId) return
+    rafId = requestAnimationFrame(() => {
+      rafId = 0
+      syncCorrection()
+    })
   }
 
   const onCompositionStart = (): void => {
+    composing = true
+    cachedMetrics = null
     element.classList.add(WIN_IME_COMPOSING_CLASS)
-    scheduleCorrection()
+    scheduleCorrection(true)
   }
-  const onCompositionUpdate = (): void => scheduleCorrection()
+  const onCompositionUpdate = (): void => scheduleCorrection(false)
   const onCompositionEnd = (): void => {
+    composing = false
+    if (rafId) {
+      cancelAnimationFrame(rafId)
+      rafId = 0
+    }
     element.classList.remove(WIN_IME_COMPOSING_CLASS)
-    element.style.setProperty('--lt-ime-cell-width', '0px')
+    if (lastOffset !== '0px') {
+      element.style.setProperty('--lt-ime-cell-width', '0px')
+      lastOffset = '0px'
+    }
     clearFixedAnchor()
   }
 
@@ -200,23 +239,29 @@ const installWindowsImeCorrection = (term: XTerm, platform: string): WindowsImeC
   textarea.addEventListener('compositionend', onCompositionEnd)
   textarea.addEventListener('blur', onCompositionEnd)
   const renderSync = term.onRender(() => {
-    refreshInputAnchor(!claudeWorking)
-    syncCorrection()
+    if (!composing) return
+    scheduleCorrection(false)
   })
   const resizeSync = term.onResize(() => {
-    refreshInputAnchor(!claudeWorking)
-    syncCorrection()
+    cachedMetrics = null
+    if (!composing) return
+    scheduleCorrection(false)
   })
 
   return {
     setClaudeWorking: (value: boolean): void => {
       claudeWorking = value
-      refreshInputAnchor(!value)
+      if (value) refreshInputAnchor(false)
       if (!value) clearFixedAnchor()
-      else scheduleCorrection()
+      else if (composing) scheduleCorrection(true)
     },
     dispose: (): void => {
       active = false
+      composing = false
+      if (rafId) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
       textarea.removeEventListener('compositionstart', onCompositionStart)
       textarea.removeEventListener('compositionupdate', onCompositionUpdate)
       textarea.removeEventListener('compositionend', onCompositionEnd)
@@ -782,9 +827,25 @@ export default function Terminal({
         return true
       }
       const onInput = term.onData((data) => {
+        if (todoLineMode === 'passthrough' && !data.includes('\r') && !data.includes('\n')) {
+          window.lt.pty.write(id, data)
+          return
+        }
+        let passthroughChunk = ''
+        const flushPassthrough = (): void => {
+          if (!passthroughChunk) return
+          window.lt.pty.write(id, passthroughChunk)
+          passthroughChunk = ''
+        }
         for (const ch of Array.from(data)) {
+          if (todoLineMode === 'passthrough' && ch !== '\r' && ch !== '\n') {
+            passthroughChunk += ch
+            continue
+          }
+          flushPassthrough()
           if (!handleTodoInputChar(ch)) window.lt.pty.write(id, ch)
         }
+        flushPassthrough()
       })
       // Claude의 BEL은 완료뿐 아니라 권한/확인 프롬프트에서도 울릴 수 있으므로 즉시 완료로 보지 않는다.
       const onBellDisp = term.onBell(() => {
@@ -824,16 +885,28 @@ export default function Terminal({
         ssh
       })
 
+      let resizeTimer: ReturnType<typeof setTimeout> | null = null
+      let lastCols = term.cols
+      let lastRows = term.rows
       const doResize = (): void => {
         // 숨겨진(display:none) 동안엔 크기가 0으로 측정돼 pty가 좁게 줄어든다 → 건너뛴다.
         if (!mount.offsetWidth || !mount.offsetHeight) return
-        try {
-          fit.fit()
-          window.lt.pty.resize(id, term.cols, term.rows)
-          updateSelectionAction()
-        } catch {
-          /* 무시 */
-        }
+        if (resizeTimer) clearTimeout(resizeTimer)
+        resizeTimer = setTimeout(() => {
+          resizeTimer = null
+          if (!mount.offsetWidth || !mount.offsetHeight) return
+          try {
+            fit.fit()
+            if (term.cols !== lastCols || term.rows !== lastRows) {
+              lastCols = term.cols
+              lastRows = term.rows
+              window.lt.pty.resize(id, term.cols, term.rows)
+            }
+            updateSelectionAction()
+          } catch {
+            /* 무시 */
+          }
+        }, 32)
       }
       const ro = new ResizeObserver(doResize)
       ro.observe(mount)
@@ -847,6 +920,7 @@ export default function Terminal({
         onScrollDisp.dispose()
         onWriteParsedDisp.dispose()
         if (idleTimer) clearTimeout(idleTimer)
+        if (resizeTimer) clearTimeout(resizeTimer)
         if (suppressNativePasteTimer) clearTimeout(suppressNativePasteTimer)
         mount.removeEventListener('contextmenu', onCtx)
         mount.removeEventListener('copy', onCopy, true)

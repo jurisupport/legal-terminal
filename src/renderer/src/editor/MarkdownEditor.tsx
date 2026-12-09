@@ -596,13 +596,42 @@ export default function MarkdownEditor({
   const applyFindRef = useRef<(query: string, requestedIndex: number, moveSelection?: boolean) => void>(() => {})
   const openFindRef = useRef<() => void>(() => {})
   const headingsRef = useRef<MarkdownHeading[]>([])
+  const headingsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [headings, setHeadings] = useState<MarkdownHeading[]>([])
   const [activeHeading, setActiveHeading] = useState<number | null>(null)
-  const refreshHeadings = (text: string): void => {
-    if (plainText) return
-    headingsRef.current = markdownHeadings(text)
-    setHeadings(headingsRef.current)
+  const applyHeadings = (text: string): void => {
+    const next = markdownHeadings(text)
+    const prev = headingsRef.current
+    if (
+      prev.length === next.length &&
+      prev.every((h, i) => h.from === next[i].from && h.level === next[i].level && h.title === next[i].title)
+    ) {
+      return
+    }
+    headingsRef.current = next
+    setHeadings(next)
   }
+  const refreshHeadings = (text: string, debounced = false): void => {
+    if (plainText) return
+    if (headingsTimerRef.current) {
+      clearTimeout(headingsTimerRef.current)
+      headingsTimerRef.current = null
+    }
+    if (debounced) {
+      headingsTimerRef.current = setTimeout(() => {
+        headingsTimerRef.current = null
+        applyHeadings(text)
+      }, 180)
+      return
+    }
+    applyHeadings(text)
+  }
+  useEffect(() => () => {
+    if (headingsTimerRef.current) {
+      clearTimeout(headingsTimerRef.current)
+      headingsTimerRef.current = null
+    }
+  }, [])
   const measureActiveHeading = (view: EditorView): void => {
     if (plainText) return
     view.requestMeasure({
@@ -1171,18 +1200,36 @@ export default function MarkdownEditor({
               }
             }),
             EditorView.updateListener.of((u) => {
-              if (u.docChanged) refreshHeadings(u.state.doc.toString())
+              const docTextNow = u.docChanged ? u.state.doc.toString() : undefined
+              if (docTextNow !== undefined) {
+                let immediateHeadings = applyingRemoteRef.current
+                if (!immediateHeadings) {
+                  u.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+                    if (immediateHeadings) return
+                    const text = inserted.toString()
+                    if (text.includes('#') || text.includes('\n') || text.includes('=') || text.includes('-')) {
+                      immediateHeadings = true
+                      return
+                    }
+                    const oldLine = u.startState.doc.lineAt(fromA).text
+                    const newLine = u.state.doc.lineAt(fromB).text
+                    if (oldLine.includes('#') || newLine.includes('#') || toA - fromA > 8 || toB - fromB > 8) {
+                      immediateHeadings = true
+                    }
+                  })
+                }
+                refreshHeadings(docTextNow, !immediateHeadings)
+              }
               if (u.docChanged || u.geometryChanged) measureActiveHeading(u.view)
               if (u.selectionSet || u.docChanged || u.viewportChanged) emitEditorSelectionOverlay(u.view, draftId)
-              if (u.docChanged) {
+              if (docTextNow !== undefined) {
                 if (applyingRemoteRef.current) {
-                  savedContentRef.current = u.state.doc.toString()
+                  savedContentRef.current = docTextNow
                   setDirtyState(false)
                   setSavedState(true)
                   return
                 }
-                const current = u.state.doc.toString()
-                const nextDirty = current !== savedContentRef.current
+                const nextDirty = docTextNow !== savedContentRef.current
                 setDirtyState(nextDirty)
                 setSavedState(!nextDirty && !!pathRef.current)
                 if (nextDirty) {

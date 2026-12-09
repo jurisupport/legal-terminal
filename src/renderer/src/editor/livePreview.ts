@@ -810,6 +810,12 @@ function build(state: EditorState): DecorationSet {
   }
 }
 
+function sameLineSet(a: Set<number>, b: Set<number>): boolean {
+  if (a.size !== b.size) return false
+  for (const n of a) if (!b.has(n)) return false
+  return true
+}
+
 /**
  * 옵시디언식 라이브 프리뷰 (StateField — 블록 데코레이션 허용).
  * 서식 적용 + 표/체크박스/불릿 위젯 + 커서 있는 행만 서식 기호/이스케이프 노출.
@@ -819,6 +825,7 @@ export const livePreview = StateField.define<DecorationSet>({
   update(deco, tr) {
     // Keep table and line heights stable while dragging a range to quote.
     if (!tr.docChanged && !tr.state.selection.main.empty && tr.isUserEvent('select.pointer')) return deco
+    if (!tr.docChanged && tr.selection && sameLineSet(activeLines(tr.startState), activeLines(tr.state))) return deco
     return tr.docChanged || tr.selection ? build(tr.state) : deco
   },
   provide: (f) => EditorView.decorations.from(f)

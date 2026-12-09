@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import { StringDecoder } from 'node:string_decoder'
 import type { AgentExecutionIdentity } from './agentExecutionLock'
 
 const CLIENT_HEARTBEAT_INTERVAL_MS = 5_000
@@ -258,8 +259,11 @@ def broker(request):
                                     message = {'id': message['id'], 'result': {'config': {'mcp_servers': {name: {} for name in servers}}}}
                                     record_value['data'] = base64.b64encode((json.dumps(message) + '\n').encode()).decode()
                             rid = request_id(message, identity['provider'])
+                            state_changed = False
                             if isinstance(rid, (str, int)):
-                                if rid not in state['pendingRequestIds']: state['pendingRequestIds'].append(rid)
+                                if rid not in state['pendingRequestIds']:
+                                    state['pendingRequestIds'].append(rid)
+                                    state_changed = True
                                 record_value['requestId'] = rid
                             if identity['provider'] == 'claude' and message.get('type') == 'system' and message.get('subtype') == 'init':
                                 remember(message.get('session_id'))
@@ -269,7 +273,8 @@ def broker(request):
                                 thread_requests.discard(message.get('id'))
                                 result = message.get('result') or {}
                                 remember((result.get('thread') or {}).get('id'))
-                            persist()
+                            if state_changed:
+                                persist()
                     except (ValueError, TypeError, AttributeError): pass
                 record(record_value)
     try:
@@ -449,25 +454,40 @@ function connect(options: RemoteAgentOptions): ChildProcessWithoutNullStreams {
 export async function probeRemoteAgentRun(options: RemoteAgentOptions): Promise<RemoteAgentRunInfo | null> {
   return new Promise((resolve, reject) => {
     const child = connect(options)
-    let buffer = ''
+    const decoder = new StringDecoder('utf8')
+    let pendingChunks: string[] = []
     let errors = ''
     let result: RemoteAgentRunInfo | null | undefined
     const timeout = setTimeout(() => { child.kill(); reject(new Error('원격 작업 확인 시간이 초과되었습니다.')) }, 30000)
+    const parseLine = (line: string): void => {
+      if (!line) return
+      try {
+        const message = JSON.parse(line)
+        if (message.type === 'probe') result = message.info
+        else if (message.type === 'fatal') errors = message.message
+      } catch { /* A login banner is not part of the transport. */ }
+    }
     child.stdout.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString()
-      const lines = buffer.split('\n'); buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        try {
-          const message = JSON.parse(line)
-          if (message.type === 'probe') result = message.info
-          else if (message.type === 'fatal') errors = message.message
-        } catch { /* A login banner is not part of the transport. */ }
+      const text = decoder.write(chunk)
+      if (!text) return
+      if (!text.includes('\n')) {
+        pendingChunks.push(text)
+        return
       }
+      const combined = pendingChunks.length > 0 ? pendingChunks.join('') + text : text
+      pendingChunks = []
+      const lines = combined.split('\n')
+      const tail = lines.pop() ?? ''
+      if (tail) pendingChunks.push(tail)
+      for (const line of lines) parseLine(line)
     })
     child.stderr.on('data', (chunk: Buffer) => { errors = (errors + chunk).slice(-4000) })
     child.stdin.on('error', () => {})
     child.on('error', (error) => { clearTimeout(timeout); reject(error) })
     child.on('close', () => {
+      const tail = (pendingChunks.length > 0 ? pendingChunks.join('') : '') + decoder.end()
+      pendingChunks = []
+      parseLine(tail)
       clearTimeout(timeout)
       if (result !== undefined) resolve(result)
       else reject(new Error(errors || '원격 작업을 확인하지 못했습니다.'))
@@ -541,48 +561,63 @@ export class RemoteAgentTransport extends EventEmitter {
     if (this.closed) return
     const child = connect(this.options)
     this.connection = child
-    let buffer = ''
+    const decoder = new StringDecoder('utf8')
+    let pendingChunks: string[] = []
     let errors = ''
     child.stdin.on('error', () => {})
+    const handleLine = (line: string): void => {
+      if (!line || this.connection !== child || this.closed) return
+      let event: Record<string, any>
+      try { event = JSON.parse(line) } catch { return }
+      if (typeof event.cursor === 'number') this.cursor = event.cursor
+      if (event.type === 'ready') {
+        this.connected = true
+        this.backoff = 500
+        this.runId = event.info.runId
+        if (event.info.metadata?.clientRequired === true && !this.heartbeat) {
+          this.heartbeat = setInterval(() => this.sendHeartbeat(), CLIENT_HEARTBEAT_INTERVAL_MS)
+          this.heartbeat.unref()
+        }
+        this.sendHeartbeat()
+        if (!this.readyResolved) {
+          this.readyResolved = true
+          this.resolveReady(event.info)
+          this.emit('ready', event.info)
+        }
+        this.emit('connected', event.info)
+        this.emit('connection', true)
+        for (const operation of this.pending.values()) child.stdin.write(JSON.stringify(operation) + '\n')
+      } else if (event.type === 'stdout' || event.type === 'stderr') {
+        this[event.type as 'stdout' | 'stderr'].emit('data', Buffer.from(event.data, 'base64'))
+      } else if (event.type === 'ack') this.pending.delete(event.id)
+      else if (event.type === 'replayComplete') this.emit('replayComplete')
+      else if (event.type === 'exit') this.finish(event.code)
+      else if (event.type === 'fatal' || event.type === 'operation-error') {
+        this.pending.delete(event.id)
+        this.fail(new Error(event.message))
+      }
+    }
     child.stdout.on('data', (chunk: Buffer) => {
       if (this.connection !== child || this.closed) return
-      buffer += chunk.toString()
-      const lines = buffer.split('\n'); buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        let event: Record<string, any>
-        try { event = JSON.parse(line) } catch { continue }
-        if (typeof event.cursor === 'number') this.cursor = event.cursor
-        if (event.type === 'ready') {
-          this.connected = true
-          this.backoff = 500
-          this.runId = event.info.runId
-          if (event.info.metadata?.clientRequired === true && !this.heartbeat) {
-            this.heartbeat = setInterval(() => this.sendHeartbeat(), CLIENT_HEARTBEAT_INTERVAL_MS)
-            this.heartbeat.unref()
-          }
-          this.sendHeartbeat()
-          if (!this.readyResolved) {
-            this.readyResolved = true
-            this.resolveReady(event.info)
-            this.emit('ready', event.info)
-          }
-          this.emit('connected', event.info)
-          this.emit('connection', true)
-          for (const operation of this.pending.values()) child.stdin.write(JSON.stringify(operation) + '\n')
-        } else if (event.type === 'stdout' || event.type === 'stderr') {
-          this[event.type as 'stdout' | 'stderr'].emit('data', Buffer.from(event.data, 'base64'))
-        } else if (event.type === 'ack') this.pending.delete(event.id)
-        else if (event.type === 'replayComplete') this.emit('replayComplete')
-        else if (event.type === 'exit') this.finish(event.code)
-        else if (event.type === 'fatal' || event.type === 'operation-error') {
-          this.pending.delete(event.id)
-          this.fail(new Error(event.message))
-        }
+      const text = decoder.write(chunk)
+      if (!text) return
+      if (!text.includes('\n')) {
+        pendingChunks.push(text)
+        return
       }
+      const combined = pendingChunks.length > 0 ? pendingChunks.join('') + text : text
+      pendingChunks = []
+      const lines = combined.split('\n')
+      const tail = lines.pop() ?? ''
+      if (tail) pendingChunks.push(tail)
+      for (const line of lines) handleLine(line)
     })
     child.stderr.on('data', (chunk: Buffer) => { errors = (errors + chunk).slice(-4000) })
     child.on('error', (error) => this.fail(error))
     child.on('close', () => {
+      const tail = (pendingChunks.length > 0 ? pendingChunks.join('') : '') + decoder.end()
+      pendingChunks = []
+      if (tail) handleLine(tail)
       if (this.connection !== child || this.closed) return
       this.connected = false
       this.connection = undefined

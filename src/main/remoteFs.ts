@@ -714,7 +714,54 @@ export async function rfsBoardApprovedCommand(cwd: string, command: string, sign
   return result.stdout.toString('utf8') + result.stderr.toString('utf8')
 }
 
+const pooledSshBackoffUntil = new Map<string, number>()
+const POOLED_SSH_BACKOFF_MS = 60_000
+
+function pooledSshKey(ssh: { host: string; user: string; port?: number; identityFile?: string }): string {
+  return `${ssh.user}@${ssh.host}:${ssh.port || 22}:${ssh.identityFile?.trim() ?? ''}`
+}
+
+export async function execPooledSshCommand(
+  ssh: { host: string; user: string; port?: number; identityFile?: string },
+  command: string,
+  opts: { timeoutMs: number; maxOutputBytes?: number }
+): Promise<{ stdout: string; stderr: string; code: number | null } | null> {
+  const key = pooledSshKey(ssh)
+  const retryAt = pooledSshBackoffUntil.get(key)
+  if (retryAt && Date.now() < retryAt) return null
+
+  const settings = await getSettings()
+  const targetPort = ssh.port || 22
+  const targetIdentity = ssh.identityFile?.trim() ?? ''
+  const profile = (settings.sshProfiles ?? []).find(
+    (p) =>
+      p.host === ssh.host &&
+      p.user === ssh.user &&
+      (p.port || 22) === targetPort &&
+      (p.identityFile?.trim() ?? '') === targetIdentity
+  )
+  if (!profile) return null
+
+  try {
+    const result = await execRemoteCommand(profile.id, command, {
+      timeoutMs: opts.timeoutMs,
+      maxOutputBytes: opts.maxOutputBytes,
+      timeoutMessage: '원격 SSH 명령 시간이 초과되었습니다.'
+    })
+    pooledSshBackoffUntil.delete(key)
+    return {
+      stdout: result.stdout.toString('utf8'),
+      stderr: result.stderr.toString('utf8'),
+      code: result.code
+    }
+  } catch {
+    pooledSshBackoffUntil.set(key, Date.now() + POOLED_SSH_BACKOFF_MS)
+    return null
+  }
+}
+
 export function disposeRemote(profileId?: string): void {
+  pooledSshBackoffUntil.clear()
   invalidateRemoteDirCache(profileId)
   connectionPool.dispose(profileId)
 }

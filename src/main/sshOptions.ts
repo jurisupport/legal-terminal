@@ -84,4 +84,35 @@ export function disposeSshControlMasters(): void {
   controlTargets.clear()
 }
 
+export interface PooledSshExecResult {
+  stdout: string
+  stderr: string
+  code: number | null
+}
+
+export type PooledSshExecutor = (
+  profile: SshProfileLike,
+  command: string,
+  opts: { timeoutMs: number; maxOutputBytes?: number }
+) => Promise<PooledSshExecResult | null>
+
+let pooledSshExecutor: PooledSshExecutor | undefined
+
+export function registerPooledSshExecutor(executor: PooledSshExecutor | undefined): void {
+  pooledSshExecutor = executor
+}
+
+export async function execPooledSsh(
+  profile: SshProfileLike,
+  command: string,
+  opts: { timeoutMs: number; maxOutputBytes?: number }
+): Promise<PooledSshExecResult | null> {
+  if (process.platform !== 'win32' || !pooledSshExecutor) return null
+  try {
+    return await pooledSshExecutor(profile, command, opts)
+  } catch {
+    return null
+  }
+}
+
 export { controlSocketPath as getControlPathForProfile }

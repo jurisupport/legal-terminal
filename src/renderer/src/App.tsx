@@ -13,12 +13,13 @@ import {
   type ButtonHTMLAttributes,
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
-  type ReactNode
+  type ReactNode,
+  type SetStateAction
 } from 'react'
 import Terminal from './terminal/Terminal'
 import NotificationHistory from './NotificationHistory'
 import SessionBoard from './dashboard/SessionBoard'
-import type { LiveSessionSnapshot, SessionBoardView } from '../../shared/sessionBoard'
+import { mergeSessionBoardOverrides, type LiveSessionSnapshot, type SessionBoardView } from '../../shared/sessionBoard'
 import SettingsShell from './settings/SettingsShell'
 import HomeSessionMoves, { CASE_SESSIONS_MOVED_EVENT, type CaseSessionsMovedDetail } from './settings/HomeSessionMoves'
 import AppFeedbackHost, { appToast } from './ui/AppFeedback'
@@ -133,6 +134,8 @@ import {
   orderCaseTabs,
   moveCaseTab,
   readSessionVisits,
+  parseSessionVisits,
+  mergeSessionVisits,
   recordSessionVisit,
   removeSessionVisit,
   readSidebarActivity,
@@ -1733,7 +1736,19 @@ export default function App(): JSX.Element {
     tabId: string
   } | null>(null)
   const [agentAttachmentRequests, setAgentAttachmentRequests] = useState<Record<string, AgentAttachmentRequest[]>>({})
-  const [agentDrafts, setAgentDrafts] = useState<Record<string, AgentDraftState>>({})
+  const [agentDrafts, setAgentDraftsState] = useState<Record<string, AgentDraftState>>({})
+  const agentDraftsRef = useRef<Record<string, AgentDraftState>>({})
+  const setAgentDrafts = useCallback(
+    (update: SetStateAction<Record<string, AgentDraftState>>): void => {
+      setAgentDraftsState((current) => {
+        const base = agentDraftsRef.current
+        const next = typeof update === 'function' ? update(base) : update
+        agentDraftsRef.current = next
+        return next === current ? current : next
+      })
+    },
+    []
+  )
   const [inlineSelection, setInlineSelection] = useState<InlineSelectionContext | null>(null)
   const inlineActionsRef = useRef(new Map<string, AgentInlineActions>())
   const [inlineReadyIds, setInlineReadyIds] = useState<Set<string>>(new Set())
@@ -1765,11 +1780,73 @@ export default function App(): JSX.Element {
   useEffect(() => {
     try { localStorage.setItem(CASE_ORDER_KEY, JSON.stringify(caseOrder)) } catch { /* Keep the order for this window. */ }
   }, [caseOrder])
+  const activityHydratedRef = useRef(false)
+  useEffect(() => {
+    let alive = true
+    const loadBoardState = window.lt?.sessions?.loadBoardState
+    if (loadBoardState) {
+      void loadBoardState()
+        .then((remote) => {
+          if (!alive || !remote?.overrides) return
+          try {
+            const raw = window.localStorage.getItem('lt:session-board:overrides:v1')
+            const localParsed = raw ? JSON.parse(raw) : {}
+            const merged = mergeSessionBoardOverrides(localParsed, remote.overrides)
+            window.localStorage.setItem('lt:session-board:overrides:v1', JSON.stringify(merged))
+          } catch {
+            // ignore storage errors
+          }
+        })
+        .catch(() => {})
+    }
+    const loadActivity = window.lt?.sessions?.loadActivityState
+    if (!loadActivity) {
+      activityHydratedRef.current = true
+      return
+    }
+    void loadActivity()
+      .then((persisted) => {
+        if (!alive) return
+        activityHydratedRef.current = true
+        if (persisted?.sidebarActivity) {
+          setSidebarActivity((current) =>
+            mergeSidebarActivity(current, {
+              cases: persisted.sidebarActivity.cases,
+              tasks: persisted.sidebarActivity.tasks
+            })
+          )
+        }
+        const restoredVisits = parseSessionVisits(persisted?.sessionVisits)
+        if (restoredVisits.length) {
+          setSessionVisits((current) => mergeSessionVisits(current, restoredVisits))
+        }
+      })
+      .catch(() => {
+        activityHydratedRef.current = true
+      })
+    return () => {
+      alive = false
+    }
+  }, [])
   useEffect(() => {
     try { localStorage.setItem(SESSION_VISITS_KEY, JSON.stringify(sessionVisits)) } catch { /* Keep recent sessions for this window. */ }
+    if (!activityHydratedRef.current) return
+    const saveActivity = window.lt?.sessions?.saveActivityState
+    if (!saveActivity) return
+    const timer = window.setTimeout(() => {
+      void saveActivity({ sessionVisits }).catch(() => {})
+    }, 200)
+    return () => window.clearTimeout(timer)
   }, [sessionVisits])
   useEffect(() => {
     writeSidebarActivity(sidebarActivity)
+    if (!activityHydratedRef.current) return
+    const saveActivity = window.lt?.sessions?.saveActivityState
+    if (!saveActivity) return
+    const timer = window.setTimeout(() => {
+      void saveActivity({ sidebarActivity }).catch(() => {})
+    }, 200)
+    return () => window.clearTimeout(timer)
   }, [sidebarActivity])
   const termTabsRef = useRef<TermTab[]>([])
   const caseTabsRef = useRef<CaseWorkspaceTab[]>([])
@@ -1871,7 +1948,6 @@ export default function App(): JSX.Element {
   const autoWorkspaceSaveChainRef = useRef<Promise<void>>(Promise.resolve())
   const saveAllCaseWorkspacesRef = useRef<() => Promise<boolean>>(async () => true)
   const agentAttachmentRequestsRef = useRef<Record<string, AgentAttachmentRequest[]>>({})
-  const agentDraftsRef = useRef<Record<string, AgentDraftState>>({})
   const selectionAttachmentSeqRef = useRef(0)
   const rememberedSessionsRef = useRef<Set<string>>(new Set())
   const forceWindowCloseRef = useRef(false)
@@ -2058,7 +2134,6 @@ export default function App(): JSX.Element {
   termTabsRef.current = termTabs
   caseTabsRef.current = caseTabs
   agentAttachmentRequestsRef.current = agentAttachmentRequests
-  agentDraftsRef.current = agentDrafts
   useEffect(() => {
     const killWindowTerms = (): void => {
       for (const t of termTabsRef.current) {
@@ -3067,6 +3142,7 @@ export default function App(): JSX.Element {
     if (termTabs.length === 0) return
     let alive = true
     const tick = (): void => {
+      if (document.hidden) return
       termTabsRef.current.forEach((t) => {
         if (t.renamed || (!isAgentTab(t) && (t.ssh || t.autoAgent === 'antigravity'))) return
         const current = isAgentTab(t)
@@ -3078,15 +3154,21 @@ export default function App(): JSX.Element {
           if (!alive || !r) return
           if (r.sessionId) rememberSessionForTerm(t, r.sessionId, r.title)
           if (!r.title) return
-          setTermTabs((tabs) =>
-            tabs.map((x) =>
-              x.id === t.id && !x.renamed && x.kind === t.kind &&
+          setTermTabs((tabs) => {
+            let changed = false
+            const next = tabs.map((x) => {
+              if (
+                x.id === t.id && !x.renamed && x.kind === t.kind &&
                 x.agentProvider === t.agentProvider && x.resumeSessionId === t.resumeSessionId &&
                 x.sessionTitle !== r.title
-                ? { ...x, sessionTitle: r.title }
-                : x
-            )
-          )
+              ) {
+                changed = true
+                return { ...x, sessionTitle: r.title }
+              }
+              return x
+            })
+            return changed ? next : tabs
+          })
         }).catch(() => {})
       })
     }
@@ -4920,16 +5002,16 @@ export default function App(): JSX.Element {
   const isViewer = mode === 'viewer'
 
   const handleAgentDraftChange = (termId: string, draft: AgentDraftState): void => {
-    setAgentDrafts((current) => {
-      if (!hasAgentDraft(draft)) {
-        if (!current[termId]) return current
-        const next = { ...current }
-        delete next[termId]
-        return next
-      }
-      if (sameAgentDraft(current[termId], draft)) return current
-      return { ...current, [termId]: draft }
-    })
+    const current = agentDraftsRef.current
+    if (!hasAgentDraft(draft)) {
+      if (!current[termId]) return
+      const next = { ...current }
+      delete next[termId]
+      agentDraftsRef.current = next
+      return
+    }
+    if (sameAgentDraft(current[termId], draft)) return
+    agentDraftsRef.current = { ...current, [termId]: draft }
   }
 
   const moveAgentDraft = (fromId: string | undefined, toId: string, sendImmediately = false): void => {
@@ -5385,7 +5467,14 @@ export default function App(): JSX.Element {
       originDevice: t.originDevice === 'android' || t.originDevice === 'desktop' ? t.originDevice : undefined,
       sessionTitle: typeof t.sessionTitle === 'string' ? t.sessionTitle : undefined,
       renamed: !!t.renamed,
-      createdAt: Date.now(),
+      createdAt:
+        (t.kind === 'agent' || typeof t.resumeSessionId === 'string') &&
+        typeof t.createdAt === 'number' &&
+        Number.isFinite(t.createdAt)
+          ? t.createdAt
+          : t.kind === 'agent' && typeof t.updatedAt === 'number' && Number.isFinite(t.updatedAt)
+            ? t.updatedAt
+            : Date.now(),
       updatedAt: typeof t.updatedAt === 'number' && Number.isFinite(t.updatedAt) ? t.updatedAt : undefined,
       lastPromptAt: typeof t.lastPromptAt === 'number' && Number.isFinite(t.lastPromptAt) ? t.lastPromptAt : undefined,
       resumeSessionId: typeof t.resumeSessionId === 'string' ? t.resumeSessionId : undefined,
@@ -6191,7 +6280,15 @@ export default function App(): JSX.Element {
 
   const automaticWorkspaceSignature = JSON.stringify({
     reopens: [...pendingWorkspaceReopensRef.current].map(([key, intent]) => [key, intent.id]),
-    cases: caseTabs.map((tab) => [tab.id, tab.activeDocId, tab.activeTermId, tab.activeWork, tab.selectedTaskId]),
+    cases: caseTabs.map((tab) => [
+      tab.id,
+      tab.activeDocId,
+      tab.activeTermId,
+      tab.activeWork,
+      tab.selectedTaskId,
+      tab.updatedAt,
+      tab.lastPromptAt
+    ]),
     docs: docTabs
       .filter((tab) => !isSharedDocTab(tab))
       .map((tab) => [tab.id, tab.caseTabId ?? caseIdForDoc(tab), tab.path, tab.side]),
@@ -6205,7 +6302,9 @@ export default function App(): JSX.Element {
       tab.sessionTitle,
       tab.originDevice,
       tab.selectedTaskId,
-      tab.side
+      tab.side,
+      tab.updatedAt,
+      tab.lastPromptAt
     ])
   })
   useEffect(() => {
@@ -6422,7 +6521,9 @@ export default function App(): JSX.Element {
 
   useEffect(() => {
     if (!isRemotePath(activeDraftsFolder) && !isRemotePath(activeRecordsFolder)) return
-    const timer = setInterval(() => setTreeRefresh((x) => x + 1), 5000)
+    const timer = setInterval(() => {
+      if (!document.hidden) setTreeRefresh((x) => x + 1)
+    }, 15_000)
     return () => clearInterval(timer)
   }, [activeDraftsFolder, activeRecordsFolder])
 
@@ -6439,7 +6540,7 @@ export default function App(): JSX.Element {
     let timer: number | undefined
     const refreshSoon = (): void => {
       if (timer !== undefined) window.clearTimeout(timer)
-      timer = window.setTimeout(() => setTreeRefresh((x) => x + 1), 200)
+      timer = window.setTimeout(() => setTreeRefresh((x) => x + 1), 400)
     }
     const unwatch = dirs.map((dir) => window.lt.fs.watch(dir, refreshSoon))
     return () => {
@@ -9604,7 +9705,7 @@ export default function App(): JSX.Element {
                 onTasksChanged={() => setTodoNonce((value) => value + 1)}
                 visible={t.id === activeTerm}
                 focusNonce={termFocusNonce[t.id] ?? 0}
-                initialDraft={agentDrafts[t.id]}
+                initialDraft={agentDraftsRef.current[t.id] ?? agentDrafts[t.id]}
                 clearDraftNonce={agentDraftClearNonce[t.id]}
                 attachmentRequests={agentAttachmentRequests[t.id] ?? []}
                 onDraftChange={(draft) => handleAgentDraftChange(t.id, draft)}
@@ -10033,7 +10134,7 @@ export default function App(): JSX.Element {
                 onTasksChanged={() => setTodoNonce((value) => value + 1)}
                   visible={t.id === visibleTermId}
                   focusNonce={termFocusNonce[t.id] ?? 0}
-                  initialDraft={agentDrafts[t.id]}
+                  initialDraft={agentDraftsRef.current[t.id] ?? agentDrafts[t.id]}
                   clearDraftNonce={agentDraftClearNonce[t.id]}
                   attachmentRequests={agentAttachmentRequests[t.id] ?? []}
                   onDraftChange={(draft) => handleAgentDraftChange(t.id, draft)}
@@ -10524,7 +10625,8 @@ export default function App(): JSX.Element {
         contextKind: t.contextKind,
         status: termStatus.get(t.id) ?? 'idle',
         attention: termAttention.has(t.id),
-        createdAt: t.createdAt
+        createdAt: t.createdAt,
+        updatedAt: t.updatedAt
       }
     })
   }, [termTabs, caseTabs, sshProfiles, termStatus, termAttention])
@@ -10534,9 +10636,16 @@ export default function App(): JSX.Element {
   const boardBadgeCount = boardRunningCount + boardAttentionCount
 
   // PC 실시간 세션 보드 현황과 로컬 오버라이드를 ~/.claude/legal-terminal-board-state.json에 동기화해 모바일과 일치시킨다.
+  // 앱 재시작 직후 워크스페이스 복원이 끝나기 전 빈 배열([])로 저장된 현황을 덮어쓰지 않도록 보호한다.
+  const hadLiveBoardSessionsRef = useRef(false)
   useEffect(() => {
     const saveBoardState = window.lt?.sessions?.saveBoardState
     if (!saveBoardState) return
+    if (liveBoardSessions.length > 0) {
+      hadLiveBoardSessionsRef.current = true
+    } else if (!hadLiveBoardSessionsRef.current) {
+      return
+    }
     const timer = window.setTimeout(() => {
       let localOverrides: Record<string, { state: 'done' | 'review'; at: number }> | undefined
       try {
@@ -10549,7 +10658,7 @@ export default function App(): JSX.Element {
         // ignore
       }
       void saveBoardState({ liveSnapshots: liveBoardSessions, overrides: localOverrides }).catch(() => {})
-    }, 1200)
+    }, 600)
     return () => window.clearTimeout(timer)
   }, [liveBoardSessions])
 

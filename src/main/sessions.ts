@@ -4,7 +4,7 @@ import { dirname, join } from 'path'
 import { mkdir, open, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'fs/promises'
 import { execFile, spawn } from 'child_process'
 import type { SshProfile } from './settings'
-import { buildSshArgs } from './sshOptions'
+import { buildSshArgs, execPooledSsh } from './sshOptions'
 import {
   computeSearchText,
   fromRemoteLocalForm,
@@ -832,34 +832,62 @@ export async function scheduleCasePairingPush(id: string): Promise<void> {
   if (profile) scheduleRemoteIndexPush(profile)
 }
 
-async function listTranscripts(): Promise<TranscriptRef[]> {
-  const out: TranscriptRef[] = []
+const LOCAL_TRANSCRIPT_LIST_TTL_MS = 2_000
+const MAX_PARSED_TRANSCRIPT_CACHE = 48
+const localSessionFileCache = new Map<string, string>()
+let localTranscriptListCache: { at: number; items: TranscriptRef[] } | null = null
+let localTranscriptListInflight: Promise<TranscriptRef[]> | null = null
+
+async function scanLocalTranscripts(): Promise<TranscriptRef[]> {
   let dirs
   try {
     dirs = await readdir(projectsDir, { withFileTypes: true })
   } catch {
     return []
   }
-  for (const d of dirs) {
-    if (!d.isDirectory()) continue
-    const dir = join(projectsDir, d.name)
-    let files: string[]
-    try {
-      files = await readdir(dir)
-    } catch {
-      continue
-    }
-    for (const f of files) {
-      if (!f.endsWith('.jsonl')) continue
+  const projectDirs = dirs.filter((d) => d.isDirectory()).map((d) => join(projectsDir, d.name))
+  const out: TranscriptRef[] = []
+  await Promise.all(
+    projectDirs.map(async (dir) => {
+      let files: string[]
       try {
-        const s = await stat(join(dir, f))
-        out.push({ file: join(dir, f), sessionId: f.replace(/\.jsonl$/, ''), mtime: s.mtimeMs })
+        files = await readdir(dir)
       } catch {
-        /* skip */
+        return
       }
-    }
-  }
+      const jsonls = files.filter((f) => f.endsWith('.jsonl'))
+      await Promise.all(
+        jsonls.map(async (f) => {
+          const full = join(dir, f)
+          try {
+            const s = await stat(full)
+            const sessionId = f.replace(/\.jsonl$/, '')
+            localSessionFileCache.set(sessionId, full)
+            out.push({ file: full, sessionId, mtime: s.mtimeMs })
+          } catch {
+            /* skip */
+          }
+        })
+      )
+    })
+  )
   return out.sort((a, b) => b.mtime - a.mtime)
+}
+
+async function listTranscripts(opts?: { refresh?: boolean }): Promise<TranscriptRef[]> {
+  if (!opts?.refresh && localTranscriptListCache && Date.now() - localTranscriptListCache.at < LOCAL_TRANSCRIPT_LIST_TTL_MS) {
+    return localTranscriptListCache.items
+  }
+  if (localTranscriptListInflight) return localTranscriptListInflight
+  localTranscriptListInflight = scanLocalTranscripts()
+    .then((items) => {
+      localTranscriptListCache = { at: Date.now(), items }
+      return items
+    })
+    .finally(() => {
+      localTranscriptListInflight = null
+    })
+  return localTranscriptListInflight
 }
 
 // 파일 앞부분만 읽어 cwd·제목 파싱 (transcript는 클 수 있음)
@@ -877,11 +905,50 @@ async function readHead(file: string, bytes = 65536): Promise<string> {
 interface TranscriptRead {
   content: string
   mtime: number
+  size: number
   truncated: boolean
 }
 
-async function readTail(file: string, bytes = MAX_SESSION_TRANSCRIPT_BYTES): Promise<TranscriptRead> {
-  const s = await stat(file)
+const localTranscriptReadCache = new Map<string, { file: string; mtime: number; size: number; read: TranscriptRead }>()
+const remoteTranscriptReadCache = new Map<string, { remotePath: string; mtimeRaw: string; sizeRaw: string; read: TranscriptRead }>()
+const parsedSessionTranscriptCache = new Map<string, { mtime: number; size: number; transcript: SessionTranscript }>()
+
+function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V, max = MAX_PARSED_TRANSCRIPT_CACHE): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > max) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
+
+function sshCacheKey(ssh?: SshConn): string {
+  return ssh ? `${ssh.user}@${ssh.host}:${ssh.port ?? 22}:${ssh.identityFile ?? ''}` : 'local'
+}
+
+async function execSessionSsh(
+  ssh: SshConn,
+  script: string,
+  timeoutMs: number,
+  maxBuffer: number
+): Promise<string | null> {
+  if (typeof execPooledSsh === 'function') {
+    const pooled = await execPooledSsh(ssh, script, { timeoutMs, maxOutputBytes: maxBuffer })
+    if (pooled) return pooled.code === 0 ? pooled.stdout : null
+  }
+  return await new Promise((resolve) => {
+    execFile(
+      sshBin,
+      [...buildSshArgs(ssh, { usage: 'oneshot' }), script],
+      { timeout: timeoutMs, windowsHide: true, maxBuffer },
+      (err, stdout) => resolve(err ? null : stdout)
+    )
+  })
+}
+
+async function readTail(file: string, bytes = MAX_SESSION_TRANSCRIPT_BYTES, preStated?: { size: number; mtimeMs: number }): Promise<TranscriptRead> {
+  const s = preStated ?? await stat(file)
   const length = Math.min(s.size, bytes)
   const start = Math.max(0, s.size - length)
   const fh = await open(file, 'r')
@@ -891,6 +958,7 @@ async function readTail(file: string, bytes = MAX_SESSION_TRANSCRIPT_BYTES): Pro
     return {
       content: buf.subarray(0, bytesRead).toString('utf8'),
       mtime: s.mtimeMs,
+      size: s.size,
       truncated: start > 0
     }
   } finally {
@@ -912,85 +980,83 @@ done | sort -rn | head -${REMOTE_TRANSCRIPT_SCAN_LIMIT} | while IFS="$(printf '\
   printf '%s\\t%s\\t%s\\n' "$m" "$id" "$b64"
 done
 `.trim()
-  return new Promise((resolve) => {
-    execFile(
-      sshBin,
-      [...buildSshArgs(ssh, { usage: 'oneshot' }), script],
-      { timeout: 25000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 },
-      (err, stdout) => {
-        if (err) {
-          resolve([])
-          return
-        }
-        const out: TranscriptHead[] = []
-        for (const raw of stdout.split(/\r?\n/)) {
-          if (!raw.trim()) continue
-          const [mtimeRaw, sessionId, b64] = raw.split('\t')
-          if (!sessionId || !b64) continue
-          const mtime = Number(mtimeRaw) * 1000
-          try {
-            out.push({
-              sessionId,
-              mtime: Number.isFinite(mtime) ? mtime : 0,
-              head: Buffer.from(b64, 'base64').toString('utf8')
-            })
-          } catch {
-            /* skip malformed line */
-          }
-        }
-        resolve(out.sort((a, b) => b.mtime - a.mtime))
-      }
-    )
-  })
+  const stdout = await execSessionSsh(ssh, script, 25000, 64 * 1024 * 1024)
+  if (!stdout) return []
+  const out: TranscriptHead[] = []
+  for (const raw of stdout.split(/\r?\n/)) {
+    if (!raw.trim()) continue
+    const [mtimeRaw, sessionId, b64] = raw.split('\t')
+    if (!sessionId || !b64) continue
+    const mtime = Number(mtimeRaw) * 1000
+    try {
+      out.push({
+        sessionId,
+        mtime: Number.isFinite(mtime) ? mtime : 0,
+        head: Buffer.from(b64, 'base64').toString('utf8')
+      })
+    } catch {
+      /* skip malformed line */
+    }
+  }
+  return out.sort((a, b) => b.mtime - a.mtime)
 }
 
 async function readRemoteTranscript(ssh: SshConn, sessionId: string): Promise<TranscriptRead | null> {
   if (!safeSessionId(sessionId)) return null
+  const cacheKey = `${sshCacheKey(ssh)}:${sessionId}`
+  const cached = remoteTranscriptReadCache.get(cacheKey)
   const script = `
 sid=${shq(sessionId)}
+cached_f=${shq(cached?.remotePath ?? '')}
+cached_m=${shq(cached?.mtimeRaw ?? '')}
+cached_s=${shq(cached?.sizeRaw ?? '')}
 root="$HOME/.claude/projects"
 [ -d "$root" ] || exit 0
-f=$(find "$root" -type f -name "$sid.jsonl" -print -quit 2>/dev/null)
+if [ -n "$cached_f" ] && [ -f "$cached_f" ]; then
+  f="$cached_f"
+else
+  f=$(find "$root" -type f -name "$sid.jsonl" -print -quit 2>/dev/null)
+fi
 [ -n "$f" ] || exit 0
-size=$(wc -c < "$f" 2>/dev/null || echo 0)
+size=$(wc -c < "$f" 2>/dev/null | tr -d '[:space:]')
+size=\${size:-0}
 m=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)
+if [ -n "$cached_f" ] && [ "$f" = "$cached_f" ] && [ "$m" = "$cached_m" ] && [ "$size" = "$cached_s" ]; then
+  printf 'U\\n'
+  exit 0
+fi
 if [ "$size" -gt ${MAX_SESSION_TRANSCRIPT_BYTES} ]; then
-  printf '1\\t%s\\t' "$m"
+  printf '1\\t%s\\t%s\\t%s\\t' "$m" "$size" "$(printf '%s' "$f" | base64 | tr -d '\\n\\r')"
   tail -c ${MAX_SESSION_TRANSCRIPT_BYTES} "$f" | base64 | tr -d '\\n\\r'
 else
-  printf '0\\t%s\\t' "$m"
+  printf '0\\t%s\\t%s\\t%s\\t' "$m" "$size" "$(printf '%s' "$f" | base64 | tr -d '\\n\\r')"
   cat "$f" | base64 | tr -d '\\n\\r'
 fi
 printf '\\n'
 `.trim()
-  return new Promise((resolve) => {
-    execFile(
-      sshBin,
-      [...buildSshArgs(ssh, { usage: 'oneshot' }), script],
-      { timeout: 20000, windowsHide: true, maxBuffer: MAX_REMOTE_TRANSCRIPT_BUFFER },
-      (err, stdout) => {
-        if (err || !stdout.trim()) {
-          resolve(null)
-          return
-        }
-        const [truncatedRaw, mtimeRaw, b64] = stdout.trim().split('\t')
-        if (!b64) {
-          resolve(null)
-          return
-        }
-        const mtime = Number(mtimeRaw) * 1000
-        try {
-          resolve({
-            content: Buffer.from(b64, 'base64').toString('utf8'),
-            mtime: Number.isFinite(mtime) ? mtime : 0,
-            truncated: truncatedRaw === '1'
-          })
-        } catch {
-          resolve(null)
-        }
-      }
-    )
-  })
+  const stdout = await execSessionSsh(ssh, script, 20000, MAX_REMOTE_TRANSCRIPT_BUFFER)
+  if (!stdout || !stdout.trim()) return null
+  const trimmed = stdout.trim()
+  if (trimmed === 'U' && cached) return cached.read
+  const [truncatedRaw, mtimeRaw, sizeRaw, pathB64, b64] = trimmed.split('\t')
+  if (!b64) return null
+  const mtime = Number(mtimeRaw) * 1000
+  const size = Number(sizeRaw)
+  try {
+    const remotePath = pathB64 ? Buffer.from(pathB64, 'base64').toString('utf8') : (cached?.remotePath ?? '')
+    const read: TranscriptRead = {
+      content: Buffer.from(b64, 'base64').toString('utf8'),
+      mtime: Number.isFinite(mtime) ? mtime : 0,
+      size: Number.isFinite(size) ? size : 0,
+      truncated: truncatedRaw === '1'
+    }
+    if (remotePath) {
+      setBoundedCache(remoteTranscriptReadCache, cacheKey, { remotePath, mtimeRaw, sizeRaw, read })
+    }
+    return read
+  } catch {
+    return null
+  }
 }
 
 function extractTranscriptText(content: unknown): string {
@@ -1059,19 +1125,57 @@ export async function readSessionTranscript(
   if (!sessionId || !safeSessionId(sessionId)) return null
   const transcript = await readTranscript(sessionId, ssh)
   if (!transcript) return null
-  return {
+  const cacheKey = `${sshCacheKey(ssh)}:${sessionId}`
+  const cached = parsedSessionTranscriptCache.get(cacheKey)
+  if (cached && cached.mtime === transcript.mtime && cached.size === transcript.size) {
+    return cached.transcript
+  }
+  const parsed: SessionTranscript = {
     sessionId,
     ...parseTranscriptMessages(transcript.content, sessionId),
     mtime: transcript.mtime,
     truncated: transcript.truncated
   }
+  setBoundedCache(parsedSessionTranscriptCache, cacheKey, {
+    mtime: transcript.mtime,
+    size: transcript.size,
+    transcript: parsed
+  })
+  return parsed
 }
 
 async function readTranscript(sessionId: string, ssh?: SshConn): Promise<TranscriptRead | null> {
   if (!safeSessionId(sessionId)) return null
   if (ssh) return readRemoteTranscript(ssh, sessionId)
-  const ref = (await listTranscripts()).find((item) => item.sessionId === sessionId)
-  return ref ? readTail(ref.file) : null
+  let file = localSessionFileCache.get(sessionId)
+  let fileStat: { size: number; mtimeMs: number } | undefined
+  if (file) {
+    try {
+      fileStat = await stat(file)
+    } catch {
+      localSessionFileCache.delete(sessionId)
+      file = undefined
+    }
+  }
+  if (!file) {
+    const ref = (await listTranscripts()).find((item) => item.sessionId === sessionId)
+    if (!ref) return null
+    file = ref.file
+    fileStat = await stat(file).catch(() => undefined)
+  }
+  if (!fileStat) return null
+  const cached = localTranscriptReadCache.get(sessionId)
+  if (cached && cached.file === file && cached.mtime === fileStat.mtimeMs && cached.size === fileStat.size) {
+    return cached.read
+  }
+  const read = await readTail(file, MAX_SESSION_TRANSCRIPT_BYTES, fileStat)
+  setBoundedCache(localTranscriptReadCache, sessionId, {
+    file,
+    mtime: fileStat.mtimeMs,
+    size: fileStat.size,
+    read
+  })
+  return read
 }
 
 export async function readSessionTokenUsage(
@@ -1973,6 +2077,177 @@ function pushRemoteBoardStateOverSsh(
   })
 }
 
+export interface PersistedActivityTimestamps {
+  updatedAt?: number
+  lastPromptAt?: number
+}
+
+export interface PersistedActivityState {
+  version: 1
+  updatedAt: number
+  sidebarActivity: {
+    cases: Record<string, PersistedActivityTimestamps>
+    tasks: Record<string, PersistedActivityTimestamps>
+  }
+  sessionVisits?: unknown[]
+  boardUi?: {
+    view?: 'kanban' | 'cases' | 'timeline'
+    period?: 'today' | 'week' | 'month'
+    sourceFilter?: 'all' | 'live' | 'local' | 'ssh' | 'android'
+    quickFilter?: 'all' | 'running' | 'review' | 'done'
+    caseFilter?: string
+    collapsedCases?: Record<string, boolean>
+  }
+}
+
+let boardStateWriteChain: Promise<void> = Promise.resolve()
+let activityStateWriteChain: Promise<void> = Promise.resolve()
+
+function sharedActivityStatePath(): string {
+  return join(homedir(), '.claude', 'legal-terminal-activity-state.json')
+}
+
+async function writeAtomicJson(file: string, data: unknown): Promise<void> {
+  await mkdir(dirname(file), { recursive: true })
+  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  await writeFile(tmp, JSON.stringify(data, null, 2), 'utf8')
+  await rename(tmp, file)
+}
+
+function sanitizeActivityMap(raw: unknown): Record<string, PersistedActivityTimestamps> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, PersistedActivityTimestamps> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!k || !v || typeof v !== 'object' || Array.isArray(v)) continue
+    const rec = v as { updatedAt?: unknown; lastPromptAt?: unknown }
+    const updatedAt = typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) && rec.updatedAt > 0
+      ? Math.trunc(rec.updatedAt)
+      : undefined
+    const lastPromptAt = typeof rec.lastPromptAt === 'number' && Number.isFinite(rec.lastPromptAt) && rec.lastPromptAt > 0
+      ? Math.trunc(rec.lastPromptAt)
+      : undefined
+    if (updatedAt || lastPromptAt) {
+      out[k] = { ...(updatedAt ? { updatedAt } : {}), ...(lastPromptAt ? { lastPromptAt } : {}) }
+    }
+  }
+  const entries = Object.entries(out)
+  if (entries.length <= 400) return out
+  entries.sort((a, b) => Math.max(b[1].updatedAt ?? 0, b[1].lastPromptAt ?? 0) - Math.max(a[1].updatedAt ?? 0, a[1].lastPromptAt ?? 0))
+  return Object.fromEntries(entries.slice(0, 400))
+}
+
+function mergeActivityMap(
+  base: Record<string, PersistedActivityTimestamps>,
+  incoming?: Record<string, PersistedActivityTimestamps>
+): Record<string, PersistedActivityTimestamps> {
+  if (!incoming) return base
+  const merged: Record<string, PersistedActivityTimestamps> = { ...base }
+  for (const [k, v] of Object.entries(incoming)) {
+    if (!k || !v) continue
+    const prev = merged[k]
+    const updatedAt = Math.max(prev?.updatedAt ?? 0, v.updatedAt ?? 0) || undefined
+    const lastPromptAt = Math.max(prev?.lastPromptAt ?? 0, v.lastPromptAt ?? 0) || undefined
+    if (updatedAt || lastPromptAt) {
+      merged[k] = { ...(updatedAt ? { updatedAt } : {}), ...(lastPromptAt ? { lastPromptAt } : {}) }
+    }
+  }
+  return sanitizeActivityMap(merged)
+}
+
+function sanitizeBoardUiState(raw: unknown): PersistedActivityState['boardUi'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const rec = raw as Record<string, unknown>
+  const view = rec.view === 'kanban' || rec.view === 'cases' || rec.view === 'timeline' ? rec.view : undefined
+  const period = rec.period === 'today' || rec.period === 'week' || rec.period === 'month' ? rec.period : undefined
+  const sourceFilter =
+    rec.sourceFilter === 'all' ||
+    rec.sourceFilter === 'live' ||
+    rec.sourceFilter === 'local' ||
+    rec.sourceFilter === 'ssh' ||
+    rec.sourceFilter === 'android'
+      ? rec.sourceFilter
+      : undefined
+  const quickFilter =
+    rec.quickFilter === 'all' ||
+    rec.quickFilter === 'running' ||
+    rec.quickFilter === 'review' ||
+    rec.quickFilter === 'done'
+      ? rec.quickFilter
+      : undefined
+  const caseFilter = typeof rec.caseFilter === 'string' ? rec.caseFilter.slice(0, 200) : undefined
+  let collapsedCases: Record<string, boolean> | undefined
+  if (rec.collapsedCases && typeof rec.collapsedCases === 'object' && !Array.isArray(rec.collapsedCases)) {
+    collapsedCases = {}
+    for (const [k, v] of Object.entries(rec.collapsedCases as Record<string, unknown>).slice(0, 200)) {
+      if (typeof v === 'boolean') collapsedCases[k] = v
+    }
+  }
+  if (!view && !period && !sourceFilter && !quickFilter && caseFilter === undefined && !collapsedCases) return undefined
+  return {
+    ...(view ? { view } : {}),
+    ...(period ? { period } : {}),
+    ...(sourceFilter ? { sourceFilter } : {}),
+    ...(quickFilter ? { quickFilter } : {}),
+    ...(caseFilter !== undefined ? { caseFilter } : {}),
+    ...(collapsedCases ? { collapsedCases } : {})
+  }
+}
+
+export async function loadTaskActivityState(): Promise<PersistedActivityState> {
+  try {
+    const raw = JSON.parse(await readFile(sharedActivityStatePath(), 'utf8')) as {
+      updatedAt?: unknown
+      sidebarActivity?: { cases?: unknown; tasks?: unknown }
+      sessionVisits?: unknown
+      boardUi?: unknown
+    }
+    return {
+      version: 1,
+      updatedAt: typeof raw?.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
+      sidebarActivity: {
+        cases: sanitizeActivityMap(raw?.sidebarActivity?.cases),
+        tasks: sanitizeActivityMap(raw?.sidebarActivity?.tasks)
+      },
+      sessionVisits: Array.isArray(raw?.sessionVisits) ? raw.sessionVisits.slice(0, 80) : undefined,
+      boardUi: sanitizeBoardUiState(raw?.boardUi)
+    }
+  } catch {
+    return { version: 1, updatedAt: 0, sidebarActivity: { cases: {}, tasks: {} } }
+  }
+}
+
+export function saveTaskActivityState(patch: {
+  sidebarActivity?: {
+    cases?: Record<string, PersistedActivityTimestamps>
+    tasks?: Record<string, PersistedActivityTimestamps>
+  }
+  sessionVisits?: unknown[]
+  boardUi?: PersistedActivityState['boardUi']
+}): Promise<{ ok: boolean; state: PersistedActivityState }> {
+  const run = async (): Promise<{ ok: boolean; state: PersistedActivityState }> => {
+    const current = await loadTaskActivityState()
+    const next: PersistedActivityState = {
+      version: 1,
+      updatedAt: Date.now(),
+      sidebarActivity: {
+        cases: mergeActivityMap(current.sidebarActivity.cases, sanitizeActivityMap(patch?.sidebarActivity?.cases)),
+        tasks: mergeActivityMap(current.sidebarActivity.tasks, sanitizeActivityMap(patch?.sidebarActivity?.tasks))
+      },
+      sessionVisits: Array.isArray(patch?.sessionVisits) ? patch.sessionVisits.slice(0, 80) : current.sessionVisits,
+      boardUi: patch && 'boardUi' in patch ? sanitizeBoardUiState(patch.boardUi) : current.boardUi
+    }
+    try {
+      await writeAtomicJson(sharedActivityStatePath(), next)
+      return { ok: true, state: next }
+    } catch {
+      return { ok: false, state: next }
+    }
+  }
+  const queued = activityStateWriteChain.then(run, run)
+  activityStateWriteChain = queued.then(() => undefined, () => undefined)
+  return queued
+}
+
 export async function loadSharedBoardState(): Promise<{
   version: 1
   updatedAt: number
@@ -1997,7 +2272,7 @@ export async function loadSharedBoardState(): Promise<{
   }
 }
 
-export async function saveSharedBoardState(patch: {
+export function saveSharedBoardState(patch: {
   overrides?: Record<string, { state: 'done' | 'review'; at: number }>
   liveSnapshots?: unknown[]
 }): Promise<{
@@ -2009,44 +2284,72 @@ export async function saveSharedBoardState(patch: {
     liveSnapshots?: unknown[]
   }
 }> {
-  const [current, settings] = await Promise.all([
-    readLocalBoardState(),
-    getSettings().catch(() => ({}) as { sshProfiles?: SshProfile[] })
-  ])
-  let nextOverrides = patch?.overrides
-    ? mergeBoardOverridesMap(current.overrides, sanitizeBoardOverrides(patch.overrides))
-    : current.overrides
-  const nextLive = Array.isArray(patch?.liveSnapshots) ? patch.liveSnapshots.slice(0, 300) : current.liveSnapshots
-  const profiles = settings.sshProfiles ?? []
-  if (profiles.length) {
-    const remoteMerged = await Promise.all(
-      profiles.map((p) => {
-        const profileLive = nextLive?.filter((item) => {
-          const rec = item as { profileId?: string } | null
-          return !rec?.profileId || rec.profileId === p.id
-        })
-        return pushRemoteBoardStateOverSsh(p, {
-          overrides: nextOverrides,
-          liveSnapshots: profileLive
-        }).catch(() => ({}))
-      })
-    )
-    for (const r of remoteMerged) nextOverrides = mergeBoardOverridesMap(nextOverrides, r)
-  }
-  const next = {
-    version: 1 as const,
-    updatedAt: Date.now(),
-    overrides: nextOverrides,
-    liveSnapshots: nextLive
-  }
-  try {
+  const run = async (): Promise<{
+    ok: boolean
+    state: {
+      version: 1
+      updatedAt: number
+      overrides: Record<string, { state: 'done' | 'review'; at: number }>
+      liveSnapshots?: unknown[]
+    }
+  }> => {
+    const [current, settings] = await Promise.all([
+      readLocalBoardState(),
+      getSettings().catch(() => ({}) as { sshProfiles?: SshProfile[] })
+    ])
+    let nextOverrides = patch?.overrides
+      ? mergeBoardOverridesMap(current.overrides, sanitizeBoardOverrides(patch.overrides))
+      : current.overrides
+    const nextLive = Array.isArray(patch?.liveSnapshots) ? patch.liveSnapshots.slice(0, 300) : current.liveSnapshots
     const file = sharedBoardStatePath()
-    await mkdir(dirname(file), { recursive: true })
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
-    await writeFile(tmp, JSON.stringify(next, null, 2), 'utf8')
-    await rename(tmp, file)
-    return { ok: true, state: next }
-  } catch {
-    return { ok: false, state: next }
+    let next = {
+      version: 1 as const,
+      updatedAt: Date.now(),
+      overrides: nextOverrides,
+      liveSnapshots: nextLive
+    }
+    let localOk = false
+    // Persist locally immediately BEFORE waiting on SSH so a crash or hang never drops board state.
+    try {
+      await writeAtomicJson(file, next)
+      localOk = true
+    } catch {
+      localOk = false
+    }
+    const profiles = settings.sshProfiles ?? []
+    if (profiles.length) {
+      const remoteMerged = await Promise.all(
+        profiles.map((p) => {
+          const profileLive = nextLive?.filter((item) => {
+            const rec = item as { profileId?: string } | null
+            return !rec?.profileId || rec.profileId === p.id
+          })
+          return pushRemoteBoardStateOverSsh(p, {
+            overrides: nextOverrides,
+            liveSnapshots: profileLive
+          }).catch(() => ({}))
+        })
+      )
+      const beforeRemoteJson = JSON.stringify(nextOverrides)
+      for (const r of remoteMerged) nextOverrides = mergeBoardOverridesMap(nextOverrides, r)
+      if (JSON.stringify(nextOverrides) !== beforeRemoteJson) {
+        next = {
+          version: 1 as const,
+          updatedAt: Date.now(),
+          overrides: nextOverrides,
+          liveSnapshots: nextLive
+        }
+        try {
+          await writeAtomicJson(file, next)
+          localOk = true
+        } catch {
+          // keep previous localOk
+        }
+      }
+    }
+    return { ok: localOk, state: next }
   }
+  const queued = boardStateWriteChain.then(run, run)
+  boardStateWriteChain = queued.then(() => undefined, () => undefined)
+  return queued
 }

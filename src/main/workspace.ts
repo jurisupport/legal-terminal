@@ -4,7 +4,7 @@ import { execFile, spawn } from 'child_process'
 import { homedir, hostname } from 'os'
 import { basename, dirname, isAbsolute, join } from 'path'
 import { mkdir, readFile, readdir, rename, rmdir, stat, unlink, writeFile } from 'fs/promises'
-import { buildSshArgs, type SshProfileLike } from './sshOptions'
+import { buildSshArgs, execPooledSsh, type SshProfileLike } from './sshOptions'
 import { agentTabsOnly, compareSharedCaseOrder, mergeSharedAgentTabs, mergeSharedCaseState } from '../shared/workspaceAgentTabs'
 
 export interface WorkspaceSnapshot {
@@ -452,8 +452,15 @@ function sharedRemoteFile(cwd: string, caseId?: string, projectId?: string): str
   return `${createHash('sha256').update(key).digest('hex').slice(0, 24)}.json`
 }
 
-function workspaceSshCommand(ssh: SshProfileLike, command: string): Promise<void> {
-  return new Promise((resolve, reject) => {
+async function workspaceSshCommand(ssh: SshProfileLike, command: string): Promise<void> {
+  if (typeof execPooledSsh === 'function') {
+    const pooled = await execPooledSsh(ssh, command, { timeoutMs: SHARED_WORKSPACE_TIMEOUT_MS })
+    if (pooled) {
+      if (pooled.code === 0) return
+      throw new Error(pooled.stderr.trim() || `원격 작업환경 명령 실패 (${pooled.code ?? 'unknown'})`)
+    }
+  }
+  return await new Promise((resolve, reject) => {
     execFile(sshBin, [...buildSshArgs(ssh, { usage: 'oneshot' }), command],
       { timeout: SHARED_WORKSPACE_TIMEOUT_MS, windowsHide: true },
       (error) => error ? reject(error) : resolve())
@@ -501,10 +508,31 @@ async function withSharedWorkspaceLock(location: AutomaticWorkspaceLocation, sav
   }
 }
 
-function loadSharedRemote(ssh: SshProfileLike, cwd: string, caseId?: string, projectId?: string): Promise<WorkspaceLoadResult> {
+async function loadSharedRemote(ssh: SshProfileLike, cwd: string, caseId?: string, projectId?: string): Promise<WorkspaceLoadResult> {
   const name = sharedRemoteFile(cwd, caseId, projectId)
   const command = `file="$HOME/.claude/legal-terminal-workspaces/${name}"; if [ -e "$file" ]; then cat "$file"; else exit 3; fi`
-  return new Promise((resolve) => {
+  const parseOutput = (stdout: string): WorkspaceLoadResult => {
+    try {
+      const parsed = JSON.parse(stdout) as unknown
+      return isSnapshot(parsed)
+        ? { ok: true, snapshot: parsed }
+        : { ok: false, error: '원격 작업환경 파일 형식이 올바르지 않습니다.' }
+    } catch (e) {
+      return { ok: false, error: String(e) }
+    }
+  }
+  if (typeof execPooledSsh === 'function') {
+    const pooled = await execPooledSsh(ssh, command, {
+      timeoutMs: SHARED_WORKSPACE_TIMEOUT_MS,
+      maxOutputBytes: SHARED_WORKSPACE_MAX_BYTES
+    })
+    if (pooled) {
+      if (pooled.code === 3) return { ok: true, snapshot: null }
+      if (pooled.code !== 0) return { ok: false, error: pooled.stderr.trim() || `원격 작업환경 읽기 실패 (${pooled.code ?? 'unknown'})` }
+      return parseOutput(pooled.stdout)
+    }
+  }
+  return await new Promise((resolve) => {
     execFile(
       sshBin,
       [...buildSshArgs(ssh, { usage: 'oneshot' }), command],
@@ -514,16 +542,7 @@ function loadSharedRemote(ssh: SshProfileLike, cwd: string, caseId?: string, pro
           resolve(error.code === 3 ? { ok: true, snapshot: null } : { ok: false, error: String(error) })
           return
         }
-        try {
-          const parsed = JSON.parse(stdout) as unknown
-          resolve(
-            isSnapshot(parsed)
-              ? { ok: true, snapshot: parsed }
-              : { ok: false, error: '원격 작업환경 파일 형식이 올바르지 않습니다.' }
-          )
-        } catch (e) {
-          resolve({ ok: false, error: String(e) })
-        }
+        resolve(parseOutput(stdout))
       }
     )
   })
@@ -936,11 +955,21 @@ export async function listAutomaticWorkspaces(ssh?: SshProfileLike, includeClose
         '  cat "$file" || exit 1',
         'done'
       ].join('\n')
-      const output = await new Promise<string>((resolve, reject) => {
-        execFile(sshBin, [...buildSshArgs(ssh, { usage: 'oneshot' }), command],
-          { timeout: SHARED_WORKSPACE_TIMEOUT_MS, windowsHide: true, maxBuffer: SHARED_WORKSPACE_MAX_BYTES },
-          (error, stdout) => error ? reject(error) : resolve(stdout))
-      })
+      const pooled = typeof execPooledSsh === 'function'
+        ? await execPooledSsh(ssh, command, {
+            timeoutMs: SHARED_WORKSPACE_TIMEOUT_MS,
+            maxOutputBytes: SHARED_WORKSPACE_MAX_BYTES
+          })
+        : null
+      const output = pooled
+        ? (pooled.code === 0
+            ? pooled.stdout
+            : (() => { throw new Error(pooled.stderr.trim() || `원격 작업환경 목록 조회 실패 (${pooled.code ?? 'unknown'})`) })())
+        : await new Promise<string>((resolve, reject) => {
+            execFile(sshBin, [...buildSshArgs(ssh, { usage: 'oneshot' }), command],
+              { timeout: SHARED_WORKSPACE_TIMEOUT_MS, windowsHide: true, maxBuffer: SHARED_WORKSPACE_MAX_BYTES },
+              (error, stdout) => error ? reject(error) : resolve(stdout))
+          })
       contents = output.split('\x1e').filter((part) => part.trim()).map((part) => {
         const newline = part.indexOf('\n')
         return { name: part.slice(0, newline), content: part.slice(newline + 1) }

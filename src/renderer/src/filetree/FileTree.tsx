@@ -75,6 +75,16 @@ export function sortEntries<T extends Entry>(entries: T[], mode: SortMode): T[] 
   })
 }
 
+function sameEntryList(prev: Entry[] | null, next: Entry[]): boolean {
+  if (!prev || prev.length !== next.length) return false
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i]
+    const b = next[i]
+    if (a.path !== b.path || a.name !== b.name || a.isDir !== b.isDir || a.mtimeMs !== b.mtimeMs) return false
+  }
+  return true
+}
+
 function fileIcon(name: string): string {
   const n = name.toLowerCase()
   if (n.endsWith('.pdf')) return '📄'
@@ -469,9 +479,11 @@ export default function FileTree({
       .list(root, { refresh: !rootChanged && refreshChanged })
       .then((e) => {
         if (!alive) return
-        entriesRef.current = e
         setErr('')
-        setEntries(e)
+        if (!sameEntryList(entriesRef.current, e)) {
+          entriesRef.current = e
+          setEntries(e)
+        }
       })
       .catch((e) => {
         if (!alive) return
@@ -975,7 +987,7 @@ function TreeNode({
     let alive = true
     window.lt.fs.list(entry.path, { refresh: true }).then((next) => {
       if (!alive) return
-      setChildren(next)
+      setChildren((prev) => (sameEntryList(prev, next) ? prev : next))
       setChildError('')
     }).catch((error) => {
       if (alive) setChildError(String(error))

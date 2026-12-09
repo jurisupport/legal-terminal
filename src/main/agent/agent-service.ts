@@ -1687,10 +1687,26 @@ function completeAssistant(session: AgentSession, messageId: string, transcriptI
 
 function commonOverlapLength(left: string, right: string): number {
   const max = Math.min(left.length, right.length)
-  for (let length = max; length > 0; length -= 1) {
-    if (left.endsWith(right.slice(0, length))) return length
+  if (max === 0) return 0
+  const pattern = right.slice(0, max)
+  const text = left.slice(left.length - max)
+  const prefix = new Int32Array(max)
+  let matched = 0
+  for (let i = 1; i < max; i += 1) {
+    while (matched > 0 && pattern.charCodeAt(i) !== pattern.charCodeAt(matched)) {
+      matched = prefix[matched - 1]
+    }
+    if (pattern.charCodeAt(i) === pattern.charCodeAt(matched)) matched += 1
+    prefix[i] = matched
   }
-  return 0
+  matched = 0
+  for (let i = 0; i < max; i += 1) {
+    while (matched > 0 && text.charCodeAt(i) !== pattern.charCodeAt(matched)) {
+      matched = prefix[matched - 1]
+    }
+    if (text.charCodeAt(i) === pattern.charCodeAt(matched)) matched += 1
+  }
+  return matched
 }
 
 function mergeAssistantSnapshot(current: string, snapshot: string): string {
@@ -4478,6 +4494,46 @@ async function runAntigravityMessage(
   const sessionId = session.id
   const assistantMessageId = session.turnAssistantMessageId!
   const launch = { ...session, model }
+  const lastToolSignatures = new Map<string, string>()
+  let pendingDeltaParts: string[] = []
+  const pendingTools = new Map<string, { title: string; text?: string; status: string }>()
+  let flushTimer: ReturnType<typeof setTimeout> | undefined
+
+  const emitToolIfChanged = (processId: string, title: string, text: string | undefined, status: string): void => {
+    const signature = `${title}\0${text ?? ''}\0${status}`
+    if (lastToolSignatures.get(processId) === signature) return
+    lastToolSignatures.set(processId, signature)
+    emitProcessEvent(session, processId, title, text, status)
+  }
+
+  const flushPending = (): void => {
+    if (flushTimer) {
+      clearTimeout(flushTimer)
+      flushTimer = undefined
+    }
+    if (pendingTools.size > 0) {
+      for (const [processId, tool] of pendingTools) {
+        emitToolIfChanged(processId, tool.title, tool.text, tool.status)
+      }
+      pendingTools.clear()
+    }
+    if (pendingDeltaParts.length > 0) {
+      const joined = pendingDeltaParts.join('')
+      pendingDeltaParts = []
+      if (joined) appendAssistantText(session, assistantMessageId, joined)
+    }
+  }
+
+  const scheduleReplayFlush = (): void => {
+    if (flushTimer) return
+    flushTimer = setTimeout(() => {
+      flushTimer = undefined
+      if (running.signal.aborted || session.detached || session.running !== running) return
+      flushPending()
+    }, 60)
+    flushTimer.unref?.()
+  }
+
   const onEvent = (message: Record<string, unknown>): void => {
     if (running.signal.aborted || session.detached || session.running !== running) return
     if (message.event === 'init') {
@@ -4486,39 +4542,68 @@ async function runAntigravityMessage(
     } else if (message.event === 'step_update') {
       const step = asRecord(message.step_update)
       if (step?.step_type === 'agent_response' && typeof step.text_delta === 'string') {
-        appendAssistantText(session, assistantMessageId, step.text_delta)
+        if (!step.text_delta) return
+        if (session.remoteReplay) {
+          pendingDeltaParts.push(step.text_delta)
+          scheduleReplayFlush()
+        } else {
+          appendAssistantText(session, assistantMessageId, step.text_delta)
+        }
       } else if (step?.step_type === 'tool') {
         const tool = asRecord(step.tool_info)
-        emitProcessEvent(session, `${assistantMessageId}-${step.step_index}`, stringValue(step.tool_name) ?? 'Antigravity 도구',
-          stringValue(asRecord(tool?.error)?.message), tool?.error ? 'error' : step.state === 'DONE' ? 'completed' : 'running')
+        const processId = `${assistantMessageId}-${step.step_index}`
+        const title = stringValue(step.tool_name) ?? 'Antigravity 도구'
+        const text = stringValue(asRecord(tool?.error)?.message)
+        const status = tool?.error ? 'error' : step.state === 'DONE' ? 'completed' : 'running'
+        if (session.remoteReplay) {
+          pendingTools.set(processId, { title, text, status })
+          scheduleReplayFlush()
+        } else {
+          emitToolIfChanged(processId, title, text, status)
+        }
       }
     } else if (message.event === 'result') {
-      refreshAntigravityQuota(session)
+      flushPending()
+      if (!session.remoteReplay && !session.remoteHistoricalRestore) refreshAntigravityQuota(session)
       const result = asRecord(message.result)
       if (result?.status === 'SUCCESS' && typeof result.response === 'string') {
         reconcileAssistantSnapshot(session, assistantMessageId, result.response)
       }
     }
   }
-  if (session.source === 'ssh') {
-    const proc = new RemoteAgentTransport({ ...remoteOptions(session), ...(restoring ? { runId: restoring.runId }
-      : { command: remoteAntigravityCommand(launch), metadata: session.remoteRunMetadata }) })
-    session.remoteProcess = proc
-    watchRemoteConnection(session, proc)
-    proc.once('replayComplete', () => {
-      session.remoteReplay = false
-      if (restoring?.running && !restoring.hasTurnInput) {
-        emitProcessEvent(session, 'remote-connection', '원격 연결됨', '첫 요청을 전송하는 중입니다. 응답 없이 계속 대기하면 작업을 중지한 뒤 다시 보내 주세요.', 'completed')
+  try {
+    if (session.source === 'ssh') {
+      const proc = new RemoteAgentTransport({ ...remoteOptions(session), ...(restoring ? { runId: restoring.runId }
+        : { command: remoteAntigravityCommand(launch), metadata: session.remoteRunMetadata }) })
+      session.remoteProcess = proc
+      watchRemoteConnection(session, proc)
+      proc.once('replayComplete', () => {
+        flushPending()
+        session.remoteReplay = false
+        if (restoring?.running && !restoring.hasTurnInput) {
+          emitProcessEvent(session, 'remote-connection', '원격 연결됨', '첫 요청을 전송하는 중입니다. 응답 없이 계속 대기하면 작업을 중지한 뒤 다시 보내 주세요.', 'completed')
+        }
+        if (restoring?.running && session.lastStatus !== 'error') emitCurrentSessionStatus(session)
+      })
+      try {
+        await runRemoteAntigravityTurn(proc, restoring ? undefined : prompt, running.signal, onEvent)
+      } finally {
+        if (session.remoteProcess === proc) session.remoteProcess = undefined
       }
-      if (restoring?.running && session.lastStatus !== 'error') emitCurrentSessionStatus(session)
-    })
-    try {
-      await runRemoteAntigravityTurn(proc, restoring ? undefined : prompt, running.signal, onEvent)
-    } finally {
-      if (session.remoteProcess === proc) session.remoteProcess = undefined
+    } else {
+      await runAntigravityTurn(launch, prompt, cleanEnv(), running.signal, onEvent)
     }
-  } else {
-    await runAntigravityTurn(launch, prompt, cleanEnv(), running.signal, onEvent)
+  } finally {
+    if (flushTimer) {
+      clearTimeout(flushTimer)
+      flushTimer = undefined
+    }
+    if (!running.signal.aborted && !session.detached && session.running === running) {
+      flushPending()
+    } else {
+      pendingDeltaParts = []
+      pendingTools.clear()
+    }
   }
   if (running.signal.aborted || session.detached || session.running !== running) return
   completeAssistant(session, assistantMessageId)

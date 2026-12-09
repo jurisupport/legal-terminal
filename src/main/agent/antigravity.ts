@@ -214,10 +214,19 @@ function readTurn(
       onEvent(event)
     }
     const decoder = new StringDecoder('utf8')
-    let buffer = ''
+    let pending: string[] = []
     proc.stdout.on('data', (chunk: Buffer) => {
-      const lines = (buffer + decoder.write(chunk)).split('\n')
-      buffer = lines.pop() ?? ''
+      const text = decoder.write(chunk)
+      if (!text) return
+      if (!text.includes('\n')) {
+        pending.push(text)
+        return
+      }
+      const combined = pending.length > 0 ? pending.join('') + text : text
+      pending = []
+      const lines = combined.split('\n')
+      const tail = lines.pop() ?? ''
+      if (tail) pending.push(tail)
       lines.forEach(readLine)
     })
     if (remote) proc.once('detached', () => {
@@ -227,7 +236,9 @@ function readTurn(
     })
     proc.once('close', (code) => {
       signal.removeEventListener('abort', abort)
-      readLine(buffer + decoder.end())
+      const tail = (pending.length > 0 ? pending.join('') : '') + decoder.end()
+      pending = []
+      readLine(tail)
       if (signal.aborted) return resolve()
       if (!remote && !failure && /No such file or directory.*agy|spawn agy(?:\.exe)? ENOENT/i.test(stderr)) {
         failure = 'Antigravity CLI를 찾을 수 없습니다. 이 컴퓨터에 agy를 설치한 뒤 다시 보내 주세요.'

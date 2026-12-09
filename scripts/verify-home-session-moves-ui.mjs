@@ -52,6 +52,8 @@ function runApp({ root, temp, screenshot }) {
     if (channel === 'workBoard:counts') return {}
     if (['case:history', 'case:pairingsForCase', 'case:addHistory', 'fs:list', 'fs:listPdfs', 'sessions:list', 'sessions:recent', 'sessions:saveBoardState'].includes(channel)) return []
     if (channel === 'sessions:loadBoardState') return { version: 1, updatedAt: 0, overrides: {} }
+    if (channel === 'sessions:saveActivityState') return { ok: true }
+    if (channel === 'sessions:loadActivityState') return { version: 1, updatedAt: 0, sidebarActivity: { cases: {}, tasks: {} } }
     if (channel === 'fs:listDocumentDrafts' || channel === 'workspace:list') return { ok: true, entries: [] }
     if (channel === 'sessions:byCase') return {}
     if (channel === 'sessions:byFolder') return []

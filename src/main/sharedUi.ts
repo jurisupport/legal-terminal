@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'child_process'
-import { buildSshArgs, type SshProfileLike } from './sshOptions'
+import { buildSshArgs, execPooledSsh, type SshProfileLike } from './sshOptions'
 import { applySharedUiOperation, emptySharedUiState, isSharedUiOperation, isSharedUiState,
   type SharedUiOperation, type SharedUiResult, type SharedUiState } from '../shared/sharedUiState'
 
@@ -9,8 +9,15 @@ const maxBytes = 16 * 1024 * 1024
 const file = '"$HOME/.claude/legal-terminal-shared-ui.json"'
 const lock = '"$HOME/.claude/legal-terminal-shared-ui.json.lock"'
 
-function command(ssh: SshProfileLike, script: string): Promise<string> {
-  return new Promise((resolve, reject) => {
+async function command(ssh: SshProfileLike, script: string): Promise<string> {
+  if (typeof execPooledSsh === 'function') {
+    const pooled = await execPooledSsh(ssh, script, { timeoutMs: timeout, maxOutputBytes: maxBytes })
+    if (pooled) {
+      if (pooled.code === 0) return pooled.stdout
+      throw new Error(pooled.stderr.trim() || `SSH 명령 실패 (${pooled.code ?? 'unknown'})`)
+    }
+  }
+  return await new Promise((resolve, reject) => {
     execFile(sshBin, [...buildSshArgs(ssh, { usage: 'oneshot' }), script],
       { timeout, windowsHide: true, maxBuffer: maxBytes },
       (error, stdout) => error ? reject(error) : resolve(stdout))

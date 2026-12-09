@@ -1279,6 +1279,38 @@ export interface LtApi {
         liveSnapshots?: unknown[]
       }
     }>
+    loadActivityState: () => Promise<{
+      version: 1
+      updatedAt: number
+      sidebarActivity: {
+        cases: Record<string, { updatedAt?: number; lastPromptAt?: number }>
+        tasks: Record<string, { updatedAt?: number; lastPromptAt?: number }>
+      }
+      sessionVisits?: unknown[]
+      boardUi?: {
+        view?: 'kanban' | 'cases' | 'timeline'
+        period?: 'today' | 'week' | 'month'
+        sourceFilter?: 'all' | 'live' | 'local' | 'ssh' | 'android'
+        quickFilter?: 'all' | 'running' | 'review' | 'done'
+        caseFilter?: string
+        collapsedCases?: Record<string, boolean>
+      }
+    }>
+    saveActivityState: (patch: {
+      sidebarActivity?: {
+        cases?: Record<string, { updatedAt?: number; lastPromptAt?: number }>
+        tasks?: Record<string, { updatedAt?: number; lastPromptAt?: number }>
+      }
+      sessionVisits?: unknown[]
+      boardUi?: {
+        view?: 'kanban' | 'cases' | 'timeline'
+        period?: 'today' | 'week' | 'month'
+        sourceFilter?: 'all' | 'live' | 'local' | 'ssh' | 'android'
+        quickFilter?: 'all' | 'running' | 'review' | 'done'
+        caseFilter?: string
+        collapsedCases?: Record<string, boolean>
+      }
+    }) => Promise<{ ok: boolean }>
     setDepartment: (input: SessionDepartmentInput) => Promise<{ ok: boolean; error?: string }>
     byFolder: (q: CaseActivityQuery) => Promise<FolderActivity[]>
   }

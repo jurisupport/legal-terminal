@@ -76,6 +76,9 @@ export interface SharedAgentTabIdentity {
   agentProvider?: string
   resumeSessionId?: string
   originDevice?: 'android' | 'desktop'
+  createdAt?: number
+  updatedAt?: number
+  lastPromptAt?: number
 }
 
 const sameAgent = (a: SharedAgentTabIdentity, b: SharedAgentTabIdentity): boolean =>
@@ -133,6 +136,22 @@ export function mergeSharedAgentTabs<T extends { version: number; savedAt: strin
       }
       if (!next[index].resumeSessionId && remote.resumeSessionId) {
         next[index] = { ...next[index], resumeSessionId: remote.resumeSessionId }
+      }
+      if (typeof remote.createdAt === 'number' && Number.isFinite(remote.createdAt)) {
+        const localCreated = next[index].createdAt
+        const mergedCreated =
+          typeof localCreated === 'number' && Number.isFinite(localCreated)
+            ? Math.min(localCreated, remote.createdAt)
+            : remote.createdAt
+        if (mergedCreated !== localCreated) next[index] = { ...next[index], createdAt: mergedCreated }
+      }
+      if (typeof remote.updatedAt === 'number' && Number.isFinite(remote.updatedAt)) {
+        const mergedUpdated = Math.max(next[index].updatedAt ?? 0, remote.updatedAt)
+        if (mergedUpdated !== next[index].updatedAt) next[index] = { ...next[index], updatedAt: mergedUpdated }
+      }
+      if (typeof remote.lastPromptAt === 'number' && Number.isFinite(remote.lastPromptAt)) {
+        const mergedPrompt = Math.max(next[index].lastPromptAt ?? 0, remote.lastPromptAt)
+        if (mergedPrompt !== next[index].lastPromptAt) next[index] = { ...next[index], lastPromptAt: mergedPrompt }
       }
       continue
     }

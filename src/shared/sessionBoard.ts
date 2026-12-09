@@ -100,6 +100,7 @@ export interface LiveSessionSnapshot {
   status: 'idle' | 'working' | 'done' | 'doneWithoutReply' | 'question' | 'error'
   attention: boolean
   createdAt?: number
+  updatedAt?: number
 }
 
 export interface SessionBoardItem {
@@ -411,7 +412,7 @@ export function buildSessionBoardItems(
     const overrideKey = resolvedSessionId
       ? `session:${live.profileId || matchedLog?.profileId || 'local'}:${resolvedSessionId}`
       : `tab:${live.tabId}`
-    const lastTs = Math.max(live.createdAt ?? 0, matchedLog?.lastTs ?? 0) || now
+    const lastTs = Math.max(live.updatedAt ?? 0, matchedLog?.lastTs ?? 0, live.createdAt ?? 0) || now
     const override = resolveOverride(overrides, [
       overrideKey,
       resolvedSessionId ? `sid:${resolvedSessionId}` : undefined,
