@@ -6,7 +6,7 @@ import { existsSync } from 'fs'
 import { mkdir, realpath, stat } from 'fs/promises'
 import { homedir, tmpdir } from 'os'
 import { createRequire } from 'module'
-import { basename, dirname, join, relative } from 'path'
+import { basename, dirname, join, relative, win32 } from 'path'
 import { readSessionTokenUsage, rememberSessionMeta, sessionDepartment } from '../sessions'
 import type { SessionDepartment } from '../workLogData'
 import {
@@ -419,7 +419,6 @@ const sshBin =
   process.platform === 'win32'
     ? resolveWindowsOpenSsh() || 'ssh.exe'
     : 'ssh'
-const codexBin = process.platform === 'win32' ? 'codex.cmd' : 'codex'
 const CLAUDE_AGENT_SDK_BINARY_BY_PLATFORM: Partial<Record<NodeJS.Platform, string>> = {
   darwin: 'claude',
   linux: 'claude',
@@ -675,6 +674,131 @@ function resolveWindowsOpenSsh(): string | undefined {
   return existsSync(candidate) ? candidate : undefined
 }
 
+export interface LocalCodexSpawnSpec {
+  command: string
+  args: string[]
+  windowsVerbatimArguments?: boolean
+}
+
+export interface LocalCodexSpawnOptions {
+  platform?: NodeJS.Platform
+  env?: Record<string, string | undefined>
+  exists?: (candidate: string) => boolean
+  executionArgs?: string[]
+}
+
+const WINDOWS_CODEX_CANDIDATES = ['codex.exe', 'codex.com', 'codex.cmd', 'codex.bat'] as const
+
+function caseInsensitiveEnvValue(env: Record<string, string | undefined>, name: string): string | undefined {
+  const target = name.toLowerCase()
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === target && value) return value
+  }
+  return undefined
+}
+
+function quoteWindowsCmdArg(value: string): string {
+  if (!value) return '""'
+  if (!/[\s"&<>|^(),;=]/.test(value)) return value
+  return `"${value.replace(/"/g, '""')}"`
+}
+
+export function resolveWindowsCodexExecutable(
+  env: Record<string, string | undefined> = process.env,
+  exists: (candidate: string) => boolean = existsSync
+): string | undefined {
+  const pathValues: string[] = []
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === 'path' && value) pathValues.push(value)
+  }
+  const appData = caseInsensitiveEnvValue(env, 'APPDATA')
+  const userProfile = caseInsensitiveEnvValue(env, 'USERPROFILE')
+  const npmDir = appData
+    ? win32.join(appData, 'npm')
+    : userProfile
+      ? win32.join(userProfile, 'AppData', 'Roaming', 'npm')
+      : undefined
+  const rawDirs = [
+    ...pathValues.flatMap((value) => value.split(';')).map((entry) => entry.trim().replace(/^"(.*)"$/, '$1')),
+    ...(npmDir ? [npmDir] : [])
+  ].filter(Boolean)
+
+  const seen = new Set<string>()
+  for (const dir of rawDirs) {
+    const normalized = dir.toLowerCase()
+    if (seen.has(normalized)) continue
+    seen.add(normalized)
+    for (const name of WINDOWS_CODEX_CANDIDATES) {
+      const candidate = win32.join(dir, name)
+      if (exists(candidate)) return candidate
+    }
+  }
+  return undefined
+}
+
+export function localCodexSpawnSpec(
+  args: string[],
+  options: LocalCodexSpawnOptions = {}
+): LocalCodexSpawnSpec {
+  const platform = options.platform ?? process.platform
+  if (platform !== 'win32') {
+    if (options.executionArgs?.length) {
+      return { command: 'python3', args: [...options.executionArgs, 'codex', ...args] }
+    }
+    return { command: 'codex', args }
+  }
+
+  const env = options.env ?? process.env
+  const resolved = resolveWindowsCodexExecutable(env, options.exists)
+  if (resolved && !/\.(cmd|bat)$/i.test(resolved)) {
+    return { command: resolved, args }
+  }
+
+  const comSpec = caseInsensitiveEnvValue(env, 'ComSpec') || 'cmd.exe'
+  const executable = resolved ? quoteWindowsCmdArg(resolved) : 'codex'
+  const commandLine = [executable, ...args.map(quoteWindowsCmdArg)].join(' ')
+  return {
+    command: comSpec,
+    args: ['/d', '/s', '/c', `"${commandLine}"`],
+    windowsVerbatimArguments: true
+  }
+}
+
+export function localCodexLoginSpawnSpec(
+  options: Omit<LocalCodexSpawnOptions, 'executionArgs'> = {}
+): LocalCodexSpawnSpec {
+  const platform = options.platform ?? process.platform
+  if (platform !== 'win32') {
+    return {
+      command: '/bin/sh',
+      args: ['-lc', 'codex logout >/dev/null 2>&1 || true; exec codex login --device-auth']
+    }
+  }
+
+  const env = options.env ?? process.env
+  const resolved = resolveWindowsCodexExecutable(env, options.exists)
+  const comSpec = caseInsensitiveEnvValue(env, 'ComSpec') || 'cmd.exe'
+  const executable = resolved ? quoteWindowsCmdArg(resolved) : 'codex'
+  const commandLine = `call ${executable} logout >NUL 2>&1 & call ${executable} login --device-auth`
+  return {
+    command: comSpec,
+    args: ['/d', '/s', '/c', `"${commandLine}"`],
+    windowsVerbatimArguments: true
+  }
+}
+
+export function isCodexCliNotFound(
+  code: number | null,
+  output: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  return (
+    code === 127 ||
+    (platform === 'win32' && code === 9009) ||
+    /codex command not found|ENOENT|is not recognized as an internal or external command/i.test(output)
+  )
+}
+
 function sshErrorMessage(error: Error): string {
   if ((error as NodeJS.ErrnoException).code === 'ENOENT' && /ssh/i.test(error.message)) {
     return '로컬 Windows OpenSSH Client(ssh.exe)를 찾을 수 없습니다. Windows 설정 > 시스템 > 선택적 기능에서 OpenSSH Client를 설치한 뒤 앱을 다시 시작하세요.'
@@ -869,9 +993,12 @@ function remoteClaudeAuthStatusCommand(): string {
   return `exec $SHELL -ilc ${shq(inner)}`
 }
 
-export function cleanEnv(): Record<string, string | undefined> {
+export function cleanEnv(
+  platform: NodeJS.Platform = process.platform,
+  sourceEnv: NodeJS.ProcessEnv = process.env
+): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = {}
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(sourceEnv)) {
     if (key === 'CLAUDECODE') continue
     if (key.startsWith('CLAUDE_CODE_')) continue
     if (CLAUDE_AUTH_ENV_KEYS.has(key)) continue
@@ -879,13 +1006,15 @@ export function cleanEnv(): Record<string, string | undefined> {
     if (key === PROJECT_MCP_ENV || key === 'LEGAL_TERMINAL_BROWSER_TOKEN') continue
     env[key] = value
   }
-  env.CLAUDE_AGENT_SDK_CLIENT_APP = `legal-terminal/${process.env.npm_package_version ?? 'dev'}`
-  env.PATH = [
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    '/opt/local/bin',
-    env.PATH
-  ].filter(Boolean).join(':')
+  env.CLAUDE_AGENT_SDK_CLIENT_APP = `legal-terminal/${sourceEnv.npm_package_version ?? 'dev'}`
+  if (platform !== 'win32') {
+    env.PATH = [
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+      '/opt/local/bin',
+      env.PATH
+    ].filter(Boolean).join(':')
+  }
   return env
 }
 
@@ -1098,16 +1227,19 @@ function refreshAgentAuthStatus(session: AgentSession): void {
     emitAuthStatus(session, 'checking')
     let proc: ChildProcessWithoutNullStreams
     try {
+      const env = cleanEnv()
+      const localSpec = session.source === 'ssh' && session.ssh ? undefined : localCodexSpawnSpec(['login', 'status'], { env })
       proc =
         session.source === 'ssh' && session.ssh
           ? spawn(sshBin, [...sshArgs(session.ssh), remoteCodexAuthStatusCommand()], {
               windowsHide: true,
-              env: cleanEnv()
+              env
             })
-          : spawn(codexBin, ['login', 'status'], {
+          : spawn(localSpec!.command, localSpec!.args, {
               cwd: session.cwd,
               windowsHide: true,
-              env: cleanEnv()
+              ...(localSpec!.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+              env
             })
     } catch (error) {
       emitAuthStatus(session, 'error', error instanceof Error ? sshErrorMessage(error) : String(error))
@@ -1135,7 +1267,7 @@ function refreshAgentAuthStatus(session: AgentSession): void {
         emitAuthStatus(session, 'authenticated')
         return
       }
-      if (code === 127 || /codex command not found|ENOENT/i.test(output)) {
+      if (isCodexCliNotFound(code, output)) {
         emitAuthStatus(session, 'unavailable', 'Codex CLI를 찾을 수 없습니다.')
         return
       }
@@ -3379,6 +3511,14 @@ function startCodexProcess(session: AgentSession, protectExecution = false, rest
     if (protectExecution && !session.codexExecutionProtected) throw new Error('실행 연결이 변경되었습니다. 다시 보내 주세요.')
     return
   }
+  const localEnv = { ...cleanEnv(), ...(session.managedMcp ? { [MANAGED_MCP_ENV]: session.managedMcp.token } : {}), ...(session.projectMcp ? { [PROJECT_MCP_ENV]: projectMcpToken(session.projectMcp) } : {}) }
+  const localSpec =
+    session.source === 'ssh' && session.ssh
+      ? undefined
+      : localCodexSpawnSpec(['app-server'], {
+          env: localEnv,
+          executionArgs: protectExecution && process.platform !== 'win32' ? agentExecutionArgs(session) : undefined
+        })
   const proc: AgentProcess =
     session.source === 'ssh' && session.ssh
       ? protectExecution && session.remoteRunMetadata
@@ -3388,11 +3528,11 @@ function startCodexProcess(session: AgentSession, protectExecution = false, rest
           windowsHide: true,
           env: cleanEnv()
         })
-      : spawn(protectExecution && process.platform !== 'win32' ? 'python3' : codexBin,
-          protectExecution && process.platform !== 'win32' ? [...agentExecutionArgs(session), codexBin, 'app-server'] : ['app-server'], {
+      : spawn(localSpec!.command, localSpec!.args, {
           cwd: session.cwd,
           windowsHide: true,
-          env: { ...cleanEnv(), ...(session.managedMcp ? { [MANAGED_MCP_ENV]: session.managedMcp.token } : {}), ...(session.projectMcp ? { [PROJECT_MCP_ENV]: projectMcpToken(session.projectMcp) } : {}) }
+          ...(localSpec!.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+          env: localEnv
         })
   session.codexProcess = proc
   session.codexInitialized = false
@@ -3449,8 +3589,13 @@ function startCodexProcess(session: AgentSession, protectExecution = false, rest
     }
     rejectCodexPending(
       session,
-      new Error(stderr.includes(AGENT_BUSY_MESSAGE) ? AGENT_BUSY_MESSAGE :
-        `Codex app-server 종료: code=${code ?? 'unknown'}${signal ? ` signal=${signal}` : ''}${stderr.trim() ? `\n${stderr.trim()}` : ''}`)
+      new Error(
+        stderr.includes(AGENT_BUSY_MESSAGE)
+          ? AGENT_BUSY_MESSAGE
+          : isCodexCliNotFound(code, stderr)
+            ? 'Codex CLI를 찾을 수 없습니다.'
+            : `Codex app-server 종료: code=${code ?? 'unknown'}${signal ? ` signal=${signal}` : ''}${stderr.trim() ? `\n${stderr.trim()}` : ''}`
+      )
     )
   })
 }
@@ -4937,27 +5082,20 @@ export function startAgentAuthLogin(sessionId: string): AgentCommandResult {
   let proc: ChildProcessWithoutNullStreams
   try {
     if (session.provider === 'codex') {
+      const env = cleanEnv()
+      const localSpec = session.source === 'ssh' && session.ssh ? undefined : localCodexLoginSpawnSpec({ env })
       proc =
         session.source === 'ssh' && session.ssh
           ? spawn(sshBin, [...sshArgs(session.ssh, { batchMode: false, tty: true }), remoteCodexAuthCommand()], {
               windowsHide: true,
-              env: cleanEnv()
+              env
             })
-          : process.platform === 'win32'
-            ? spawn(
-                process.env.ComSpec || 'cmd.exe',
-                ['/d', '/s', '/c', `call ${codexBin} logout >NUL 2>&1 & call ${codexBin} login --device-auth`],
-                {
-                  cwd: session.cwd,
-                  windowsHide: true,
-                  env: cleanEnv()
-                }
-              )
-            : spawn('/bin/sh', ['-lc', `${shq(codexBin)} logout >/dev/null 2>&1 || true; exec ${shq(codexBin)} login --device-auth`], {
-                cwd: session.cwd,
-                windowsHide: true,
-                env: cleanEnv()
-              })
+          : spawn(localSpec!.command, localSpec!.args, {
+              cwd: session.cwd,
+              windowsHide: true,
+              ...(localSpec!.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+              env
+            })
     } else if (session.source === 'ssh' && session.ssh) {
       proc = spawn(
         sshBin,

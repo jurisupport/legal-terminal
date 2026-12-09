@@ -10,7 +10,8 @@ assert.doesNotMatch(disabled, /authStatus === 'authenticated'/)
 
 const login = service.match(/export function startAgentAuthLogin[\s\S]*?\n}\n\nexport function sendAgentAuthInput/)?.[0] ?? ''
 assert.doesNotMatch(login, /session\.authStatus === 'authenticated'/)
-assert.match(login, /call \$\{codexBin} logout/)
+assert.match(login, /localCodexLoginSpawnSpec/)
+assert.match(service, /call \$\{executable\} logout >NUL 2>&1 & call \$\{executable\} login --device-auth/)
 assert.match(login, /codexProcess\?\.kill\(\)/)
 const remoteClaude = service.match(/function remoteClaudeAuthCommand[\s\S]*?\n}\n\nfunction remoteClaudeAuthStatusCommand/)?.[0] ?? ''
 assert.match(remoteClaude, /auth logout >\/dev\/null 2>&1 \|\| true/)
