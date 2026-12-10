@@ -136,15 +136,9 @@ import {
 import { mergeWorkspaceSessions } from './workspaceSessions'
 import {
   CASE_ORDER_KEY,
-  SESSION_VISITS_KEY,
   readCaseOrder,
   orderCaseTabs,
   moveCaseTab,
-  readSessionVisits,
-  parseSessionVisits,
-  mergeSessionVisits,
-  recordSessionVisit,
-  removeSessionVisit,
   readSidebarActivity,
   writeSidebarActivity,
   mergeSidebarActivity,
@@ -1724,9 +1718,7 @@ export default function App(): JSX.Element {
   const [mountedTermIds, setMountedTermIds] = useState<Set<string>>(new Set())
   const [caseTabs, setCaseTabs] = useState<CaseWorkspaceTab[]>([])
   const [caseOrder, setCaseOrder] = useState(readCaseOrder)
-  const [sessionVisits, setSessionVisits] = useState(readSessionVisits)
   const [sidebarActivity, setSidebarActivity] = useState<SidebarActivityStore>(readSidebarActivity)
-  const lastViewedSessionRef = useRef({ key: '', openedAt: 0 })
   const [discoveredCaseTabs, setDiscoveredCaseTabs] = useState<CaseWorkspaceTab[]>([])
   const [savedCaseLabels, setSavedCaseLabels] = useState<WorkspaceEntry[]>([])
   const [activeCaseTabId, setActiveCaseTabId] = useState<string>('')
@@ -1839,10 +1831,6 @@ export default function App(): JSX.Element {
                   })
                 )
               }
-              const restoredVisits = parseSessionVisits(persisted?.sessionVisits)
-              if (restoredVisits.length) {
-                setSessionVisits((current) => mergeSessionVisits(current, restoredVisits))
-              }
             })
             .catch(() => {
               activityHydratedRef.current = true
@@ -1872,26 +1860,6 @@ export default function App(): JSX.Element {
       window.clearInterval(timer)
     }
   }, [])
-  useEffect(() => {
-    try { localStorage.setItem(SESSION_VISITS_KEY, JSON.stringify(sessionVisits)) } catch { /* Keep recent sessions for this window. */ }
-    if (!activityHydratedRef.current) return
-    const saveActivity = window.lt?.sessions?.saveActivityState
-    if (!saveActivity) return
-    const timer = window.setTimeout(() => {
-      void saveActivity({ sessionVisits })
-        .then((res) => {
-          const synced = parseSessionVisits(res?.state?.sessionVisits)
-          if (synced.length) {
-            setSessionVisits((current) => {
-              const merged = mergeSessionVisits(current, synced)
-              return JSON.stringify(merged) === JSON.stringify(current) ? current : merged
-            })
-          }
-        })
-        .catch(() => {})
-    }, 200)
-    return () => window.clearTimeout(timer)
-  }, [sessionVisits])
   useEffect(() => {
     writeSidebarActivity(sidebarActivity)
     if (!activityHydratedRef.current) return
@@ -8037,22 +8005,6 @@ export default function App(): JSX.Element {
       tasks
     }
   })
-  const viewedCase = sidebarCases.find((item) => item.id === activeCaseTabId)
-  const viewedTask = mode === 'explorer' ? viewedCase?.tasks.find((task) => task.id === activeTerm && task.active) : undefined
-  const viewedScope = viewedCase?.historyKey ?? viewedCase?.id ?? ''
-  const viewedPortableScope = viewedCase?.portableScope
-  useEffect(() => {
-    if (!viewedTask || docOnly || termOnly) {
-      lastViewedSessionRef.current.key = ''
-      return
-    }
-    const key = JSON.stringify([viewedScope, viewedTask.id])
-    const previous = lastViewedSessionRef.current
-    const revisit = previous.key !== key
-    const openedAt = revisit ? Date.now() : previous.openedAt
-    lastViewedSessionRef.current = { key, openedAt }
-    setSessionVisits((visits) => recordSessionVisit(visits, viewedScope, viewedTask, openedAt, revisit, viewedPortableScope))
-  }, [viewedScope, viewedPortableScope, viewedTask?.id, viewedTask?.sessionId, viewedTask?.title, viewedTask?.originDevice, docOnly, termOnly])
 
   const sidebarSessionSource = (id: string): TermTab | undefined => {
     const tab = sidebarCaseTabs.find((item) => item.id === id)
@@ -11222,8 +11174,6 @@ export default function App(): JSX.Element {
           {sidebarView === 'cases' ? (
             <CaseSidebar
               cases={sidebarCases}
-              sessionVisits={sessionVisits}
-              onRemoveRecent={(item, task) => setSessionVisits((visits) => removeSessionVisit(visits, item, task))}
               onReorderCase={reorderCaseTabs}
               attentionOnly={caseAttentionOnly}
               onAttentionOnlyChange={setCaseAttentionOnly}

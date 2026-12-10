@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import ts from 'typescript'
-import { orderCaseTabs, recentSidebarTasks, sortSidebarCases } from '../src/renderer/src/sidebarNavigation.ts'
+import { orderCaseTabs, sortSidebarCases } from '../src/renderer/src/sidebarNavigation.ts'
 import { matchesSearch } from '../src/renderer/src/search/sessionSearch.ts'
 
 const source = readFileSync(new URL('../src/renderer/src/App.tsx', import.meta.url), 'utf8')
@@ -106,9 +106,7 @@ function sidebarList(cases = render().sidebarCases, attentionOnly = state.caseAt
   }).outputText, { cases, attentionOnly, visibleCases, setVisibleCases, search, matchesSearch, sortSidebarCases, caseSort: 'custom', closedCaseOrder: [] })
 }
 const visibleCases = () => sidebarList().orderedCases
-const attentionTaskIds = () => vm.runInNewContext(sidebarDeclarations.get('recentTasks'), {
-  cases: render().sidebarCases, recentSidebarTasks, sessionVisits: [], attentionOnly: true, matchesSearch, search: ''
-}).map(({ task }) => task.id)
+assert.equal(sidebarDeclarations.has('recentTasks'), false, 'recent sessions list is removed from the case sidebar')
 
 
 assert.equal(render().sidebarCases.find((item) => item.id === 'a').noticeCount, 3, 'one unread reply and two pending sessions count once each')
@@ -151,7 +149,11 @@ render().onTermStatus('a3', 'done', '다른 세션 답변')
 assert.equal(row('a').doneTaskCount, 2, 'two sessions in the same case count separately')
 render().selectTerm('a2')
 assert.equal(row('a').doneTaskCount, 1, 'reading one session preserves the other unread reply')
-assert.deepEqual(Array.from(attentionTaskIds()), ['a3'], 'the recent-session filter shows only the unread session within the case')
+assert.deepEqual(
+  render().sidebarCases.find((item) => item.id === 'a').tasks.filter((task) => task.status === '새 답변').map((task) => task.id),
+  ['a3'],
+  'only the unread session within the case retains the unread status badge'
+)
 context.sharedUiActivities.set('a', {
   a3: { status: 'done', attention: true },
   'remote-only': { status: 'done', attention: true },

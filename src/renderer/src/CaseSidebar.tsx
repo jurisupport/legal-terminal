@@ -14,7 +14,6 @@ import {
   readClosedCaseOrder,
   readSidebarSortMode,
   readTaskOrders,
-  recentSidebarTasks,
   reorderSidebarTasks,
   SIDEBAR_SORT_OPTIONS,
   sidebarTaskKey,
@@ -24,7 +23,6 @@ import {
   writeClosedCaseOrder,
   writeSidebarSortMode,
   writeTaskOrders,
-  type SessionVisit,
   type SidebarSortMode
 } from './sidebarNavigation'
 
@@ -62,8 +60,6 @@ export interface SidebarCase {
 
 interface CaseSidebarProps {
   cases: SidebarCase[]
-  sessionVisits: SessionVisit[]
-  onRemoveRecent: (item: SidebarCase, task: SidebarTask) => void
   onReorderCase: (from: string, to: string, baseOrder?: string[]) => void
   onOpenCase: (id: string) => void
   onOpenTask: (caseId: string, task: SidebarTask) => void
@@ -86,7 +82,6 @@ const TASK_DND_TYPE = 'application/x-lt-case-task'
 let draggingTaskPayload: { scope: string; key: string } | null = null
 let savedSidebarSearch = ''
 let savedVisibleCases = 6
-let savedVisibleSessions = 8
 
 function readPeriod(): number {
   try {
@@ -451,7 +446,7 @@ function CaseGroup({
   )
 }
 
-export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onReorderCase, onAddCase, attentionOnly, onAttentionOnlyChange, noticeCount, onNextAttention, onAcknowledgeAllAttention, ...callbacks }: CaseSidebarProps): JSX.Element {
+export default function CaseSidebar({ cases, onReorderCase, onAddCase, attentionOnly, onAttentionOnlyChange, noticeCount, onNextAttention, onAcknowledgeAllAttention, ...callbacks }: CaseSidebarProps): JSX.Element {
   const [days, setDays] = useState(readPeriod)
   const [caseSort, setCaseSort] = useState<SidebarSortMode>(() => readSidebarSortMode(CASE_SORT_KEY, 'custom'))
   const [taskSort, setTaskSort] = useState<SidebarSortMode>(() => readSidebarSortMode(TASK_SORT_KEY, 'updated'))
@@ -470,21 +465,9 @@ export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onRe
     savedSidebarSearch = next
     setSearchState(next)
   }
-  const [visibleSessions, setVisibleSessionsState] = useState(() => savedVisibleSessions)
-  const setVisibleSessions = (next: number | ((prev: number) => number)): void => {
-    setVisibleSessionsState((prev) => {
-      const value = typeof next === 'function' ? next(prev) : next
-      savedVisibleSessions = value
-      return value
-    })
-  }
   const listRef = useRef<HTMLDivElement | null>(null)
-  const recentListRef = useRef<HTMLDivElement | null>(null)
   const { onScroll: onListScroll } = useScrollMemory(listRef, 'case-sidebar:list', {
     contentSignature: cases.length > 0 ? 1 : 0
-  })
-  const { onScroll: onRecentListScroll } = useScrollMemory(recentListRef, 'case-sidebar:recent', {
-    contentSignature: sessionVisits.length > 0 ? 1 : 0
   })
 
   const updateCaseSort = (mode: SidebarSortMode): void => {
@@ -530,9 +513,6 @@ export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onRe
   }
 
   const count = Math.max(visibleCases, orderedCases.filter((item) => item.open).length)
-  const recentTasks = recentSidebarTasks(cases, sessionVisits)
-    .filter(({ item, task }) => (!attentionOnly || task.status === '새 답변' || task.status === '확인 대기' || task.status === '확인 필요') &&
-      matchesSearch([task.title, item.title, item.participants, item.court, item.division, item.subtitle], search))
 
   return (
     <nav id="case-sidebar" className="case-sidebar" aria-label="사건별 작업">
@@ -636,31 +616,6 @@ export default function CaseSidebar({ cases, sessionVisits, onRemoveRecent, onRe
           </button>
         )}
       </div>
-      <section className="case-sidebar-recent" aria-label="최근 세션">
-        <div className="case-sidebar-heading" title="마지막으로 열어본 순서">최근 세션</div>
-        <div className="case-sidebar-recent-list" ref={recentListRef} onScroll={onRecentListScroll}>
-          {recentTasks.slice(0, visibleSessions).map(({ item, task }) => (
-            <div className="case-sidebar-recent-row" key={`${item.id}:${task.id}`}>
-              <button type="button"
-                className={`case-sidebar-task case-sidebar-recent-task${task.active ? ' active' : ''}`}
-                title={`${task.title} | ${[item.title, item.participants].filter(Boolean).join(' · ')}`}
-                aria-current={task.active ? 'page' : undefined} disabled={item.unavailable}
-                onClick={() => callbacks.onOpenTask(item.id, task)}>
-                <span className="case-sidebar-task-title">{task.title}</span>
-                <span className="case-sidebar-task-divider" aria-hidden="true">|</span>
-                <span className="case-sidebar-task-case">{item.title}</span>
-                {task.status && <span className="case-sidebar-task-status">{task.status}</span>}
-              </button>
-              <button type="button" className="case-sidebar-recent-remove"
-                title="최근 세션 목록에서 삭제" aria-label={`${task.title} 최근 세션 목록에서 삭제`}
-                onClick={() => onRemoveRecent(item, task)}>×</button>
-            </div>
-          ))}
-          {recentTasks.length === 0 && <p className="case-sidebar-message">{search.trim() ? '검색 결과가 없습니다.' : '세션을 열면 여기에 표시됩니다.'}</p>}
-          {recentTasks.length > visibleSessions && <button type="button" className="case-sidebar-more-tasks"
-            onClick={() => setVisibleSessions((count) => count + 8)}>세션 더 보기</button>}
-        </div>
-      </section>
       <button type="button" className="case-sidebar-add-case" onClick={onAddCase}>
         <span aria-hidden="true">+</span> 사건 추가
       </button>

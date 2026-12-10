@@ -159,7 +159,6 @@ function runApp({ root, temp, screenshot }) {
   const group = (title) => `[...document.querySelectorAll('.case-sidebar-group')].find(el => el.querySelector('.case-sidebar-case')?.textContent.includes(${JSON.stringify(title)}))`
   const clickText = (title, text) => evaluate(`[...${group(title)}.querySelectorAll('button')].find(el => el.textContent.includes(${JSON.stringify(text)})).click()`)
   const openCaseOrder = () => evaluate(`[...document.querySelectorAll('.case-sidebar-group[data-open="true"]')].map(el => el.dataset.caseId)`)
-  const recentTask = (title) => `[...document.querySelectorAll('.case-sidebar-recent-task')].find(el => el.querySelector('.case-sidebar-task-title')?.textContent === ${JSON.stringify(title)})`
   const searchCases = (query) => evaluate(`{
     const input = document.querySelector('.case-sidebar-search');
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(query)});
@@ -319,23 +318,10 @@ function runApp({ root, temp, screenshot }) {
       await evaluate(`${group('김민수')}.querySelector('.case-sidebar-case').click()`)
       await wait(() => evaluate(`document.querySelector('.case-sidebar-group.active')?.dataset.caseId === ${JSON.stringify(kimCaseId)}`))
       assert.deepEqual(await openCaseOrder(), fixedCaseOrder, 'selecting a case keeps the case tab order fixed')
-      await wait(() => evaluate(`!!${recentTask('증거목록 검토')}`))
-      assert.equal(await evaluate(`${recentTask('증거목록 검토')}.textContent.includes('|') && ${recentTask('증거목록 검토')}.querySelector('.case-sidebar-task-case').textContent.includes('2026가단12345')`), true,
-        'recent rows show session title followed by case information')
-      assert.equal(await evaluate(`!!document.querySelector('.case-sidebar-recent') && !!(document.querySelector('.case-sidebar-group').compareDocumentPosition(document.querySelector('.case-sidebar-recent')) & Node.DOCUMENT_POSITION_FOLLOWING)`), true,
-        'recent sessions appear below the case tabs')
+      assert.equal(await evaluate(`!!document.querySelector('.case-sidebar-recent')`), false,
+        'recent sessions section is not rendered in the case sidebar')
       await evaluate(`${group('이서연')}.querySelector('.case-sidebar-case').click()`)
       await wait(() => evaluate(`document.querySelector('.case-sidebar-group.active')?.dataset.caseId === ${JSON.stringify(leeCaseId)}`))
-      const agentsBeforeRecent = agents.size
-      await evaluate(`${recentTask('증거목록 검토')}.click()`)
-      await wait(() => evaluate(`document.querySelector('.case-sidebar-group.active')?.dataset.caseId === ${JSON.stringify(kimCaseId)}`))
-      await wait(() => evaluate(`document.querySelector('.case-sidebar-recent-task .case-sidebar-task-title')?.textContent === '증거목록 검토'`))
-      assert.equal(await evaluate(`document.querySelector('.case-sidebar-recent-task .case-sidebar-task-title').textContent`), '증거목록 검토',
-        'selecting a recent session moves that session to the top')
-      assert.equal(await evaluate(`[...document.querySelectorAll('.term-pane')].find(el => el.getClientRects().length)?.dataset.termId`), resumed.id,
-        'a recent session opens its corresponding conversation')
-      assert.equal(agents.size, agentsBeforeRecent, 'recent navigation reuses an open agent')
-      assert.deepEqual(await openCaseOrder(), fixedCaseOrder, 'recent session navigation does not reorder case tabs')
       await evaluate(`{
         const source = ${group('이서연')}.querySelector('.case-sidebar-case');
         const target = document.querySelector('.case-sidebar-group[data-open="true"] .case-sidebar-case');
@@ -399,8 +385,6 @@ function runApp({ root, temp, screenshot }) {
       await evaluate(`document.querySelector('.shell').style.setProperty('--side-pane-width', '160px')`)
       assert.equal(await evaluate(`document.querySelector('.case-sidebar').scrollWidth <= document.querySelector('.side-col').clientWidth`), true, 'minimum width does not overflow')
       assert.equal(await evaluate(`document.querySelector('.case-sidebar-search').getBoundingClientRect().right <= document.querySelector('.side-col').getBoundingClientRect().right`), true, 'search field fits the minimum sidebar width')
-      assert.equal(await evaluate(`[...document.querySelectorAll('.case-sidebar-recent-task')].every(el => el.getBoundingClientRect().right <= document.querySelector('.side-col').getBoundingClientRect().right && el.scrollWidth <= el.clientWidth)`), true,
-        'recent session names and case information fit the minimum sidebar width')
       await evaluate(`document.querySelector('.shell').style.setProperty('--side-pane-width', '272px')`)
       await clickText('김민수', '증거목록 검토')
       await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
@@ -510,9 +494,6 @@ function runApp({ root, temp, screenshot }) {
       assert.equal(await evaluate(`document.querySelector('.case-sidebar-group.active')?.dataset.caseId`), registeredId,
         'returning from files keeps the original case selected through repeated shared refreshes')
       const savedCaseOrder = await evaluate(`JSON.parse(localStorage.getItem('lt:case-tab-order'))`)
-      const savedVisits = await evaluate(`JSON.parse(localStorage.getItem('lt:session-visits'))`)
-      const savedEvidenceVisit = savedVisits.find((visit) => visit.task.sessionId === 'past-session-0')
-      assert.ok(savedEvidenceVisit, 'the previously viewed history session has a saved visit')
       const reloaded = new Promise((resolve) => win.webContents.once('did-finish-load', resolve))
       win.webContents.reload()
       await reloaded
@@ -521,54 +502,16 @@ function runApp({ root, temp, screenshot }) {
       await wait(() => evaluate(`!!${group('김민수')} && !!${group('이서연')}`))
       assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem('lt:case-tab-order'))`), savedCaseOrder,
         'saved manual order survives a full renderer reload')
-      await wait(() => evaluate(`!!${recentTask('증거목록 검토')}`))
-      assert.equal(await evaluate(`JSON.parse(localStorage.getItem('lt:session-visits')).find(visit => visit.task.sessionId === 'past-session-0')?.openedAt`), savedEvidenceVisit.openedAt,
-        'reload retains the saved visit time without treating discovery as a session selection')
-      assert.equal(await evaluate(`${recentTask('증거목록 검토')}.querySelector('.case-sidebar-task-case').textContent.includes('2026가단12345')`), true,
-        'a saved recent history session renders before opening its case after reload')
+      assert.equal(await evaluate(`!!document.querySelector('.case-sidebar-recent')`), false,
+        'recent sessions section remains absent after reload')
       await evaluate(`${group('김민수')}.querySelector('.case-sidebar-case').click()`)
       await wait(() => evaluate(`document.querySelector('.case-sidebar-group.active')?.dataset.caseId === ${JSON.stringify(kimCaseId)}`))
       assert.equal(await evaluate(`!!document.querySelector('[data-term-id="agent-0"]')`), false, 'reload does not reopen an agent closed before saving')
       await evaluate(`${group('이서연')}.querySelector('.case-sidebar-case').click()`)
       await wait(() => evaluate(`document.querySelector('.case-sidebar-group.active')?.dataset.caseId === ${JSON.stringify(leeCaseId)}`))
       await wait(() => evaluate(`[...document.querySelectorAll('.term-pane')].some(el => el.getClientRects().length)`))
-      const restoredLeeAgentId = await evaluate(`[...document.querySelectorAll('.term-pane')].find(el => el.getClientRects().length)?.dataset.termId`)
       assert.deepEqual((await openCaseOrder()).filter((id) => id === kimCaseId || id === leeCaseId), savedCaseOrder.filter((id) => id === kimCaseId || id === leeCaseId),
         'reopened cases honor saved ordering rather than opening order after reload')
-      await evaluate(`${recentTask('증거목록 검토')}.click()`)
-      await wait(() => evaluate(`document.querySelector('.case-sidebar-group.active')?.dataset.caseId === ${JSON.stringify(kimCaseId)}`))
-      await wait(async () => {
-        const activeId = await evaluate(`[...document.querySelectorAll('.term-pane')].find(el => el.getClientRects().length)?.dataset.termId`)
-        return agents.get(activeId)?.resumeSessionId === 'past-session-0'
-      })
-      await wait(() => evaluate(`document.querySelector('.case-sidebar-recent-task .case-sidebar-task-title')?.textContent === '증거목록 검토'`))
-      assert.equal(await evaluate(`document.querySelector('.case-sidebar-recent-task .case-sidebar-task-title').textContent`), '증거목록 검토',
-        'a saved recent session resumes and becomes most recent after reload')
-      const recentOrderBeforeStatus = await evaluate(`[...document.querySelectorAll('.case-sidebar-recent-task')].map(el => el.title)`)
-      win.webContents.send('agent:event', { type: 'status', sessionId: restoredLeeAgentId, status: 'working' })
-      await wait(() => evaluate(`${group('이서연')}.querySelector('.case-sidebar-case-status')?.textContent.includes('작업 중')`))
-      assert.deepEqual(await evaluate(`[...document.querySelectorAll('.case-sidebar-recent-task')].map(el => el.title)`), recentOrderBeforeStatus,
-        'background agent status updates do not reorder recent sessions')
-      win.webContents.send('agent:event', { type: 'status', sessionId: restoredLeeAgentId, status: 'idle' })
-      await wait(() => evaluate(`!${group('이서연')}.querySelector('.case-sidebar-case-status')?.textContent.includes('작업 중')`))
-      const selectedTerm = () => evaluate(`[...document.querySelectorAll('.term-pane')].find(el => el.getClientRects().length)?.dataset.termId`)
-      const termBeforeRemoval = await selectedTerm()
-      await evaluate(`${recentTask('증거목록 검토')}.parentElement.querySelector('.case-sidebar-recent-remove').click()`)
-      await wait(() => evaluate(`!${recentTask('증거목록 검토')}`))
-      assert.equal(await selectedTerm(), termBeforeRemoval, 'removing the active recent entry leaves its conversation open')
-      await evaluate(`${group('이서연')}.querySelector('.case-sidebar-case').click()`)
-      await wait(() => evaluate(`document.querySelector('.case-sidebar-group.active')?.dataset.caseId === ${JSON.stringify(leeCaseId)}`))
-      await evaluate(`${group('김민수')}.querySelector('.case-sidebar-case').click()`)
-      await wait(() => evaluate(`!!${recentTask('증거목록 검토')}`))
-      await evaluate(`${recentTask('증거목록 검토')}.parentElement.querySelector('.case-sidebar-recent-remove').click()`)
-      await wait(() => evaluate(`!${recentTask('증거목록 검토')}`))
-      const afterRemoval = new Promise((resolve) => win.webContents.once('did-finish-load', resolve))
-      win.webContents.reload()
-      await afterRemoval
-      await wait(() => evaluate(`!!document.querySelector('.case-sidebar-trigger')`))
-      if (!await evaluate(`!!document.querySelector('.case-sidebar')`)) await evaluate(`document.querySelector('.case-sidebar-trigger').click()`)
-      await wait(() => evaluate(`!!${group('김민수')} && !!${group('이서연')}`))
-      assert.equal(await evaluate(`!!${recentTask('증거목록 검토')}`), false, 'removed recents stay absent after reload')
 
       // Verify case and conversation sort controls (updated / prompt / custom) and conversation drag/keyboard reorder.
       assert.deepEqual(
