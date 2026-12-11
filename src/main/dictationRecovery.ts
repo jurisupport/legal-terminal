@@ -1,4 +1,4 @@
-import { app } from 'electron'
+import { app, powerSaveBlocker } from 'electron'
 import { randomUUID } from 'crypto'
 import { chmod, lstat, mkdir, open, readdir, readFile, rename, unlink } from 'fs/promises'
 import { join } from 'path'
@@ -10,6 +10,20 @@ const MAX_TEXT_BYTES = 8 * 1024 * 1024
 const MAX_FILE_BYTES = 48 * 1024 * 1024
 const operations = new Map<string, Promise<unknown>>()
 const transcriptions = new Map<string, { promise: Promise<DictationTranscribeResult>; controller: AbortController }>()
+let powerBlockerId: number | null = null
+
+function updatePowerSaveBlocker(): void {
+  if (!powerSaveBlocker) return
+  if (transcriptions.size > 0) {
+    if (powerBlockerId === null || !powerSaveBlocker.isStarted(powerBlockerId)) {
+      powerBlockerId = powerSaveBlocker.start('prevent-app-suspension')
+    }
+  } else if (powerBlockerId !== null) {
+    const id = powerBlockerId
+    powerBlockerId = null
+    if (powerSaveBlocker.isStarted(id)) powerSaveBlocker.stop(id)
+  }
+}
 type StoredBackup = { backup: DictationBackup; result?: DictationTranscribeResult }
 
 function requireValid(condition: unknown): asserts condition {
@@ -230,6 +244,10 @@ export async function transcribeWithBackup(input: DictationTranscribeInput & { b
     return result
   })()
   transcriptions.set(id, { promise: run, controller })
-  void run.finally(() => { if (transcriptions.get(id)?.promise === run) transcriptions.delete(id) }).catch(() => undefined)
+  updatePowerSaveBlocker()
+  void run.finally(() => {
+    if (transcriptions.get(id)?.promise === run) transcriptions.delete(id)
+    updatePowerSaveBlocker()
+  }).catch(() => undefined)
   return run
 }

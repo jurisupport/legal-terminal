@@ -318,6 +318,7 @@ interface DictationTranscribeResult {
   segments?: DictationSegment[]
   error?: string
   fallback?: 'whisper-1'
+  retryable?: boolean
 }
 
 interface WorkspaceListResult {
@@ -1034,7 +1035,17 @@ const api = {
       ipcRenderer.invoke('dictation:transcribe', input),
     backup: (input: DictationBackup): Promise<void> => ipcRenderer.invoke('dictation:backup', input),
     backups: (query: DictationBackupQuery): Promise<DictationBackup[]> => ipcRenderer.invoke('dictation:backups', query),
-    removeBackup: (id: string): Promise<void> => ipcRenderer.invoke('dictation:removeBackup', id)
+    removeBackup: (id: string): Promise<void> => ipcRenderer.invoke('dictation:removeBackup', id),
+    onPowerSuspend: (cb: () => void): (() => void) => {
+      const fn = (): void => cb()
+      ipcRenderer.on('power:suspend', fn)
+      return () => ipcRenderer.removeListener('power:suspend', fn)
+    },
+    onPowerResume: (cb: () => void): (() => void) => {
+      const fn = (): void => cb()
+      ipcRenderer.on('power:resume', fn)
+      return () => ipcRenderer.removeListener('power:resume', fn)
+    }
   },
   docWarp: {
     decode: (path: string): Promise<{ bytes: ArrayBuffer; converted: boolean }> =>

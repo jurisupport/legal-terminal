@@ -500,3 +500,79 @@ await unchangedRename.callbacks.flushAutoSave()
 assert.equal(unchangedRename.context.timer, undefined)
 assert.equal(unchangedRename.writes.length, 0, 'Focusing and blurring a name must not create an empty record')
 console.log('name-only edits survive delayed loads, empty-record autosave and close; unchanged blur stays clean')
+
+// Verify separate personal memo persistence, concurrent merge, and report formatting.
+const memoOnly = { ...panel.createInitialRecord(), memo: '별도로 기록할 쟁점 메모' }
+assert.equal(panel.recordHasContent(memoOnly), true, 'A record with only a personal memo counts as having content')
+assert.equal(panel.sanitizeRecord(plain(memoOnly)).memo, '별도로 기록할 쟁점 메모')
+assert.equal(panel.sanitizeRecord(plain(panel.createInitialRecord())).memo, undefined)
+const mergedMemo = panel.mergePendingRecord(
+  { ...base, entries: [], memo: '기존 별도 메모' },
+  { ...base, entries: [], memo: '전사 중 추가한 메모' }
+)
+assert.equal(mergedMemo.memo, '기존 별도 메모\n\n전사 중 추가한 메모')
+const memoReport = panel.buildReport(memoOnly)
+assert.match(memoReport, /## 5\. 별도 메모\n별도로 기록할 쟁점 메모/)
+assert.match(memoReport, /## 6\. 결과/)
+assert.match(memoReport, /## 7\. 후속 조치/)
+console.log('personal memo persistence, concurrent merge, and report output verified')
+
+// Verify laptop lid-close (suspend) and reopen (resume) transcription recovery without losing diarization.
+let online = true
+api.setDictationOnlineCheck(() => online)
+requests = []
+delays = []
+let abortObserved = false
+let firstAttemptStarted
+const firstStartedPromise = new Promise((resolve) => { firstAttemptStarted = resolve })
+responses = [
+  (options) => new Promise((_resolve, reject) => {
+    firstAttemptStarted()
+    options.signal.addEventListener('abort', () => {
+      abortObserved = true
+      reject(new Error('Aborted'))
+    }, { once: true })
+  }),
+  () => { throw new Error('fetch failed') },
+  () => { throw new Error('ENOTFOUND') },
+  { body: JSON.stringify({ segments }) }
+]
+const sleepRecoveryPromise = api.transcribe(input)
+await firstStartedPromise
+online = false
+api.notifyDictationPowerSuspend()
+await Promise.resolve()
+assert.equal(abortObserved, true, 'Suspend must abort stale in-flight socket cleanly')
+assert.equal(requests.length, 1, 'Suspended transcription must not retry until resume')
+api.notifyDictationPowerResume()
+online = true
+result = await sleepRecoveryPromise
+assert.equal(result.ok, true, 'Post-resume retries must recover once Wi-Fi reconnects')
+assert.equal(result.fallback, undefined, 'Sleep/resume recovery must preserve diarization without falling back to whisper-1')
+assert.equal(requests.length, 4)
+assert.ok(requests.every((req) => req.body.get('model') === 'gpt-4o-transcribe-diarize'))
+
+// User cancellation during suspend must stop immediately without further uploads.
+requests = []
+const cancelDuringSuspend = new AbortController()
+api.notifyDictationPowerSuspend()
+const cancelledWhileSleeping = api.transcribe(input, cancelDuringSuspend.signal)
+await Promise.resolve()
+cancelDuringSuspend.abort()
+result = await cancelledWhileSleeping
+assert.equal(result.ok, false)
+assert.match(result.error, /취소/)
+assert.equal(requests.length, 0)
+api.notifyDictationPowerResume()
+
+// Sustained offline after resume must fail with retryable=true without wasting whisper-1 fallback.
+requests = []
+online = false
+responses = Array(10).fill(() => { throw new Error('fetch failed') })
+result = await api.transcribe(input)
+assert.equal(result.ok, false)
+assert.equal(result.retryable, true)
+assert.match(result.error, /네트워크 연결이 복구되지 않아/)
+assert.ok(requests.every((req) => req.body.get('model') === 'gpt-4o-transcribe-diarize'))
+online = true
+console.log('suspend/resume transcription recovery, offline retryability, and cancellation verified')

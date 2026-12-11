@@ -374,6 +374,7 @@ export interface DictationTranscribeResult {
   segments?: DictationSegment[]
   error?: string
   fallback?: 'whisper-1'
+  retryable?: boolean
 }
 
 export interface SessionSearchContext {
@@ -1093,6 +1094,8 @@ export interface LtApi {
     backup: (input: DictationBackup) => Promise<void>
     backups: (query: DictationBackupQuery) => Promise<DictationBackup[]>
     removeBackup: (id: string) => Promise<void>
+    onPowerSuspend?: (cb: () => void) => () => void
+    onPowerResume?: (cb: () => void) => () => void
   }
   docWarp: {
     decode: (path: string) => Promise<{ bytes: ArrayBuffer; converted: boolean }>

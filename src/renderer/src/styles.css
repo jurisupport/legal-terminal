@@ -4848,6 +4848,81 @@ body {
   background: transparent;
   cursor: pointer;
 }
+.hearing-memo-dock {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+.hearing-memo-dock-head {
+  min-height: 32px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+}
+.hearing-memo-dock-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg-strong);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.hearing-memo-dock-title {
+  flex: 0 0 auto;
+  font-weight: 600;
+}
+.hearing-memo-dock-toggle small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-muted);
+  font-weight: 400;
+}
+.hearing-memo-dock-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.hearing-memo-dock-actions .hearing-small-btn {
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+.hearing-personal-memo-input {
+  min-width: 0;
+  width: calc(100% - 20px);
+  min-height: 84px;
+  max-height: 36vh;
+  margin: 0 10px 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--fg);
+  background: var(--bg-input);
+  font: 12.5px/1.5 var(--font-ui);
+  resize: vertical;
+  outline: none;
+}
+.hearing-personal-memo-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(14, 99, 156, 0.35);
+}
 .hearing-composer {
   min-width: 0;
   max-width: 100%;

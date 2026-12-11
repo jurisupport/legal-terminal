@@ -12,7 +12,7 @@ import type { SendClaudeOptions } from '../shared/claudeAsk'
 import { GENERAL_CHAT_FOLDER } from '../shared/generalChat'
 import { MEDIA_SCHEME, copyCachedMedia, registerMediaIpc, registerMediaProtocol } from './media'
 import { normalizeMediaSelection, type MediaAskRequest } from '../shared/media'
-import { app, protocol, BrowserWindow, shell, ipcMain, dialog, screen, session, Menu, clipboard, Notification, powerMonitor, type WebContents } from 'electron'
+import { app, protocol, BrowserWindow, shell, ipcMain, dialog, screen, session, Menu, clipboard, Notification, powerMonitor, net, type WebContents } from 'electron'
 import { spawn } from 'child_process'
 import { createHash } from 'crypto'
 import { join, basename, dirname, extname, isAbsolute, resolve, sep, posix } from 'path'
@@ -24,7 +24,14 @@ import { getSettings, setSettings, getCaseManagementState, updateCaseManagementS
 import { checkUpdate, compareVersions, fetchLatestRelease } from './update'
 import { promptBundledSkillInstall } from './skillInstall'
 import { imageInfo } from './imageSize'
-import { keyStatus as dictationKeyStatus, setKey as setDictationKey, type DictationTranscribeInput } from './dictation'
+import {
+  keyStatus as dictationKeyStatus,
+  setKey as setDictationKey,
+  setDictationOnlineCheck,
+  notifyDictationPowerSuspend,
+  notifyDictationPowerResume,
+  type DictationTranscribeInput
+} from './dictation'
 import { saveDictationBackup, listDictationBackups, removeDictationBackup, transcribeWithBackup } from './dictationRecovery'
 import type { DictationBackup, DictationBackupQuery } from '../shared/dictationRecovery'
 import {
@@ -3179,7 +3186,20 @@ app.on('before-quit', () => {
 app.whenReady().then(() => {
   registerPooledSshExecutor(execPooledSshCommand)
   stopWorkBoards = registerWorkBoards()
-  powerMonitor.on('resume', reconnectAgentSessions)
+  setDictationOnlineCheck(() => net.isOnline())
+  powerMonitor.on('suspend', () => {
+    notifyDictationPowerSuspend()
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('power:suspend')
+    }
+  })
+  powerMonitor.on('resume', () => {
+    reconnectAgentSessions()
+    notifyDictationPowerResume()
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('power:resume')
+    }
+  })
   registerMediaProtocol(session.defaultSession)
   registerMediaIpc(ipcMain)
   // Windows 토스트 알림에는 AppUserModelID가 필요하다 (electron-builder appId와 일치).

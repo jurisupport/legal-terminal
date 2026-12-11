@@ -72,7 +72,7 @@ interface HearingEntry {
   important?: boolean
   recording?: { id: string; start: number; end: number; speakerKey?: string }
   participantSource?: 'context'
-  dictation?: { status: 'transcribing' | 'error'; message: string }
+  dictation?: { status: 'transcribing' | 'error'; message: string; retryable?: boolean }
 }
 
 interface HearingResult {
@@ -105,6 +105,7 @@ interface HearingRecordData {
   activeSpeakerId: string
   requests: HearingRequest[]
   entries: HearingEntry[]
+  memo?: string
   result: HearingResult
   createdAt: string
   updatedAt: string
@@ -391,6 +392,7 @@ function sanitizeRecord(
         }))
       : [],
     result: raw.result && typeof raw.result === 'object' ? raw.result : base.result,
+    ...(typeof raw.memo === 'string' ? { memo: raw.memo } : {}),
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : base.createdAt,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : base.updatedAt,
     jsSync: raw.jsSync
@@ -401,12 +403,24 @@ function recordHasContent(record: HearingRecordData): boolean {
   return (
     record.entries.length > 0 ||
     record.requests.length > 0 ||
+    !!record.memo?.trim() ||
     !!record.result.status ||
     !!record.result.courtOrder ||
     !!record.result.opponentSubmission ||
     !!record.result.nextDate ||
     !!record.result.nextActions?.length
   )
+}
+
+function mergePersonalMemo(loaded?: string, pending?: string): string | undefined {
+  if (pending === undefined) return loaded
+  const loadedTrim = loaded?.trim() ?? ''
+  const pendingTrim = pending.trim()
+  if (!loadedTrim) return pending
+  if (!pendingTrim) return loaded
+  if (loadedTrim === pendingTrim || pendingTrim.includes(loadedTrim)) return pending
+  if (loadedTrim.includes(pendingTrim)) return loaded
+  return `${loaded!.trimEnd()}\n\n${pending.trimStart()}`
 }
 
 function dictationBackupCaseKey(record: HearingRecordData, draftsDir?: string, path?: string): string {
@@ -442,6 +456,7 @@ function mergePendingRecord(
     group.push(entry)
     recordingEntries.set(entry.recording.id, group)
   }
+  const mergedMemo = mergePersonalMemo(loaded.memo, pending.memo)
   return {
     ...loaded,
     case: { ...pending.case, ...loaded.case },
@@ -454,6 +469,7 @@ function mergePendingRecord(
     entries: mergeById(loaded.entries.flatMap((entry) => entry.dictation
       ? recordingEntries.get(entry.id) ?? [pendingEntries.get(entry.id) ?? entry]
       : [pendingEntries.get(entry.id) ?? entry]), pending.entries),
+    ...(mergedMemo !== undefined ? { memo: mergedMemo } : {}),
     result: {
       status: pending.result.status || loaded.result.status,
       nextDate: pending.result.nextDate || loaded.result.nextDate,
@@ -630,6 +646,7 @@ function buildReport(record: HearingRecordData): string {
   const nextActions = record.result.nextActions?.length
     ? record.result.nextActions.map((item) => `- ${item}`).join('\n')
     : '- 없음'
+  const personalMemo = record.memo?.trim()
 
   return [
     '# 기일 결과 보고',
@@ -649,8 +666,9 @@ function buildReport(record: HearingRecordData): string {
     '',
     '## 4. 진행 메모',
     entries,
+    ...(personalMemo ? ['', '## 5. 별도 메모', personalMemo] : []),
     '',
-    '## 5. 결과',
+    personalMemo ? '## 6. 결과' : '## 5. 결과',
     record.result.status ? `- 결과: ${record.result.status}` : '- 결과: 미입력',
     record.result.nextDate ? `- 다음 일정: ${record.result.nextDate}` : undefined,
     record.result.courtOrder ? `- 재판부 지시: ${record.result.courtOrder}` : undefined,
@@ -658,7 +676,7 @@ function buildReport(record: HearingRecordData): string {
       ? `- 상대방 제출/주장: ${record.result.opponentSubmission}`
       : undefined,
     '',
-    '## 6. 후속 조치',
+    personalMemo ? '## 7. 후속 조치' : '## 6. 후속 조치',
     nextActions,
     ''
   ]
@@ -824,9 +842,12 @@ export default function HearingRecordPanel({
   const [dictationMessage, setDictationMessage] = useState('')
   const [dictationBackups, setDictationBackups] = useState<DictationBackup[]>([])
   const [diarize, setDiarize] = useState(false)
+  const [memoOpen, setMemoOpen] = useState(false)
+  const memoToggledByUserRef = useRef(false)
   const loadStateRef = useRef<LoadState>(initialPath ? 'loading' : 'idle')
   const [loadState, setLoadState] = useState<LoadState>(loadStateRef.current)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const personalMemoRef = useRef<HTMLTextAreaElement>(null)
   const latestEntryRef = useRef<HTMLDivElement>(null)
   const saveTimer = useRef<number | null>(null)
   const pendingSaveRef = useRef(Promise.resolve())
@@ -886,6 +907,15 @@ export default function HearingRecordPanel({
       if (!entryIds.has(id)) speakerReferencesRef.current.delete(id)
     }
   }, [record])
+
+  useEffect(() => {
+    memoToggledByUserRef.current = false
+    setMemoOpen(diarize || !!latestRecordRef.current.memo?.trim())
+  }, [record.id])
+
+  useEffect(() => {
+    if (record.memo?.trim() && !memoToggledByUserRef.current) setMemoOpen(true)
+  }, [record.memo])
 
   useEffect(() => {
     latestDraftRef.current = draft
@@ -1006,47 +1036,58 @@ export default function HearingRecordPanel({
               speaker: session.diarize ? undefined : speaker
             }
           })
-          if (!result.ok) throw new Error(result.error || '전사 결과가 없습니다.')
-          if (session.diarize && !result.fallback) {
-            const segments = result.segments
-            if (!segments?.length) throw new Error('화자별 전사 결과가 없습니다.')
-            const samples = await extractSpeakerReferences(audio, segments)
-            // Install entries and samples together before releasing the next queued recording.
-            await new Promise<void>((resolve) => {
-              touch((current) => {
-                const next = applyDiarizedTranscript(current, entry.id, session.startedAt, segments, references)
-                const entryIds = new Set(next.entries.map((item) => item.id))
-                for (const sample of samples) {
-                  const sampleEntryId = sample.segmentIndex === 0 ? entry.id : `${entry.id}-segment-${sample.segmentIndex}`
-                  if (entryIds.has(sampleEntryId)) speakerReferencesRef.current.set(sampleEntryId, sample.audio)
-                }
-                // Keep pending samples for manual confirmation, without sending them as known voices.
-                speakerReferencesRef.current = new Map(selectSpeakerReferences(next, speakerReferencesRef.current, true)
-                  .map((reference) => [reference.entryId, reference.audio]))
-                resolve()
-                return next
+          let retryableError = false
+          try {
+            if (!result.ok) {
+              retryableError = result.retryable === true
+              throw new Error(result.error || '전사 결과가 없습니다.')
+            }
+            if (session.diarize && !result.fallback) {
+              const segments = result.segments
+              if (!segments?.length) throw new Error('화자별 전사 결과가 없습니다.')
+              const samples = await extractSpeakerReferences(audio, segments)
+              // Install entries and samples together before releasing the next queued recording.
+              await new Promise<void>((resolve) => {
+                touch((current) => {
+                  const next = applyDiarizedTranscript(current, entry.id, session.startedAt, segments, references)
+                  const entryIds = new Set(next.entries.map((item) => item.id))
+                  for (const sample of samples) {
+                    const sampleEntryId = sample.segmentIndex === 0 ? entry.id : `${entry.id}-segment-${sample.segmentIndex}`
+                    if (entryIds.has(sampleEntryId)) speakerReferencesRef.current.set(sampleEntryId, sample.audio)
+                  }
+                  // Keep pending samples for manual confirmation, without sending them as known voices.
+                  speakerReferencesRef.current = new Map(selectSpeakerReferences(next, speakerReferencesRef.current, true)
+                    .map((reference) => [reference.entryId, reference.audio]))
+                  resolve()
+                  return next
+                })
               })
-            })
+              retryDictationsRef.current.delete(entry.id)
+              return
+            }
+            if (!result.text?.trim()) throw new Error('전사 결과가 없습니다.')
+            const text = session.diarize ? result.text :
+              insertDictationText(selection.value, result.text, selection.start, selection.end).value
+            touch((current) => ({
+              ...current,
+              entries: current.entries.map((item) => item.id === entry.id
+                ? { ...item, text, important: text.startsWith('*'), dictation: undefined,
+                    speakerId: session.diarize ? '' : item.speakerId, transcriptionFallback: !!result.fallback }
+                : item)
+            }))
             retryDictationsRef.current.delete(entry.id)
-            return
+          } catch (innerError) {
+            throw Object.assign(innerError instanceof Error ? innerError : new Error(String(innerError)), { retryable: retryableError })
           }
-          if (!result.text?.trim()) throw new Error('전사 결과가 없습니다.')
-          const text = session.diarize ? result.text :
-            insertDictationText(selection.value, result.text, selection.start, selection.end).value
-          touch((current) => ({
-            ...current,
-            entries: current.entries.map((item) => item.id === entry.id
-              ? { ...item, text, important: text.startsWith('*'), dictation: undefined,
-                  speakerId: session.diarize ? '' : item.speakerId, transcriptionFallback: !!result.fallback }
-              : item)
-          }))
-          retryDictationsRef.current.delete(entry.id)
         } catch (error) {
+          const retryable =
+            (typeof error === 'object' && error !== null && (error as { retryable?: boolean }).retryable === true) ||
+            (typeof navigator !== 'undefined' && navigator.onLine === false)
           const message = `전사 실패: ${error instanceof Error ? error.message : String(error)}`
           touch((current) => ({
             ...current,
             entries: current.entries.map((item) => item.id === entry.id
-              ? { ...item, dictation: { status: 'error', message } }
+              ? { ...item, dictation: { status: 'error', message, ...(retryable ? { retryable: true } : {}) } }
               : item)
           }))
         } finally {
@@ -1076,7 +1117,27 @@ export default function HearingRecordPanel({
       setDictationState('stopping')
       clearDictationTimers()
       try {
-        await recorder.stop()
+        const audioContext = audioContextRef.current
+        if (audioContext && audioContext.state === 'suspended') {
+          await Promise.race([
+            audioContext.resume().catch(() => {}),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 1000))
+          ])
+        }
+        let stopTimer: number | undefined
+        try {
+          await Promise.race([
+            recorder.stop(),
+            new Promise<never>((_, reject) => {
+              stopTimer = window.setTimeout(
+                () => reject(new Error('녹음 종료가 지연되어 마이크를 해제했습니다.')),
+                3000
+              )
+            })
+          ])
+        } finally {
+          if (stopTimer !== undefined) window.clearTimeout(stopTimer)
+        }
       } catch (error) {
         setDictationMessage(`녹음 종료 오류: ${error instanceof Error ? error.message : String(error)}`)
       } finally {
@@ -1086,7 +1147,10 @@ export default function HearingRecordPanel({
           dictationStoppingRef.current = false
           releaseDictationMedia()
           setDictationState('idle')
-          focusInput()
+          const active = document.activeElement
+          const typingElsewhere =
+            active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement
+          if (!typingElsewhere) focusInput()
         }
       }
     },
@@ -1153,6 +1217,7 @@ export default function HearingRecordPanel({
       }, (error) => {
         recorderRef.current?.dispose()
         recorderRef.current = null
+        dictationStoppingRef.current = false
         releaseDictationMedia()
         setDictationState('idle')
         setDictationMessage(`마이크 녹음 오류: ${error.message}`)
@@ -1164,6 +1229,7 @@ export default function HearingRecordPanel({
       }
       recorderRef.current = recorder
       setDictationState('recording')
+      if (diarize && !memoToggledByUserRef.current) setMemoOpen(true)
       for (const track of stream.getAudioTracks()) {
         track.addEventListener('ended', () => { void stopDictation('마이크 연결이 종료되어 전사 중...') }, { once: true })
       }
@@ -1221,6 +1287,60 @@ export default function HearingRecordPanel({
     },
     [releaseDictationMedia]
   )
+
+  useEffect(() => {
+    let retryTimer: number | null = null
+    const scheduleAutoRetry = (delayMs: number): void => {
+      const hasRetryable = latestRecordRef.current.entries.some(
+        (entry) => entry.dictation?.status === 'error' && entry.dictation.retryable
+      )
+      if (!hasRetryable) return
+      if (retryTimer !== null) window.clearTimeout(retryTimer)
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null
+        const ids = latestRecordRef.current.entries
+          .filter((entry) => entry.dictation?.status === 'error' && entry.dictation.retryable)
+          .map((entry) => entry.id)
+        void (async () => {
+          for (const id of ids) {
+            if (deletedEntryIdsRef.current.has(id) || pendingDictationsRef.current.has(id)) continue
+            const entry = latestRecordRef.current.entries.find((item) => item.id === id)
+            if (!entry || entry.dictation?.status !== 'error' || !entry.dictation.retryable) continue
+            const retry = retryDictationsRef.current.get(id)
+            if (retry) await retry()
+          }
+        })()
+      }, delayMs)
+    }
+    const handlePowerSuspend = (): void => {
+      if (recorderRef.current && !dictationStoppingRef.current) {
+        void stopDictation('절전으로 녹음을 마무리하고 전사 중...')
+      }
+    }
+    const handlePowerResume = (): void => {
+      if (recorderRef.current && !dictationStoppingRef.current) {
+        const ended = streamRef.current?.getAudioTracks().some((track) => track.readyState === 'ended')
+        if (ended) {
+          void stopDictation('절전 후 마이크 연결이 종료되어 전사 중...')
+        } else if (audioContextRef.current?.state === 'suspended') {
+          void audioContextRef.current.resume().catch(() => {})
+        }
+      }
+      scheduleAutoRetry(2000)
+    }
+    const handleOnline = (): void => {
+      scheduleAutoRetry(1500)
+    }
+    const offSuspend = window.lt.dictation.onPowerSuspend?.(handlePowerSuspend)
+    const offResume = window.lt.dictation.onPowerResume?.(handlePowerResume)
+    window.addEventListener('online', handleOnline)
+    return () => {
+      if (retryTimer !== null) window.clearTimeout(retryTimer)
+      offSuspend?.()
+      offResume?.()
+      window.removeEventListener('online', handleOnline)
+    }
+  }, [stopDictation])
 
   const ensureRecordDir = useCallback(async (): Promise<string> => {
     if (!draftsDir) throw new Error('사건 폴더가 없어 저장할 수 없습니다.')
@@ -1307,7 +1427,7 @@ export default function HearingRecordPanel({
         // 파일이 아직 없다 → 새 기록으로 시작
         const pending = latestRecordRef.current
         const base = createInitialRecord(initialCase, initialHearing)
-        const hasPending = keepPending && (recordHasContent(pending) || deletedEntryIdsRef.current.size > 0 || renamedSpeakerLabelsRef.current.size > 0)
+        const hasPending = keepPending && (recordHasContent(pending) || pending.memo !== undefined || deletedEntryIdsRef.current.size > 0 || renamedSpeakerLabelsRef.current.size > 0)
         const next = hasPending
           ? {
               ...pending,
@@ -1339,7 +1459,7 @@ export default function HearingRecordPanel({
         }
         loaded.entries = loaded.entries.filter((entry) => !deletedEntryIdsRef.current.has(entry.id))
         const pending = latestRecordRef.current
-        const hasPending = keepPending && (recordHasContent(pending) || deletedEntryIdsRef.current.size > 0 || renamedSpeakerLabelsRef.current.size > 0)
+        const hasPending = keepPending && (recordHasContent(pending) || pending.memo !== undefined || deletedEntryIdsRef.current.size > 0 || renamedSpeakerLabelsRef.current.size > 0)
         const next = hasPending ? mergePendingRecord(loaded, pending, removedSpeakerIdsRef.current, renamedSpeakerLabelsRef.current) : loaded
         lastSavedSourceStampRef.current = hasPending ? '' : next.updatedAt
         latestRecordRef.current = next
@@ -1388,7 +1508,7 @@ export default function HearingRecordPanel({
 
   useEffect(() => {
     if (loadState !== 'idle') return
-    if ((!hasContent && deletedEntryIdsRef.current.size === 0 && renamedSpeakerLabelsRef.current.size === 0) || (!draftsDir && !recordPath)) return
+    if ((!hasContent && record.memo === undefined && deletedEntryIdsRef.current.size === 0 && renamedSpeakerLabelsRef.current.size === 0) || (!draftsDir && !recordPath)) return
     if (lastSavedSourceStampRef.current === record.updatedAt) return
     if (saveTimer.current) window.clearTimeout(saveTimer.current)
     setSaveStatus('idle')
@@ -1408,7 +1528,7 @@ export default function HearingRecordPanel({
       saveTimer.current = null
     }
     if (loadStateRef.current !== 'idle') return true
-    if ((!hasContentRef.current && deletedEntryIdsRef.current.size === 0 && renamedSpeakerLabelsRef.current.size === 0) || (!draftsDir && !recordPath)) return true
+    if ((!hasContentRef.current && latestRecordRef.current.memo === undefined && deletedEntryIdsRef.current.size === 0 && renamedSpeakerLabelsRef.current.size === 0) || (!draftsDir && !recordPath)) return true
     // 변경 없으면 다시 쓰지 않는다 (렌더마다 flush가 호출되어도 무해하도록)
     try {
       if (lastSavedSourceStampRef.current !== latestRecordRef.current.updatedAt) {
@@ -2326,6 +2446,81 @@ export default function HearingRecordPanel({
         </section>
       </div>
 
+      <section className={`hearing-memo-dock ${memoOpen ? 'open' : 'collapsed'}`} aria-label="별도 메모">
+        <div className="hearing-memo-dock-head">
+          <button
+            type="button"
+            className="hearing-memo-dock-toggle"
+            aria-expanded={memoOpen}
+            onClick={() => {
+              const next = !memoOpen
+              memoToggledByUserRef.current = true
+              setMemoOpen(next)
+              if (next) window.requestAnimationFrame(() => personalMemoRef.current?.focus())
+            }}
+          >
+            <span className="hearing-memo-dock-title">별도 메모</span>
+            <small>
+              {memoOpen
+                ? '대화 전사와 분리되어 저장 · 보고서 포함'
+                : record.memo?.trim()
+                  ? '작성됨 · 클릭해서 펼치기'
+                  : '대화 전사와 별도로 내 메모 작성'}
+            </small>
+          </button>
+          <div className="hearing-memo-dock-actions">
+            {memoOpen && (
+              <button
+                type="button"
+                className="hearing-small-btn"
+                title="현재 시각을 메모에 삽입"
+                onClick={() => {
+                  const stamp = `[${hm(new Date())}] `
+                  const input = personalMemoRef.current
+                  const currentValue = latestRecordRef.current.memo ?? ''
+                  const start = input?.selectionStart ?? currentValue.length
+                  const end = input?.selectionEnd ?? currentValue.length
+                  const prefix = start > 0 && currentValue[start - 1] !== '\n' ? '\n' : ''
+                  const inserted = `${prefix}${stamp}`
+                  const nextValue = `${currentValue.slice(0, start)}${inserted}${currentValue.slice(end)}`
+                  const nextCaret = start + inserted.length
+                  touch((current) => ({ ...current, memo: nextValue }))
+                  window.requestAnimationFrame(() => {
+                    if (!personalMemoRef.current) return
+                    personalMemoRef.current.focus()
+                    personalMemoRef.current.setSelectionRange(nextCaret, nextCaret)
+                  })
+                }}
+              >
+                시각 삽입
+              </button>
+            )}
+            <button
+              type="button"
+              className="hearing-small-btn"
+              onClick={() => {
+                const next = !memoOpen
+                memoToggledByUserRef.current = true
+                setMemoOpen(next)
+                if (next) window.requestAnimationFrame(() => personalMemoRef.current?.focus())
+              }}
+            >
+              {memoOpen ? '접기' : '열기'}
+            </button>
+          </div>
+        </div>
+        {memoOpen && (
+          <textarea
+            ref={personalMemoRef}
+            className="hearing-personal-memo-input"
+            aria-label="별도 메모"
+            value={record.memo ?? ''}
+            onChange={(event) => touch((current) => ({ ...current, memo: event.target.value }))}
+            placeholder="대화 전사 내용과 섞이지 않는 나만의 메모를 자유롭게 입력하세요. (Enter 줄바꿈 · 자동저장)"
+          />
+        )}
+      </section>
+
       <div className="hearing-composer">
         <div className="hearing-speaker-pick">
           <label className={`hearing-current-speaker ${roleClass(activeSpeaker?.role)}`}>
@@ -2399,7 +2594,11 @@ export default function HearingRecordPanel({
               type="checkbox"
               checked={diarize}
               disabled={dictationState !== 'idle'}
-              onChange={(event) => setDiarize(event.currentTarget.checked)}
+              onChange={(event) => {
+                const checked = event.currentTarget.checked
+                setDiarize(checked)
+                if (checked && !memoToggledByUserRef.current) setMemoOpen(true)
+              }}
             />
             화자 자동 분리
           </label>

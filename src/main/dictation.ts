@@ -40,6 +40,7 @@ export interface DictationTranscribeResult {
   segments?: DictationSegment[]
   error?: string
   fallback?: 'whisper-1'
+  retryable?: boolean
 }
 
 const TRANSCRIPTION_URL = 'https://api.openai.com/v1/audio/transcriptions'
@@ -50,9 +51,88 @@ const DIARIZATION_MODEL = 'gpt-4o-transcribe-diarize'
 const FALLBACK_MODEL = 'whisper-1'
 const CORRECTION_MODEL = 'gpt-5.4-mini'
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024
+const POST_RESUME_RETRY_WINDOW_MS = 60_000
+const POST_RESUME_MAX_RETRIES = 6
+const POST_RESUME_MAX_OFFLINE_CHECKS = 60
+
+let systemSuspended = false
+let powerResumeGeneration = 0
+let lastPowerResumeAt = 0
+let onlineCheck: () => boolean = () => true
+const activeSleepAborts = new Set<() => void>()
+const resumeWaiters = new Set<() => void>()
+
+export function setDictationOnlineCheck(check: () => boolean): void {
+  onlineCheck = check
+}
+
+export function notifyDictationPowerSuspend(): void {
+  systemSuspended = true
+  for (const abortForSleep of activeSleepAborts) abortForSleep()
+}
+
+export function notifyDictationPowerResume(): void {
+  systemSuspended = false
+  powerResumeGeneration += 1
+  lastPowerResumeAt = Date.now()
+  for (const abortForSleep of activeSleepAborts) abortForSleep()
+  for (const wake of resumeWaiters) wake()
+  resumeWaiters.clear()
+}
+
+function waitAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false)
+  return new Promise<boolean>((resolve) => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (ok: boolean): void => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener('abort', onAbort)
+      resolve(ok)
+    }
+    const onAbort = (): void => {
+      if (timer !== undefined) clearTimeout(timer)
+      finish(false)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    timer = setTimeout(() => finish(!signal?.aborted), ms)
+    if (signal?.aborted) onAbort()
+  })
+}
+
+function waitForPowerResume(signal?: AbortSignal): Promise<boolean> {
+  if (!systemSuspended) return Promise.resolve(!signal?.aborted)
+  if (signal?.aborted) return Promise.resolve(false)
+  return new Promise<boolean>((resolve) => {
+    const onResume = (): void => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(!signal?.aborted)
+    }
+    const onAbort = (): void => {
+      resumeWaiters.delete(onResume)
+      resolve(false)
+    }
+    resumeWaiters.add(onResume)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function waitForOnline(deadline: number, signal?: AbortSignal): Promise<'online' | 'timeout' | 'aborted'> {
+  let checks = 0
+  while (!onlineCheck()) {
+    if (signal?.aborted) return 'aborted'
+    if (Date.now() >= deadline || checks >= POST_RESUME_MAX_OFFLINE_CHECKS) return 'timeout'
+    checks += 1
+    if (!(await waitAbortable(1000, signal))) return 'aborted'
+  }
+  return signal?.aborted ? 'aborted' : 'online'
+}
 
 interface TranscriptionAttempt extends DictationTranscribeResult {
   retryable?: boolean
+  networkError?: boolean
+  sleepInterrupted?: boolean
   fallbackAllowed?: boolean
   retryAfterMs?: number
 }
@@ -493,9 +573,25 @@ async function transcribeAudio(
     for (const keyword of keywords) form.append('keywords[]', keyword)
   }
 
+  if (systemSuspended) {
+    return {
+      ok: false,
+      retryable: true,
+      sleepInterrupted: true,
+      fallbackAllowed: true,
+      error: '절전 모드로 전사가 일시 중단되었습니다.'
+    }
+  }
   const ctrl = new AbortController()
+  const startResumeGen = powerResumeGeneration
+  let sleepInterrupted = false
   const cancel = (): void => ctrl.abort()
+  const abortForSleep = (): void => {
+    sleepInterrupted = true
+    ctrl.abort()
+  }
   signal?.addEventListener('abort', cancel, { once: true })
+  activeSleepAborts.add(abortForSleep)
   const timer = setTimeout(() => ctrl.abort(), diarize ? 600_000 : 120_000)
   try {
     const response = await fetch(TRANSCRIPTION_URL, {
@@ -530,18 +626,28 @@ async function transcribeAudio(
       ? { ok: true, text: corrected.text, corrected: true }
       : { ok: true, text: rawText, corrected: false }
   } catch (error) {
+    const interruptedBySleep =
+      !signal?.aborted && (sleepInterrupted || systemSuspended || powerResumeGeneration !== startResumeGen)
+    const isNetworkError = !signal?.aborted && !ctrl.signal.aborted
     return {
       ok: false,
-      retryable: !signal?.aborted && !ctrl.signal.aborted,
+      retryable: !signal?.aborted && (interruptedBySleep || isNetworkError),
+      networkError: isNetworkError,
+      sleepInterrupted: interruptedBySleep,
       fallbackAllowed: !signal?.aborted,
-      error: signal?.aborted ? '전사가 취소되었습니다.' : ctrl.signal.aborted
-        ? 'OpenAI 전사 시간 초과'
-        : error instanceof Error
-          ? error.message
-          : String(error)
+      error: signal?.aborted
+        ? '전사가 취소되었습니다.'
+        : interruptedBySleep
+          ? '절전 후 네트워크 재연결을 기다리는 중 전사가 중단되었습니다.'
+          : ctrl.signal.aborted
+            ? 'OpenAI 전사 시간 초과'
+            : error instanceof Error
+              ? error.message
+              : String(error)
     }
   } finally {
     clearTimeout(timer)
+    activeSleepAborts.delete(abortForSleep)
     signal?.removeEventListener('abort', cancel)
   }
 }
@@ -566,15 +672,84 @@ export async function transcribe(
   let fallback = false
   let retried = false
   let attempt = 0
+  let recoveryRetries = 0
+  let recoveryDeadline = 0
+  let recoveryResumeGen = powerResumeGeneration
   for (;;) {
-    const { retryable, fallbackAllowed, retryAfterMs = 0, ...result } = await transcribeAudio(key, input, fallback, signal)
-    if (result.ok || fallback || !fallbackAllowed) return result
+    if (systemSuspended) {
+      if (!(await waitForPowerResume(signal))) return { ok: false, error: '전사가 취소되었습니다.' }
+      recoveryRetries = 0
+      recoveryDeadline = Date.now() + POST_RESUME_RETRY_WINDOW_MS
+      recoveryResumeGen = powerResumeGeneration
+      const onlineState = await waitForOnline(recoveryDeadline, signal)
+      if (onlineState === 'aborted') return { ok: false, error: '전사가 취소되었습니다.' }
+      if (onlineState === 'timeout') {
+        return {
+          ok: false,
+          retryable: true,
+          error: '절전 복귀 후 네트워크 연결이 복구되지 않아 전사에 실패했습니다. 연결 확인 후 재시도해 주세요.'
+        }
+      }
+      if (!(await waitAbortable(1500, signal))) return { ok: false, error: '전사가 취소되었습니다.' }
+    }
+    const { retryable, networkError, sleepInterrupted, fallbackAllowed, retryAfterMs = 0, ...result } =
+      await transcribeAudio(key, input, fallback, signal)
+    if (result.ok) return result
+    if (signal?.aborted) return { ok: false, error: '전사가 취소되었습니다.' }
+
+    const resumedDuringLoop = powerResumeGeneration !== recoveryResumeGen
+    const inPostResumeGrace = lastPowerResumeAt > 0 && Date.now() - lastPowerResumeAt <= POST_RESUME_RETRY_WINDOW_MS
+    const isOffline = !onlineCheck()
+    const shouldRecoverPrimary =
+      !fallback &&
+      (sleepInterrupted || systemSuspended || ((networkError || isOffline) && (inPostResumeGrace || isOffline)))
+
+    if (shouldRecoverPrimary) {
+      if (systemSuspended) {
+        if (!(await waitForPowerResume(signal))) return { ok: false, error: '전사가 취소되었습니다.' }
+        recoveryRetries = 0
+        recoveryDeadline = Date.now() + POST_RESUME_RETRY_WINDOW_MS
+        recoveryResumeGen = powerResumeGeneration
+        const onlineState = await waitForOnline(recoveryDeadline, signal)
+        if (onlineState === 'aborted') return { ok: false, error: '전사가 취소되었습니다.' }
+        if (onlineState === 'timeout') {
+          return {
+            ...result,
+            retryable: true,
+            error: '절전 복귀 후 네트워크 연결이 복구되지 않아 전사에 실패했습니다. 연결 확인 후 재시도해 주세요.'
+          }
+        }
+        if (!(await waitAbortable(1500, signal))) return { ok: false, error: '전사가 취소되었습니다.' }
+        continue
+      }
+      if (resumedDuringLoop || !recoveryDeadline) {
+        recoveryRetries = 0
+        recoveryDeadline = Date.now() + POST_RESUME_RETRY_WINDOW_MS
+        recoveryResumeGen = powerResumeGeneration
+      }
+      const onlineState = await waitForOnline(recoveryDeadline, signal)
+      if (onlineState === 'aborted') return { ok: false, error: '전사가 취소되었습니다.' }
+      if (onlineState === 'online' && recoveryRetries < POST_RESUME_MAX_RETRIES && Date.now() < recoveryDeadline) {
+        const waitMs = Math.min(10_000, 2000 * (recoveryRetries + 1))
+        recoveryRetries += 1
+        if (!(await waitAbortable(waitMs, signal))) return { ok: false, error: '전사가 취소되었습니다.' }
+        continue
+      }
+      return {
+        ...result,
+        retryable: true,
+        error: '절전 복귀 후 네트워크 연결이 복구되지 않아 전사에 실패했습니다. 연결 확인 후 재시도해 주세요.'
+      }
+    }
+
+    if (fallback || !fallbackAllowed) return { ...result, ...(retryable ? { retryable: true } : {}) }
     // Do not ignore a long server cooldown by immediately switching models.
     if (retryAfterMs > 30_000) return { ...result, error: `${result.error} · ${Math.ceil(retryAfterMs / 1000)}초 후 다시 시도하세요.` }
     if (retryable && !retried) retried = true
     else fallback = true
     if (retryable || retryAfterMs > 0) {
-      await new Promise<void>((resolve) => setTimeout(resolve, Math.max(retryAfterMs, 1000 * 2 ** attempt + Math.random() * 250)))
+      const waitMs = Math.max(retryAfterMs, 1000 * 2 ** attempt + Math.random() * 250)
+      if (!(await waitAbortable(waitMs, signal))) return { ok: false, error: '전사가 취소되었습니다.' }
     }
     attempt += 1
   }

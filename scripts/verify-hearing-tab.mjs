@@ -1136,6 +1136,53 @@ try {
   await page.waitForFunction(() => document.querySelector('.hearing-message:last-child textarea')?.value === '연결 종료 전 마지막 음성')
   console.log('a microphone ending during asynchronous setup flushes its tail and releases capture')
 
+  // Verify personal separate memo pad during diarized conversation transcription and sleep/online recovery.
+  await diarizeToggle.check()
+  const personalMemo = shellPanel.locator('textarea[aria-label="별도 메모"]')
+  await personalMemo.waitFor({ state: 'visible' })
+  const memoBeforeCount = await messages.count()
+  const suspendReqIndex = await app.evaluate(() => globalThis.__hearingTranscriptions.length)
+  await dictationButton.click()
+  await shellPanel.locator('.hearing-dictation-btn.recording').waitFor()
+  await personalMemo.focus()
+  await personalMemo.fill('전사 중 내가 따로 적은 메모\n핵심 쟁점 확인 필요')
+  await app.evaluate(({ BrowserWindow }) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('power:suspend')
+    }
+  })
+  await page.waitForFunction(() => document.querySelector('.hearing-dictation-btn')?.getAttribute('aria-label') === '음성 받아쓰기')
+  assert.equal(await personalMemo.evaluate((el) => document.activeElement === el), true,
+    '녹음이 종료되어도 별도 메모 작성 포커스를 빼앗으면 안 된다')
+  assert.equal(await messages.count(), memoBeforeCount + 1, '절전 시 녹음 중인 구간을 전사 큐에 안전하게 넘겨야 한다')
+  await resolveDictation(suspendReqIndex, { ok: false, retryable: true, error: '절전 복귀 후 네트워크 연결이 복구되지 않아 전사에 실패했습니다.' })
+  await page.waitForFunction(() =>
+    document.querySelector('.hearing-message:last-child .hearing-dictation-status')?.textContent?.includes('네트워크 연결이 복구되지 않아')
+  )
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await resolveDictation(suspendReqIndex + 1, { ok: true, segments: [{ speaker: 'A', text: '절전 복귀 후 자동 재시도로 복구된 대화', start: 0, end: 2 }] })
+  await page.waitForFunction(() =>
+    document.querySelector('.hearing-message:last-child textarea')?.value === '절전 복귀 후 자동 재시도로 복구된 대화'
+  )
+  assert.equal(await personalMemo.inputValue(), '전사 중 내가 따로 적은 메모\n핵심 쟁점 확인 필요',
+    '대화 전사 완료 후에도 별도 메모 내용은 그대로 유지되어야 한다')
+  await page.waitForTimeout(1100)
+  const memoSavedRecord = await app.evaluate(() => JSON.parse(globalThis.__hearingWrites.at(-1).content))
+  assert.equal(memoSavedRecord.memo, '전사 중 내가 따로 적은 메모\n핵심 쟁점 확인 필요')
+  const writesBeforeMemoReport = await app.evaluate(() => globalThis.__hearingWrites.length)
+  await shellPanel.getByRole('button', { name: '보고서', exact: true }).click()
+  const memoReportText = await app.evaluate(async (_electron, count) => {
+    const deadline = Date.now() + 5000
+    while (Date.now() < deadline) {
+      const found = globalThis.__hearingWrites.slice(count).findLast((write) => write.path.endsWith('.md'))
+      if (found) return found.content
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    return null
+  }, writesBeforeMemoReport)
+  assert.match(memoReportText ?? '', /## 5\. 별도 메모\n전사 중 내가 따로 적은 메모\n핵심 쟁점 확인 필요/)
+  console.log('separate personal memo stays independent during diarization and sleep/online recovery auto-retries cleanly')
+
   await otherCase.click()
   const menu = page.locator('[data-work-side="right"] .tab-menu-trigger', {
     has: page.locator('text=▾')
