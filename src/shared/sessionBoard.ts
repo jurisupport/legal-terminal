@@ -338,6 +338,11 @@ function mergeWorkLogDays(days: WorkLogDay[], cutoffMs: number): WorkLogItem[] {
       bySession.set(key, {
         ...older,
         ...newer,
+        originDevice:
+          older.originDevice === 'android' || newer.originDevice === 'android'
+            ? 'android'
+            : (newer.originDevice ?? older.originDevice),
+        provider: newer.provider ?? older.provider,
         firstTs:
           older.firstTs && newer.firstTs
             ? Math.min(older.firstTs, newer.firstTs)
@@ -495,6 +500,112 @@ export function extractOtherDeviceLiveSnapshots(
   return collected.slice(0, 300)
 }
 
+export function extractMobileWorkspaceLiveSnapshots(
+  rawWorkspaces: unknown,
+  opts: { profileId?: string; sshLabel?: string; now?: number } = {}
+): LiveSessionSnapshot[] {
+  if (!Array.isArray(rawWorkspaces) || !rawWorkspaces.length) return []
+  const now = opts.now ?? Date.now()
+  const collected: LiveSessionSnapshot[] = []
+  const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
+  const num = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.trunc(v) : undefined
+  const parseTs = (v: unknown): number => {
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) return Math.trunc(v)
+    if (typeof v === 'string' && v.trim()) {
+      const parsed = Date.parse(v)
+      if (Number.isFinite(parsed) && parsed > 0) return Math.trunc(parsed)
+    }
+    return 0
+  }
+
+  for (const raw of rawWorkspaces) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const ws = raw as Record<string, unknown>
+    if (ws.workspaceOpen === false) continue
+    const savedAt = parseTs(ws.savedAt)
+    if (savedAt > 0 && now - savedAt > REMOTE_LIVE_BUCKET_TTL_MS) continue
+    const wsDevice = str(ws.workspaceDevice)
+    const wsIsAndroid = wsDevice?.toLowerCase() === 'android'
+    const wsLabel = str(ws.workspaceLabel)
+    const currentCase =
+      ws.currentCase && typeof ws.currentCase === 'object' && !Array.isArray(ws.currentCase)
+        ? (ws.currentCase as Record<string, unknown>)
+        : undefined
+    const caseMeta =
+      currentCase?.meta && typeof currentCase.meta === 'object' && !Array.isArray(currentCase.meta)
+        ? (currentCase.meta as Record<string, unknown>)
+        : undefined
+
+    const closedTabIds = new Set<string>()
+    const closedSessionIds = new Set<string>()
+    if (Array.isArray(ws.closedAgentTabs)) {
+      for (const closed of ws.closedAgentTabs) {
+        if (!closed || typeof closed !== 'object') continue
+        const c = closed as Record<string, unknown>
+        const cid = str(c.id)
+        const rsid = str(c.resumeSessionId) ?? str(c.sessionId)
+        if (cid) closedTabIds.add(cid)
+        if (rsid) closedSessionIds.add(rsid)
+      }
+    }
+
+    const tabs = Array.isArray(ws.terminals) ? ws.terminals : Array.isArray(ws.tabs) ? ws.tabs : []
+    for (const rawTab of tabs) {
+      if (!rawTab || typeof rawTab !== 'object' || Array.isArray(rawTab)) continue
+      const tab = rawTab as Record<string, unknown>
+      const tabId = str(tab.id)
+      if (!tabId || closedTabIds.has(tabId)) continue
+      const tabOrigin = str(tab.originDevice)
+      const isMobileTab =
+        tabOrigin === 'android' ||
+        tabId.startsWith('mobile-') ||
+        (wsIsAndroid && tabOrigin !== 'desktop')
+      if (!isMobileTab) continue
+      const sessionId = str(tab.resumeSessionId) ?? str(tab.sessionId)
+      if (sessionId && closedSessionIds.has(sessionId)) continue
+      const rawCwd = str(tab.cwd) ?? str(currentCase?.remotePath) ?? str(currentCase?.drafts)
+      if (!rawCwd) continue
+      const cwd = opts.profileId ? stripRemoteUriPrefix(rawCwd) : rawCwd
+      if (opts.profileId && !cwd.startsWith('/')) continue
+      const updatedAt = num(tab.updatedAt) ?? num(tab.lastPromptAt) ?? (savedAt || undefined)
+      const title = str(tab.sessionTitle) ?? str(tab.title) ?? wsLabel ?? pathLeaf(cwd)
+      if (!sessionId && (!title || title === '새 대화')) continue
+      const provider = str(tab.agentProvider) ?? str(tab.provider)
+      collected.push({
+        tabId,
+        sessionId,
+        title,
+        sessionTitle: str(tab.sessionTitle),
+        kind: tab.kind === 'terminal' ? 'terminal' : 'agent',
+        provider,
+        cwd,
+        caseNumber: str(tab.caseNumber) ?? str(caseMeta?.caseNumber),
+        caseName: str(tab.caseName) ?? str(caseMeta?.caseName),
+        client: str(tab.client) ?? str(caseMeta?.client),
+        opponent: str(tab.opponent) ?? str(caseMeta?.opponent),
+        partyNames: str(tab.partyNames) ?? str(caseMeta?.partyNames),
+        folderName: str(tab.folderName) ?? str(currentCase?.name) ?? (pathLeaf(cwd) || undefined),
+        profileId: opts.profileId,
+        sshLabel: opts.sshLabel,
+        originDevice: 'android',
+        contextKind: str(tab.contextKind) ?? str(caseMeta?.contextKind),
+        status: 'idle',
+        attention: false,
+        createdAt: num(tab.createdAt),
+        updatedAt,
+        remoteLive: true,
+        deviceId: wsDevice ? `workspace:${wsDevice}` : 'android-workspace',
+        syncedAt: savedAt || now
+      })
+    }
+  }
+
+  return collected
+    .sort((a, b) => (b.updatedAt ?? b.syncedAt ?? 0) - (a.updatedAt ?? a.syncedAt ?? 0))
+    .slice(0, 100)
+}
+
 function statusUrgencyRank(status: LiveSessionSnapshot['status']): number {
   if (status === 'working') return 4
   if (status === 'question' || status === 'error') return 3
@@ -531,6 +642,11 @@ export function mergeLiveSessionSnapshots(
         ...cur,
         ...(adoptStatus ? { status: rem.status, attention: rem.attention || cur.attention } : {}),
         updatedAt: Math.max(curTs, remTs) || cur.updatedAt,
+        originDevice:
+          cur.originDevice === 'android' || rem.originDevice === 'android'
+            ? 'android'
+            : (cur.originDevice || rem.originDevice),
+        provider: cur.provider || rem.provider,
         sessionTitle: cur.sessionTitle || rem.sessionTitle,
         caseNumber: cur.caseNumber || rem.caseNumber,
         caseName: cur.caseName || rem.caseName,
@@ -651,8 +767,14 @@ export function buildSessionBoardItems(
       cwd: live.cwd || matchedLog?.cwd,
       profileId: live.profileId || matchedLog?.profileId,
       sshLabel: live.sshLabel || matchedLog?.sshLabel,
-      originDevice: live.originDevice || matchedLog?.originDevice,
-      provider: live.provider,
+      originDevice:
+        live.originDevice === 'android' || matchedLog?.originDevice === 'android'
+          ? 'android'
+          : (live.originDevice || matchedLog?.originDevice),
+      provider:
+        matchedLog?.provider === 'antigravity' || matchedLog?.provider === 'codex'
+          ? matchedLog.provider
+          : (live.provider || matchedLog?.provider),
       isGeneralChat,
       liveStatus: live.status,
       workLogStatus: matchedLog?.status,
@@ -714,6 +836,7 @@ export function buildSessionBoardItems(
       profileId: log.profileId,
       sshLabel: log.sshLabel,
       originDevice: log.originDevice,
+      provider: log.provider,
       isGeneralChat,
       workLogStatus: log.status,
       statusBadge: classified.badge,

@@ -7,8 +7,10 @@ import { execFile, spawn } from 'child_process'
 import type { SshProfile } from './settings'
 import { buildSshArgs, execPooledSsh } from './sshOptions'
 import {
+  extractMobileWorkspaceLiveSnapshots,
   extractOtherDeviceLiveSnapshots,
   mergeSessionBoardOverrides,
+  REMOTE_LIVE_BUCKET_TTL_MS,
   sanitizeLiveSnapshotsList,
   type DeviceLiveSnapshotsBucket,
   type LiveSessionSnapshot
@@ -45,6 +47,7 @@ import {
 } from './caseActivityData'
 import {
   cleanUserInstruction,
+  daysFromAntigravityTranscriptContent,
   daysFromTranscriptContent,
   lastPromptAtFromTranscript,
   mergeDepartment,
@@ -56,6 +59,7 @@ import {
   type SessionEnd,
   type WorkLogBoardCard,
   type WorkLogDay,
+  type WorkLogProvider,
   type WorkLogScanSource
 } from './workLogData'
 import { allCasePairingRecords, allJsPairings, mergeCasePairingRecords } from './caseStore'
@@ -1747,15 +1751,47 @@ export async function listFolderActivity(q: CaseActivityQuery): Promise<FolderAc
 // 세션 인덱스(마지막 활동 시각)만으로는 여러 날에 걸친 작업이 마지막 날에만 보이고,
 // 인덱스가 유실돼도 트랜스크립트는 남아 있으므로 파일을 직접 스캔한다.
 
-const WORK_LOG_SCAN_VERSION = 4 // 지시 정리 규칙이 바뀌면 올린다 (캐시 전체 재스캔). 3: 바뀐 파일·마지막 상태, 4: 원격도 작업 범위 블록 제거
+const WORK_LOG_SCAN_VERSION = 5 // 지시 정리 규칙이 바뀌면 올린다 (캐시 전체 재스캔). 3: 바뀐 파일·마지막 상태, 4: 원격도 작업 범위 블록 제거, 5: Antigravity 스캔·모바일 출처 감지
 const REMOTE_WORK_LOG_TTL_MS = 60_000
 const REMOTE_WORK_LOG_TIMEOUT_MS = 45_000 // 서버 캐시가 비어 있으면 전체를 읽는다 (5천 개 기준 약 10초)
 
 interface WorkLogScanCacheEntry {
   mtime: number
   cwd?: string
+  provider?: WorkLogProvider
+  originDevice?: 'android' | 'desktop'
   days: DayActivity[]
   end?: SessionEnd
+}
+
+async function listLocalAntigravityTranscripts(): Promise<{ sessionId: string; file: string; mtime: number }[]> {
+  const roots = [join(homedir(), '.gemini', 'antigravity-cli', 'brain')]
+  const out: { sessionId: string; file: string; mtime: number }[] = []
+  const seen = new Set<string>()
+  for (const root of roots) {
+    let dirs: string[]
+    try {
+      dirs = await readdir(root)
+    } catch {
+      continue
+    }
+    for (const sid of dirs) {
+      if (!safeSessionId(sid) || seen.has(sid)) continue
+      for (const name of ['transcript.jsonl', 'transcript_full.jsonl']) {
+        const candidate = join(root, sid, '.system_generated', 'logs', name)
+        try {
+          const info = await stat(candidate)
+          if (!info.isFile()) continue
+          seen.add(sid)
+          out.push({ sessionId: sid, file: candidate, mtime: info.mtimeMs })
+          break
+        } catch {
+          /* next candidate */
+        }
+      }
+    }
+  }
+  return out
 }
 
 function workLogCachePath(): string {
@@ -1788,7 +1824,11 @@ async function writeWorkLogScanCache(local: Record<string, WorkLogScanCacheEntry
 // 로컬 트랜스크립트 스캔 — 파일 mtime이 안 바뀐 세션은 캐시를 재사용한다.
 async function scanLocalWorkLog(days: number): Promise<SessionDayScan[]> {
   const cutoff = Date.now() - days * 86_400_000
-  const [refs, cache] = await Promise.all([listTranscripts(), readWorkLogScanCache()])
+  const [refs, agRefs, cache] = await Promise.all([
+    listTranscripts(),
+    listLocalAntigravityTranscripts(),
+    readWorkLogScanCache()
+  ])
   const nextCache: Record<string, WorkLogScanCacheEntry> = {}
   const out: SessionDayScan[] = []
   let changed = false
@@ -1797,16 +1837,86 @@ async function scanLocalWorkLog(days: number): Promise<SessionDayScan[]> {
     const cached = cache[ref.sessionId]
     if (cached && cached.mtime === ref.mtime) {
       nextCache[ref.sessionId] = cached
-      out.push({ sessionId: ref.sessionId, cwd: cached.cwd, days: cached.days, end: cached.end })
+      if (cached.days.length) {
+        out.push({
+          sessionId: ref.sessionId,
+          cwd: cached.cwd,
+          provider: cached.provider,
+          originDevice: cached.originDevice,
+          days: cached.days,
+          end: cached.end
+        })
+      }
       continue
     }
     try {
       const read = await readTail(ref.file)
       const scan = daysFromTranscriptContent(read.content)
-      const entry: WorkLogScanCacheEntry = { mtime: ref.mtime, cwd: scan.cwd, days: scan.days, end: scan.end }
+      const entry: WorkLogScanCacheEntry = {
+        mtime: ref.mtime,
+        cwd: scan.cwd,
+        provider: 'claude',
+        ...(scan.originDevice ? { originDevice: scan.originDevice } : {}),
+        days: scan.days,
+        end: scan.end
+      }
       nextCache[ref.sessionId] = entry
       changed = true
-      if (scan.days.length) out.push({ sessionId: ref.sessionId, cwd: scan.cwd, days: scan.days, end: scan.end })
+      if (scan.days.length) {
+        out.push({
+          sessionId: ref.sessionId,
+          cwd: scan.cwd,
+          provider: 'claude',
+          ...(scan.originDevice ? { originDevice: scan.originDevice } : {}),
+          days: scan.days,
+          end: scan.end
+        })
+      }
+    } catch {
+      /* 깨진 파일은 건너뛴다 */
+    }
+  }
+  for (const ref of agRefs) {
+    if (ref.mtime < cutoff) continue
+    const cacheKey = `antigravity:${ref.sessionId}`
+    const cached = cache[cacheKey]
+    if (cached && cached.mtime === ref.mtime) {
+      nextCache[cacheKey] = cached
+      if (cached.days.length) {
+        out.push({
+          sessionId: ref.sessionId,
+          cwd: cached.cwd,
+          provider: 'antigravity',
+          originDevice: cached.originDevice,
+          days: cached.days,
+          end: cached.end
+        })
+      }
+      continue
+    }
+    try {
+      const read = await readTail(ref.file)
+      const scan = daysFromAntigravityTranscriptContent(read.content)
+      const entry: WorkLogScanCacheEntry = {
+        mtime: ref.mtime,
+        cwd: scan.cwd,
+        provider: 'antigravity',
+        ...(scan.originDevice ? { originDevice: scan.originDevice } : {}),
+        days: scan.days,
+        end: scan.end
+      }
+      nextCache[cacheKey] = entry
+      changed = true
+      if (scan.days.length) {
+        out.push({
+          sessionId: ref.sessionId,
+          cwd: scan.cwd,
+          provider: 'antigravity',
+          ...(scan.originDevice ? { originDevice: scan.originDevice } : {}),
+          days: scan.days,
+          end: scan.end
+        })
+      }
     } catch {
       /* 깨진 파일은 건너뛴다 */
     }
@@ -1939,6 +2049,7 @@ def end_of(d):
 def scan(f):
     sid = os.path.basename(f)[:-6]
     cwd = None
+    origin = None
     last = None
     days = {}
     with open(f, encoding='utf-8', errors='ignore') as fh:
@@ -1975,7 +2086,9 @@ def scan(f):
                     e['lastTs'] = max(e['lastTs'], ms)
                 continue
             if d.get('type') != 'user': continue
-            t = clean(text_of(d.get('message')))
+            raw_u = text_of(d.get('message')) or ''
+            if origin is None and '앱에서 선택한 사건의 작업 범위 데이터입니다' in raw_u: origin = 'android'
+            t = clean(raw_u)
             if not t: continue
             e, ms = day_of(days, dt)
             e['count'] += 1
@@ -1988,7 +2101,95 @@ def scan(f):
         try: end = end_of(json.loads(last))
         except Exception: end = None
     if not days: return None
-    return {'sessionId': sid, 'cwd': cwd, 'days': sorted(days.values(), key=lambda x: x['date']), 'end': end}
+    res = {'sessionId': sid, 'cwd': cwd, 'provider': 'claude', 'days': sorted(days.values(), key=lambda x: x['date']), 'end': end}
+    if origin: res['originDevice'] = origin
+    return res
+def extract_ctx_cwd(raw):
+    m = re.search(r'<legal-terminal-case-context>([\\s\\S]*?)</legal-terminal-case-context>', raw, re.I)
+    if not m: return None
+    fm = re.search(r'"(?:draftsFolder|workingDirectory|workFolder|cwd)"\\s*:\\s*"((?:[^"\\\\]|\\\\.)+)"', m.group(1))
+    if not fm: return None
+    try:
+        v = json.loads('"' + fm.group(1) + '"')
+        return v.strip() if isinstance(v, str) and v.strip() else None
+    except Exception:
+        return fm.group(1) or None
+def unquote_ag(v):
+    if not isinstance(v, str): return None
+    s = v.strip()
+    if not s: return None
+    if s.startswith('"') and s.endswith('"'):
+        try:
+            p = json.loads(s)
+            if isinstance(p, str): return p.strip() or None
+        except Exception:
+            pass
+    return s
+def extract_ag_text(raw):
+    m = re.search(r'<USER_REQUEST>\\s*([\\s\\S]*?)\\s*</USER_REQUEST>', raw, re.I)
+    inner = m.group(1) if m else re.sub(r'</?USER_REQUEST>', '', re.sub(r'<USER_SETTINGS_CHANGE>[\\s\\S]*?</USER_SETTINGS_CHANGE>', '', re.sub(r'<ADDITIONAL_METADATA>[\\s\\S]*?</ADDITIONAL_METADATA>', '', raw, flags=re.I), flags=re.I), flags=re.I)
+    return clean(inner) or ('[첨부 자료]' if '[legal-terminal attachments]' in inner else None)
+def scan_ag(f, sid):
+    cwd = None
+    origin = None
+    end = None
+    days = {}
+    with open(f, encoding='utf-8', errors='ignore') as fh:
+        for line in fh:
+            if '"USER_INPUT"' not in line and '"PLANNER_RESPONSE"' not in line: continue
+            try: d = json.loads(line)
+            except Exception: continue
+            tp = d.get('type')
+            ts = d.get('created_at')
+            if isinstance(ts, (int, float)):
+                dt = datetime.datetime.fromtimestamp(ts / 1000.0).astimezone()
+            elif isinstance(ts, str):
+                dt = parse_ts(ts)
+            else:
+                dt = None
+            if dt is None: continue
+            ms = int(dt.timestamp() * 1000)
+            if tp == 'USER_INPUT' and isinstance(d.get('content'), str):
+                raw_u = d['content']
+                if origin is None and '앱에서 선택한 사건의 작업 범위 데이터입니다' in raw_u: origin = 'android'
+                if cwd is None: cwd = extract_ctx_cwd(raw_u)
+                t = extract_ag_text(raw_u)
+                if t:
+                    e, _ = day_of(days, dt)
+                    e['count'] += 1
+                    if 'firstText' not in e or ms < e.get('firstTs', ms + 1):
+                        e['firstText'] = t[:200]
+                        e['firstTs'] = ms
+                    e['lastTs'] = max(e['lastTs'], ms)
+                end = {'state': 'open', 'ts': ms}
+                continue
+            if tp == 'PLANNER_RESPONSE':
+                tcs = d.get('tool_calls') if isinstance(d.get('tool_calls'), list) else []
+                for tc in tcs:
+                    if not isinstance(tc, dict): continue
+                    nm = tc.get('name')
+                    if nm not in ('write_file', 'edit_file'): continue
+                    args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
+                    p = unquote_ag(args.get('Path') or args.get('path'))
+                    if not p or re.search(r'[\\\\/]\\.gemini[\\\\/]antigravity(?:-cli)?[\\\\/]brain[\\\\/]', p, re.I): continue
+                    kind = 'write' if nm == 'write_file' else 'edit'
+                    e, _ = day_of(days, dt)
+                    fl = e.setdefault('files', [])
+                    k = next((x for x in fl if x['path'] == p), None)
+                    if k:
+                        if kind == 'write': k['kind'] = 'write'
+                    elif len(fl) < 30: fl.append({'path': p, 'kind': kind})
+                    e['lastTs'] = max(e['lastTs'], ms)
+                if isinstance(d.get('error'), str) and d['error'].strip():
+                    end = {'state': 'error', 'ts': ms}
+                elif len(tcs) > 0:
+                    end = {'state': 'open', 'ts': ms}
+                elif isinstance(d.get('content'), str) and d['content'].strip():
+                    end = {'state': 'done', 'ts': ms}
+    if not days: return None
+    res = {'sessionId': sid, 'cwd': cwd, 'provider': 'antigravity', 'days': sorted(days.values(), key=lambda x: x['date']), 'end': end}
+    if origin: res['originDevice'] = origin
+    return res
 CACHE = os.path.expanduser('~/.cache/legal-terminal/worklog-scan-v%d.json' % VERSION)
 try:
     with open(CACHE, encoding='utf-8') as fh: cache = json.load(fh)
@@ -2012,6 +2213,31 @@ for f in glob.glob(ROOT + '/*/*.jsonl'):
         if r: out.append(r)
     except Exception:
         pass
+AG_ROOT = os.path.expanduser('~/.gemini/antigravity-cli/brain')
+if os.path.isdir(AG_ROOT):
+    for sid in os.listdir(AG_ROOT):
+        if not re.match(r'^[A-Za-z0-9._-]{1,128}$', sid): continue
+        logs_dir = os.path.join(AG_ROOT, sid, '.system_generated', 'logs')
+        f = None
+        for nm in ('transcript.jsonl', 'transcript_full.jsonl'):
+            cand = os.path.join(logs_dir, nm)
+            if os.path.isfile(cand):
+                f = cand
+                break
+        if not f: continue
+        try:
+            st = os.stat(f)
+            if st.st_mtime < CUTOFF: continue
+            c = cache.get(f)
+            if isinstance(c, dict) and c.get('m') == st.st_mtime and c.get('s') == st.st_size:
+                r = c.get('r')
+            else:
+                r = scan_ag(f, sid)
+                changed = True
+            next_cache[f] = {'m': st.st_mtime, 's': st.st_size, 'r': r}
+            if r: out.append(r)
+        except Exception:
+            pass
 if changed or len(next_cache) != len(cache):
     try:
         os.makedirs(os.path.dirname(CACHE), exist_ok=True)
@@ -2420,7 +2646,34 @@ interface LocalBoardStateFile {
   remoteLiveSnapshots: LiveSessionSnapshot[]
 }
 
+async function readLocalMobileWorkspaceLiveSnapshots(): Promise<LiveSessionSnapshot[]> {
+  const dir = join(homedir(), '.claude', 'legal-terminal-workspaces')
+  let files: string[]
+  try {
+    files = await readdir(dir)
+  } catch {
+    return []
+  }
+  const cutoff = Date.now() - REMOTE_LIVE_BUCKET_TTL_MS
+  const workspaces: unknown[] = []
+  for (const name of files) {
+    if (!name.endsWith('.json')) continue
+    const full = join(dir, name)
+    try {
+      const info = await stat(full)
+      if (!info.isFile() || info.mtimeMs < cutoff) continue
+      const text = await readFile(full, 'utf8')
+      if (!text.includes('"android"') && !text.includes('mobile-') && !text.includes('"Android"')) continue
+      workspaces.push(JSON.parse(text))
+    } catch {
+      /* ignore corrupt or racing files */
+    }
+  }
+  return extractMobileWorkspaceLiveSnapshots(workspaces)
+}
+
 async function readLocalBoardState(localDeviceId: string): Promise<LocalBoardStateFile> {
+  const mobileWorkspaceLive = await readLocalMobileWorkspaceLiveSnapshots().catch(() => [] as LiveSessionSnapshot[])
   try {
     const raw = JSON.parse(await readFile(sharedBoardStatePath(), 'utf8')) as {
       version?: number
@@ -2431,39 +2684,89 @@ async function readLocalBoardState(localDeviceId: string): Promise<LocalBoardSta
     }
     const buckets = sanitizeDeviceBuckets(raw?.liveSnapshotsByDevice)
     const ownSnapshots = buckets[localDeviceId]?.snapshots
+    const otherLive = extractOtherDeviceLiveSnapshots(raw, localDeviceId)
     return {
       version: 1,
       updatedAt: typeof raw?.updatedAt === 'number' ? raw.updatedAt : 0,
       overrides: sanitizeBoardOverrides(raw?.overrides),
       liveSnapshots: ownSnapshots ?? (Array.isArray(raw?.liveSnapshots) ? sanitizeLiveSnapshotsList(raw.liveSnapshots) : undefined),
       liveSnapshotsByDevice: Object.keys(buckets).length ? buckets : undefined,
-      remoteLiveSnapshots: extractOtherDeviceLiveSnapshots(raw, localDeviceId)
+      remoteLiveSnapshots: dedupeRemoteLiveSnapshots([otherLive, mobileWorkspaceLive])
     }
   } catch {
-    return { version: 1, updatedAt: 0, overrides: {}, remoteLiveSnapshots: [] }
+    return { version: 1, updatedAt: 0, overrides: {}, remoteLiveSnapshots: mobileWorkspaceLive }
   }
+}
+
+function remoteBoardReadCommand(): string {
+  const py = [
+    'import glob, json, os, time',
+    'now = time.time()',
+    'cutoff = now - 86400',
+    'board = None',
+    "bp = os.path.expanduser('~/.claude/legal-terminal-board-state.json')",
+    'try:',
+    "    with open(bp, encoding='utf-8') as fh: board = json.load(fh)",
+    'except Exception: board = None',
+    'mobile_ws = []',
+    "wdir = os.path.expanduser('~/.claude/legal-terminal-workspaces')",
+    'if os.path.isdir(wdir):',
+    "    for f in glob.glob(os.path.join(wdir, '*.json')):",
+    '        try:',
+    '            if os.stat(f).st_mtime < cutoff: continue',
+    "            with open(f, encoding='utf-8', errors='ignore') as fh: txt = fh.read()",
+    "            if '\"android\"' not in txt and 'mobile-' not in txt and '\"Android\"' not in txt: continue",
+    '            w = json.loads(txt)',
+    '            if isinstance(w, dict):',
+    '                mobile_ws.append({',
+    "                    'savedAt': w.get('savedAt'),",
+    "                    'workspaceDevice': w.get('workspaceDevice'),",
+    "                    'workspaceLabel': w.get('workspaceLabel'),",
+    "                    'workspaceOpen': w.get('workspaceOpen'),",
+    "                    'currentCase': w.get('currentCase'),",
+    "                    'terminals': w.get('terminals'),",
+    "                    'closedAgentTabs': w.get('closedAgentTabs')",
+    '                })',
+    '        except Exception: pass',
+    "print(json.dumps({'boardState': board, 'mobileWorkspaces': mobile_ws}, ensure_ascii=False))"
+  ].join('\n')
+  return `if command -v python3 >/dev/null 2>&1; then python3 -c ${shq(py)}; else cat "$HOME/.claude/legal-terminal-board-state.json" 2>/dev/null || true; fi`
 }
 
 async function readRemoteBoardStateOverSsh(
   profile: SshProfile,
   localDeviceId: string
 ): Promise<{ overrides: Record<string, { state: 'done' | 'review'; at: number }>; remoteLiveSnapshots: LiveSessionSnapshot[] }> {
-  const cmd = 'cat "$HOME/.claude/legal-terminal-board-state.json" 2>/dev/null || true'
-  const stdout = await execSessionSsh(profile, cmd, 12_000, 4 * 1024 * 1024)
+  const stdout = await execSessionSsh(profile, remoteBoardReadCommand(), 12_000, 6 * 1024 * 1024)
   if (!stdout || !stdout.trim()) return { overrides: {}, remoteLiveSnapshots: [] }
   try {
     const parsed = JSON.parse(stdout.trim()) as {
+      boardState?: unknown
+      mobileWorkspaces?: unknown
       overrides?: unknown
       updatedAt?: unknown
       liveSnapshots?: unknown
       liveSnapshotsByDevice?: unknown
     }
+    const isEnvelope =
+      parsed && typeof parsed === 'object' && ('boardState' in parsed || 'mobileWorkspaces' in parsed)
+    const boardState = (isEnvelope ? parsed.boardState : parsed) as
+      | {
+          overrides?: unknown
+          updatedAt?: unknown
+          liveSnapshots?: unknown
+          liveSnapshotsByDevice?: unknown
+        }
+      | null
+      | undefined
+    const opts = { profileId: profile.id, sshLabel: profile.label }
+    const fromBoard = boardState ? extractOtherDeviceLiveSnapshots(boardState, localDeviceId, opts) : []
+    const fromMobileWorkspaces = isEnvelope
+      ? extractMobileWorkspaceLiveSnapshots(parsed.mobileWorkspaces, opts)
+      : []
     return {
-      overrides: sanitizeBoardOverrides(parsed?.overrides),
-      remoteLiveSnapshots: extractOtherDeviceLiveSnapshots(parsed, localDeviceId, {
-        profileId: profile.id,
-        sshLabel: profile.label
-      })
+      overrides: sanitizeBoardOverrides(boardState?.overrides),
+      remoteLiveSnapshots: dedupeRemoteLiveSnapshots([fromBoard, fromMobileWorkspaces])
     }
   } catch {
     return { overrides: {}, remoteLiveSnapshots: [] }
@@ -2472,7 +2775,7 @@ async function readRemoteBoardStateOverSsh(
 
 function remoteBoardMergeCommand(): string {
   const py = [
-    'import json, os, sys, time',
+    'import glob, json, os, sys, time',
     "incoming = json.loads(sys.stdin.read() or '{}')",
     "path = os.path.expanduser('~/.claude/legal-terminal-board-state.json')",
     'os.makedirs(os.path.dirname(path), exist_ok=True)',
@@ -2488,6 +2791,7 @@ function remoteBoardMergeCommand(): string {
     '        except OSError: pass',
     '        time.sleep(0.05)',
     'if not locked: sys.exit(1)',
+    'out_payload = None',
     'try:',
     "    cur = {'version': 1, 'updatedAt': 0, 'overrides': {}}",
     '    try:',
@@ -2543,10 +2847,33 @@ function remoteBoardMergeCommand(): string {
     "    tmp = path + '.' + str(os.getpid()) + '.tmp'",
     "    with open(tmp, 'w', encoding='utf-8') as fh: json.dump(cur, fh, ensure_ascii=False)",
     '    os.replace(tmp, path)',
-    "    print(json.dumps({'overrides': top, 'updatedAt': now_ms, 'liveSnapshotsByDevice': sorted_buckets}, ensure_ascii=False))",
+    "    out_payload = {'overrides': top, 'updatedAt': now_ms, 'liveSnapshotsByDevice': sorted_buckets}",
     'finally:',
     '    try: os.rmdir(lock)',
-    '    except OSError: pass'
+    '    except OSError: pass',
+    'mobile_ws = []',
+    'cutoff = time.time() - 86400',
+    "wdir = os.path.expanduser('~/.claude/legal-terminal-workspaces')",
+    'if os.path.isdir(wdir):',
+    "    for f in glob.glob(os.path.join(wdir, '*.json')):",
+    '        try:',
+    '            if os.stat(f).st_mtime < cutoff: continue',
+    "            with open(f, encoding='utf-8', errors='ignore') as fh: txt = fh.read()",
+    "            if '\"android\"' not in txt and 'mobile-' not in txt and '\"Android\"' not in txt: continue",
+    '            w = json.loads(txt)',
+    '            if isinstance(w, dict):',
+    '                mobile_ws.append({',
+    "                    'savedAt': w.get('savedAt'),",
+    "                    'workspaceDevice': w.get('workspaceDevice'),",
+    "                    'workspaceLabel': w.get('workspaceLabel'),",
+    "                    'workspaceOpen': w.get('workspaceOpen'),",
+    "                    'currentCase': w.get('currentCase'),",
+    "                    'terminals': w.get('terminals'),",
+    "                    'closedAgentTabs': w.get('closedAgentTabs')",
+    '                })',
+    '        except Exception: pass',
+    "out_payload['mobileWorkspaces'] = mobile_ws",
+    'print(json.dumps(out_payload, ensure_ascii=False))'
   ].join('\n')
   return [
     'mkdir -p "$HOME/.claude" 2>/dev/null',
@@ -2567,7 +2894,7 @@ function pushRemoteBoardStateOverSsh(
     const child = execFile(
       sshBin,
       [...buildSshArgs(profile, { usage: 'oneshot' }), remoteBoardMergeCommand()],
-      { timeout: 15_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      { timeout: 15_000, windowsHide: true, maxBuffer: 6 * 1024 * 1024 },
       (err, stdout) => {
         if (err || !stdout.trim()) {
           resolve({ overrides: {}, remoteLiveSnapshots: [] })
@@ -2578,13 +2905,14 @@ function pushRemoteBoardStateOverSsh(
             overrides?: unknown
             updatedAt?: unknown
             liveSnapshotsByDevice?: unknown
+            mobileWorkspaces?: unknown
           }
+          const opts = { profileId: profile.id, sshLabel: profile.label }
+          const fromBoard = extractOtherDeviceLiveSnapshots(parsed, payload.deviceId, opts)
+          const fromMobileWorkspaces = extractMobileWorkspaceLiveSnapshots(parsed.mobileWorkspaces, opts)
           resolve({
             overrides: sanitizeBoardOverrides(parsed?.overrides),
-            remoteLiveSnapshots: extractOtherDeviceLiveSnapshots(parsed, payload.deviceId, {
-              profileId: profile.id,
-              sshLabel: profile.label
-            })
+            remoteLiveSnapshots: dedupeRemoteLiveSnapshots([fromBoard, fromMobileWorkspaces])
           })
         } catch {
           resolve({ overrides: {}, remoteLiveSnapshots: [] })

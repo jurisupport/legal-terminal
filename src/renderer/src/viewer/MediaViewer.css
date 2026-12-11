@@ -4,6 +4,7 @@
 .media-viewer label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
 .media-viewer button, .media-viewer select, .media-viewer input[type='number'] { min-height: 30px; border: 1px solid var(--border); border-radius: 4px; padding: 4px 8px; color: var(--fg); background: var(--bg-alt); font: inherit; font-size: 12px; }
 .media-viewer button { cursor: pointer; }
+.media-viewer .media-viewer-download { display: inline-flex; align-items: center; gap: 5px; }
 .media-viewer button:disabled, .media-viewer input:disabled { opacity: .5; cursor: default; }
 .media-viewer button:focus-visible, .media-viewer select:focus-visible, .media-viewer input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .media-viewer select { max-width: 260px; }

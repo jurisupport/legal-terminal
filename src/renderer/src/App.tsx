@@ -56,6 +56,7 @@ import {
 import FileTree, { LT_PATH, sortEntries, type PendingCreateRequest, type SortMode } from './filetree/FileTree'
 import PdfViewer, { type PdfViewStatus } from './viewer/PdfViewer'
 import RecordViewer from './viewer/RecordViewer'
+import DocDownloadButton from './viewer/DocDownloadButton'
 import { parseRecordFiles, type ParsedRecord, type OutlineItem } from './viewer/recordOutline'
 import {
   IconExplorer,
@@ -3625,13 +3626,14 @@ export default function App(): JSX.Element {
     fallbackCase?: OpenedCase,
     forceNew = false,
     originDevice?: TermTab['originDevice'],
-    timestamps?: SidebarActivityTimestamps
+    timestamps?: SidebarActivityTimestamps,
+    provider?: AgentProvider
   ): void => {
     const caseSource = source ? currentCaseFromTerm(source) : fallbackCase
     const folder = caseSource ? (caseSource.ssh ? caseSource.remotePath : caseSource.drafts) : undefined
     const isCase = !!caseSource?.meta?.jsId && caseSource.meta.contextKind !== 'project'
     const open = (openCwd: string): void =>
-      openPastSessionNow(sessionId, openCwd, title, source, side, fallbackCase, forceNew, originDevice, timestamps)
+      openPastSessionNow(sessionId, openCwd, title, source, side, fallbackCase, forceNew, originDevice, timestamps, provider)
     const existing = !forceNew && termTabs.find((t) => isAgentTab(t) && t.resumeSessionId === sessionId &&
       t.profileId === caseSource?.profileId && t.jsId === caseSource?.meta?.jsId)
     if (!isCase || !folder || isHomeLikeFolder(folder) || existing ||
@@ -3708,7 +3710,8 @@ export default function App(): JSX.Element {
     fallbackCase?: OpenedCase, // 대시보드에서 방금 연 사건 — currentCase state가 아직 갱신 전일 수 있다
     forceNew = false,
     originDevice?: TermTab['originDevice'],
-    timestamps?: SidebarActivityTimestamps
+    timestamps?: SidebarActivityTimestamps,
+    provider?: AgentProvider
   ): void => {
     // 작업폴더 하위 폴더에서 시작한 대화도 그 사건의 대화로 연다.
     const matchesCwd = (c?: CurrentCase | null): boolean =>
@@ -3737,7 +3740,7 @@ export default function App(): JSX.Element {
         )
       : undefined
     if (existing) {
-      if (!existing.originDevice && originDevice) {
+      if ((originDevice === 'android' && existing.originDevice !== 'android') || (!existing.originDevice && originDevice)) {
         setTermTabs((tabs) => tabs.map((tab) => tab.id === existing.id ? { ...tab, originDevice } : tab))
       }
       selectTerm(existing.id)
@@ -3751,7 +3754,7 @@ export default function App(): JSX.Element {
       cwd,
       recordsFolder: base?.records ?? source?.recordsFolder,
       autoClaude: false,
-      agentProvider: 'claude',
+      agentProvider: provider === 'antigravity' || provider === 'codex' || provider === 'claude' ? provider : 'claude',
       createdAt: Date.now(),
       updatedAt: timestamps?.updatedAt,
       lastPromptAt: timestamps?.lastPromptAt,
@@ -8895,11 +8898,12 @@ export default function App(): JSX.Element {
     title?: string,
     profileId?: string,
     forceNew = false,
-    originDevice?: TermTab['originDevice']
+    originDevice?: TermTab['originDevice'],
+    provider?: AgentProvider
   ): Promise<void> => {
     setMode('explorer')
     if (!profileId) {
-      openPastSession(sessionId, cwd, title, undefined, undefined, undefined, forceNew, originDevice)
+      openPastSession(sessionId, cwd, title, undefined, undefined, undefined, forceNew, originDevice, undefined, provider)
       return
     }
     const profile = await findSshProfile(profileId)
@@ -8909,7 +8913,7 @@ export default function App(): JSX.Element {
     }
     const opened = openRemoteCaseContext(profile, cwd, title)
     resolveRemoteRecordsLater(opened.id, profile, cwd, opened.title)
-    openPastSession(sessionId, cwd, title, undefined, undefined, opened.source, forceNew, originDevice)
+    openPastSession(sessionId, cwd, title, undefined, undefined, opened.source, forceNew, originDevice, undefined, provider)
   }
 
   const openHearingRecordForCase = async (c: JsCase): Promise<void> => {
@@ -10786,7 +10790,11 @@ export default function App(): JSX.Element {
             onResumeSession={(item, options) => {
               if (!item.cwd || !item.sessionId) return
               setSessionBoardView(null)
-              void resumePathSession(item.sessionId, item.cwd, item.title, item.profileId, options?.newTab, item.originDevice)
+              const provider =
+                item.provider === 'antigravity' || item.provider === 'codex' || item.provider === 'claude'
+                  ? item.provider
+                  : undefined
+              void resumePathSession(item.sessionId, item.cwd, item.title, item.profileId, options?.newTab, item.originDevice, provider)
             }}
             onOpenFile={(path, profileId) => {
               const target = profileId ? remoteUri(profileId, path) : path
@@ -13652,11 +13660,27 @@ function codeTokenRanges(text: string, language?: CodeLanguage): CodeTokenRange[
 }
 
 /** 텍스트 문서 표시 — 자동 줄바꿈 기본 ON(토글) */
+function DocFallbackWithDownload({ path, message }: { path: string; message: string }): JSX.Element {
+  return (
+    <div className="text-doc">
+      <div className="text-toolbar">
+        <DocDownloadButton path={path} label="다운로드" />
+      </div>
+      <div className="empty">
+        <p className="muted">{message}</p>
+        <DocDownloadButton path={path} className="empty-action" label="내 컴퓨터에 다운로드" />
+      </div>
+    </div>
+  )
+}
+
 function TextDoc({
   text,
   note,
   language,
   actions,
+  downloadPath,
+  downloadTitle,
   scrollKey,
   initialScroll,
   onScrollPosition
@@ -13665,6 +13689,8 @@ function TextDoc({
   note?: string
   language?: CodeLanguage
   actions?: ReactNode
+  downloadPath?: string
+  downloadTitle?: string
   scrollKey?: string
   initialScroll?: DocScrollPosition
   onScrollPosition?: (position: DocScrollPosition) => void
@@ -13795,6 +13821,12 @@ function TextDoc({
             {actions}
           </>
         )}
+        {downloadPath && (
+          <>
+            <span className="tb-divider" />
+            <DocDownloadButton path={downloadPath} title={downloadTitle} />
+          </>
+        )}
       </div>
       {findOpen && (
         <FindBar
@@ -13866,18 +13898,14 @@ function FileView({
   }, [path, remoteVersion])
 
   if (state.loading) return <div className="welcome"><p className="muted">불러오는 중…</p></div>
-  if (state.err) return <div className="welcome"><p className="muted">열기 실패: {state.err}</p></div>
-  if (state.binary)
-    return (
-      <div className="welcome">
-        <p className="muted">텍스트로 미리볼 수 없는 형식입니다.</p>
-      </div>
-    )
+  if (state.err) return <DocFallbackWithDownload path={path} message={`열기 실패: ${state.err}`} />
+  if (state.binary) return <DocFallbackWithDownload path={path} message="텍스트로 미리볼 수 없는 형식입니다." />
   return (
     <TextDoc
       text={state.text}
       note={state.truncated ? '… (이하 생략, 2MB 초과)' : undefined}
       language={codeLanguageForPath(path)}
+      downloadPath={path}
       scrollKey={scrollKey}
       initialScroll={initialScroll}
       onScrollPosition={onScrollPosition}
@@ -14039,13 +14067,14 @@ function HtmlView({ path, onAsk, onInline, inlineOpen, scrollKey = path, initial
   const preview = useMemo(() => boardPreview ? offlineBoardHtml(state.text) : htmlWithLocalBase(state.text, path), [boardPreview, state.text, path])
 
   if (state.loading) return <div className="welcome"><p className="muted">불러오는 중…</p></div>
-  if (state.err) return <div className="welcome"><p className="muted">열기 실패: {state.err}</p></div>
+  if (state.err) return <DocFallbackWithDownload path={path} message={`열기 실패: ${state.err}`} />
   if (mode === 'code') {
     return (
       <TextDoc
         text={state.text}
         note={state.truncated ? '… (이하 생략, 2MB 초과)' : undefined}
         language="html"
+        downloadPath={path}
         actions={
           <button className="tb-btn" title="HTML 렌더링 보기" onClick={() => setMode('render')}>
             렌더
@@ -14065,14 +14094,18 @@ function HtmlView({ path, onAsk, onInline, inlineOpen, scrollKey = path, initial
           코드
         </button>
         <span className="tb-divider" />
+        <DocDownloadButton path={path} />
         {!boardPreview && !path.startsWith('ssh://') && (
-          <button
-            className="tb-btn"
-            title="스크립트와 복사 기능을 사용하려면 기본 브라우저로 열기"
-            onClick={() => void window.lt.app.openHtml(path)}
-          >
-            브라우저로 열기
-          </button>
+          <>
+            <span className="tb-divider" />
+            <button
+              className="tb-btn"
+              title="스크립트와 복사 기능을 사용하려면 기본 브라우저로 열기"
+              onClick={() => void window.lt.app.openHtml(path)}
+            >
+              브라우저로 열기
+            </button>
+          </>
         )}
         <span className="muted small">{boardPreview ? '오프라인 미리보기' : '스크립트는 미리보기에서 실행되지 않습니다.'}</span>
         {boardPreview && state.truncated && <span className="muted small">앞부분 2MB를 표시합니다. 전체 원본은 카드에서 다운로드할 수 있습니다.</span>}
@@ -14149,13 +14182,15 @@ function HwpView({
   }
 
   if (state.loading) return <div className="welcome"><p className="muted">HWP/HWPX Markdown 추출 중…</p></div>
-  if (state.err) return <div className="welcome"><p className="muted">{state.err}</p></div>
+  if (state.err) return <DocFallbackWithDownload path={path} message={state.err} />
   return (
     <TextDoc
       text={state.markdown}
       scrollKey={scrollKey}
       initialScroll={initialScroll}
       onScrollPosition={onScrollPosition}
+      downloadPath={path}
+      downloadTitle="원본 파일을 내 컴퓨터에 저장"
       actions={
         <button
           className="tb-btn"
@@ -14204,10 +14239,11 @@ function DocxView({
     }
   }, [path, remoteVersion])
   if (state.loading) return <div className="welcome"><p className="muted">DOCX 텍스트 추출 중…</p></div>
-  if (state.err) return <div className="welcome"><p className="muted">{state.err}</p></div>
+  if (state.err) return <DocFallbackWithDownload path={path} message={state.err} />
   return (
     <TextDoc
       text={state.text}
+      downloadPath={path}
       scrollKey={scrollKey}
       initialScroll={initialScroll}
       onScrollPosition={onScrollPosition}
@@ -14302,7 +14338,7 @@ function CsvView({
   }, [path, remoteVersion])
 
   if (state.loading) return <div className="welcome"><p className="muted">불러오는 중…</p></div>
-  if (state.err) return <div className="welcome"><p className="muted">열기 실패: {state.err}</p></div>
+  if (state.err) return <DocFallbackWithDownload path={path} message={`열기 실패: ${state.err}`} />
 
   const [header, ...body] = state.rows
   return (
@@ -14314,6 +14350,8 @@ function CsvView({
         <button className={`tb-btn ${mode === 'color' ? 'on' : ''}`} onClick={() => setMode('color')}>
           색상
         </button>
+        <span className="tb-divider" />
+        <DocDownloadButton path={path} />
         <span className="tb-sep-text">{state.rows.length}행</span>
       </div>
       <div className="csv-wrap" ref={scrollRef} onScroll={onScroll}>
@@ -14484,7 +14522,7 @@ function ImageViewer({
         : { width: `${scale * 100}%`, height: 'auto' }
 
   if (warping) return <DocWarpEditor path={path} onClose={() => setWarping(false)} onOpenFile={onOpenFile} />
-  if (err) return <div className="welcome"><p className="muted">이미지 열기 실패: {err}</p></div>
+  if (err) return <DocFallbackWithDownload path={path} message={`이미지 열기 실패: ${err}`} />
   return (
     <div className="image-doc">
       <div className="pdf-toolbar">
@@ -14520,6 +14558,8 @@ function ImageViewer({
             문서 펴기
           </button>
         )}
+        <span className="tb-divider" />
+        <DocDownloadButton path={path} />
       </div>
       <div
         className={`image-wrap ${mode === 'fit_page' ? 'center' : ''} ${mode === 'custom' ? 'pannable' : ''}`}

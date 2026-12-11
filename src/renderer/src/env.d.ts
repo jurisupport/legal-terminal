@@ -450,6 +450,7 @@ export interface CaseActivity {
 
 export interface WorkLogItem {
   originDevice?: 'android' | 'desktop'
+  provider?: AgentProvider
   sessionId: string
   cwd?: string
   profileId?: string

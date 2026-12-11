@@ -6915,7 +6915,14 @@ button.agent-attachment-chip {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
   flex-shrink: 0;
+}
+.doc-download-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
 }
 .tb-btn:hover:not(:disabled) {
   background: var(--surface-hover);

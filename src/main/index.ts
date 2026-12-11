@@ -2874,7 +2874,8 @@ ipcMain.handle('fs:copyInto', async (_e, p: { destDir: string; srcPaths: string[
 })
 
 ipcMain.handle('fs:download', async (event, input: string | string[]) => {
-  if (!mainWindow) return { ok: false, error: '메인 창을 찾을 수 없습니다.' }
+  const parentWindow = BrowserWindow.fromWebContents(event.sender) ?? mainWindow
+  if (!parentWindow || parentWindow.isDestroyed()) return { ok: false, error: '창을 찾을 수 없습니다.' }
   const sources = [
     ...new Set(
       (Array.isArray(input) ? input : [input]).filter(
@@ -2895,7 +2896,7 @@ ipcMain.handle('fs:download', async (event, input: string | string[]) => {
     }
     try {
       const defaultDownloadDir = await getDownloadDefaultDir()
-      const result = await dialog.showOpenDialog(mainWindow, {
+      const result = await dialog.showOpenDialog(parentWindow, {
         title: '선택한 항목 다운로드 위치',
         defaultPath: defaultDownloadDir,
         properties: ['openDirectory', 'createDirectory']
@@ -2932,7 +2933,7 @@ ipcMain.handle('fs:download', async (event, input: string | string[]) => {
     try {
       const st = await stat(source)
       if (st.isDirectory()) return { ok: false, error: '로컬 폴더는 사본 저장을 지원하지 않습니다.' }
-      const r = await dialog.showSaveDialog(mainWindow, {
+      const r = await dialog.showSaveDialog(parentWindow, {
         title: '내 컴퓨터에 저장',
         defaultPath: join(await getDownloadDefaultDir(), basename(source))
       })
@@ -2952,7 +2953,7 @@ ipcMain.handle('fs:download', async (event, input: string | string[]) => {
     progressBase = { id: createDownloadId(), source, name, isDir: st.isDir }
     const defaultDownloadDir = await getDownloadDefaultDir()
     if (st.isDir) {
-      const r = await dialog.showOpenDialog(mainWindow, {
+      const r = await dialog.showOpenDialog(parentWindow, {
         title: '원격 폴더 다운로드 위치',
         defaultPath: defaultDownloadDir,
         properties: ['openDirectory', 'createDirectory']
@@ -2973,7 +2974,7 @@ ipcMain.handle('fs:download', async (event, input: string | string[]) => {
       })
       return { ok: true, path, count }
     }
-    const r = await dialog.showSaveDialog(mainWindow, {
+    const r = await dialog.showSaveDialog(parentWindow, {
       title: '원격 파일 다운로드',
       defaultPath: join(defaultDownloadDir, name)
     })

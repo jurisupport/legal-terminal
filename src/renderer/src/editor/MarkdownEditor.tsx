@@ -30,6 +30,7 @@ import {
   IconSearch
 } from '../icons/Icons'
 import { writeMarkdownDataTransfer } from '../markdownClipboard'
+import DocDownloadButton from '../viewer/DocDownloadButton'
 import type { DocumentDraftHistoryEntry } from '../env'
 
 const DEFAULT_MD_FONT = "'D2Coding', 'Cascadia Mono', Consolas, monospace"
@@ -1594,6 +1595,12 @@ export default function MarkdownEditor({
         >
           <IconSaveAs size={14} />
         </button>
+        {path && (
+          <DocDownloadButton
+            path={path}
+            title={saved ? '이 파일을 내 컴퓨터에 저장' : '저장된 파일을 내 컴퓨터에 저장'}
+          />
+        )}
         {!plainText && (
           <>
             <span className="tb-divider" />

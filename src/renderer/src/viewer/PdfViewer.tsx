@@ -3,13 +3,12 @@ import * as pdfjs from 'pdfjs-dist'
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist'
 import PdfJsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?worker&inline'
 import { parseRecordOutline, type ParsedRecord } from './recordOutline'
-import { appToast } from '../ui/AppFeedback'
+import DocDownloadButton from './DocDownloadButton'
 import {
   IconChevronLeft,
   IconChevronRight,
   IconClaude,
   IconCrop,
-  IconDownload,
   IconFitPage,
   IconFitWidth,
   IconHand,
@@ -840,22 +839,12 @@ export default function PdfViewer({
 
         <span className="tb-divider" />
 
-        <button
-          className="tb-btn"
+        <DocDownloadButton
+          path={path}
           title="이 서류를 내 컴퓨터에 저장"
-          aria-label="이 서류를 내 컴퓨터에 저장"
-          onClick={() => {
-            void window.lt.fs
-              .download(path)
-              .then((r) => {
-                if (!r.canceled && !r.ok) appToast('다운로드 실패: ' + (r.error ?? '알 수 없는 오류'), 'error')
-                else if (!r.canceled && r.ok) appToast('서류를 저장했습니다.', 'success')
-              })
-              .catch((e) => appToast('다운로드 실패: ' + String(e), 'error'))
-          }}
-        >
-          <IconDownload size={14} />
-        </button>
+          ariaLabel="이 서류를 내 컴퓨터에 저장"
+          successMessage="서류를 저장했습니다."
+        />
 
         {onAskDoc && (
           <>

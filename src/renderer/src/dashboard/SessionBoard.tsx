@@ -1284,6 +1284,7 @@ export default function SessionBoard({
                   profileId: entry.profileId,
                   sshLabel: entry.sshLabel,
                   originDevice: entry.originDevice,
+                  provider: entry.provider,
                   isGeneralChat: false,
                   statusBadge: '',
                   statusTone: 'done',

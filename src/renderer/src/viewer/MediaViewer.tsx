@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { formatMediaTime, type MediaAskRequest, type MediaChange, type MediaSelection, type MediaSnapshot, type MediaVersion, type MediaViewState } from '../../../shared/media'
+import DocDownloadButton from './DocDownloadButton'
 import './MediaViewer.css'
 
 type Props = {
@@ -300,6 +301,12 @@ export default function MediaViewer({ path, active: visible = true, projectDir, 
           {versions.map((item) => <option key={versionKey(item)} value={versionKey(item)}>{new Date(item.createdAt).toLocaleString()} · {item.versionId.slice(0, 8)}</option>)}
         </select></label>
         <button type="button" disabled={loading || asking} onClick={() => { void load(snapshot?.sourcePath ?? path, { force: true }) }}>원본 다시 읽기</button>
+        <DocDownloadButton
+          path={snapshot?.sourcePath ?? path}
+          className="media-viewer-download"
+          label="다운로드"
+          disabled={asking}
+        />
         {onRemotionPreview && <button type="button" onClick={onRemotionPreview}>Remotion 미리보기</button>}
       </div>
       {loading && <div className="media-viewer-status" role="status">

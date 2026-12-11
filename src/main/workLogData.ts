@@ -39,9 +39,13 @@ export interface SessionEnd {
   ts: number
 }
 
+export type WorkLogProvider = 'claude' | 'codex' | 'antigravity'
+
 export interface SessionDayScan {
   sessionId: string
   cwd?: string
+  provider?: WorkLogProvider
+  originDevice?: 'android' | 'desktop'
   days: DayActivity[]
   end?: SessionEnd
 }
@@ -117,6 +121,7 @@ export interface WorkLogBoard {
 
 export interface WorkLogItem {
   originDevice?: 'android' | 'desktop'
+  provider?: WorkLogProvider
   sessionId: string
   cwd?: string
   profileId?: string
@@ -282,10 +287,62 @@ export function sessionEndFromEntry(d: Record<string, unknown>): SessionEnd | un
   return { state: toolUse ? 'open' : 'done', ts }
 }
 
+const ANDROID_CONTEXT_MARKER = '앱에서 선택한 사건의 작업 범위 데이터입니다'
+
+function extractCwdFromCaseContext(raw: string): string | undefined {
+  const m = /<legal-terminal-case-context>([\s\S]*?)<\/legal-terminal-case-context>/i.exec(raw)
+  if (!m) return undefined
+  const block = m[1]
+  const field = /"(?:draftsFolder|workingDirectory|workFolder|cwd)"\s*:\s*"((?:[^"\\]|\\.)+)"/.exec(block)
+  if (!field) return undefined
+  try {
+    const parsed = JSON.parse(`"${field[1]}"`)
+    return typeof parsed === 'string' && parsed.trim() ? parsed.trim() : undefined
+  } catch {
+    return field[1] || undefined
+  }
+}
+
+function unquoteAntigravityArg(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (typeof parsed === 'string') return parsed.trim() || undefined
+    } catch {
+      /* keep raw */
+    }
+  }
+  return trimmed
+}
+
+function isInternalAntigravityBrainPath(filePath: string): boolean {
+  return /[\\/]\.gemini[\\/]antigravity(?:-cli)?[\\/]brain[\\/]/i.test(filePath)
+}
+
+function extractAntigravityInstruction(raw: string): string | undefined {
+  const requestMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(raw)
+  const inner = requestMatch
+    ? requestMatch[1]
+    : raw
+        .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
+        .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
+        .replace(/<\/?USER_REQUEST>/gi, '')
+  return cleanUserInstruction(inner) ?? (inner.includes('[legal-terminal attachments]') ? '[첨부 자료]' : undefined)
+}
+
 // 트랜스크립트 원문 → 날짜별 지시 집계. 서브에이전트(isSidechain)·메타 메시지는 제외.
 // 파일 쓰기·수정 도구 호출과 마지막 상태도 함께 모은다.
-export function daysFromTranscriptContent(content: string): { cwd?: string; days: DayActivity[]; end?: SessionEnd } {
+export function daysFromTranscriptContent(content: string): {
+  cwd?: string
+  originDevice?: 'android' | 'desktop'
+  days: DayActivity[]
+  end?: SessionEnd
+} {
   let cwd: string | undefined
+  let originDevice: 'android' | 'desktop' | undefined
   let lastLine: string | undefined
   const days = new Map<string, DayActivity>()
   const dayOf = (ts: number): DayActivity => {
@@ -331,7 +388,9 @@ export function daysFromTranscriptContent(content: string): { cwd?: string; days
       continue
     }
     if (d.type !== 'user') continue
-    const text = cleanUserInstruction(entryUserText(d) ?? '')
+    const rawUserText = entryUserText(d) ?? ''
+    if (!originDevice && rawUserText.includes(ANDROID_CONTEXT_MARKER)) originDevice = 'android'
+    const text = cleanUserInstruction(rawUserText)
     if (!text) continue
     const day = dayOf(ts)
     day.count += 1
@@ -350,7 +409,97 @@ export function daysFromTranscriptContent(content: string): { cwd?: string; days
     }
   }
   // 지시가 없는 날(파일만 바뀐 날)은 일지에 남기되 첫 지시 시각은 비운다.
-  return { cwd, days: [...days.values()].sort((a, b) => (a.date < b.date ? -1 : 1)), end }
+  return {
+    cwd,
+    ...(originDevice ? { originDevice } : {}),
+    days: [...days.values()].sort((a, b) => (a.date < b.date ? -1 : 1)),
+    end
+  }
+}
+
+// Antigravity CLI transcript.jsonl → 날짜별 지시·파일·마지막 상태 집계.
+export function daysFromAntigravityTranscriptContent(content: string): {
+  cwd?: string
+  originDevice?: 'android' | 'desktop'
+  days: DayActivity[]
+  end?: SessionEnd
+} {
+  let cwd: string | undefined
+  let originDevice: 'android' | 'desktop' | undefined
+  let end: SessionEnd | undefined
+  const days = new Map<string, DayActivity>()
+  const dayOf = (ts: number): DayActivity => {
+    const key = dateKeyLocal(ts)
+    let day = days.get(key)
+    if (!day) {
+      day = { date: key, count: 0, lastTs: ts }
+      days.set(key, day)
+    }
+    return day
+  }
+  for (const line of content.split('\n')) {
+    if (!line.includes('{')) continue
+    if (!line.includes('"USER_INPUT"') && !line.includes('"PLANNER_RESPONSE"')) continue
+    let d: Record<string, unknown>
+    try {
+      d = JSON.parse(line)
+    } catch {
+      continue
+    }
+    const type = typeof d.type === 'string' ? d.type : ''
+    const ts =
+      typeof d.created_at === 'number'
+        ? d.created_at
+        : typeof d.created_at === 'string'
+          ? Date.parse(d.created_at)
+          : NaN
+    if (!Number.isFinite(ts)) continue
+
+    if (type === 'USER_INPUT' && typeof d.content === 'string') {
+      if (!originDevice && d.content.includes(ANDROID_CONTEXT_MARKER)) originDevice = 'android'
+      if (!cwd) cwd = extractCwdFromCaseContext(d.content)
+      const text = extractAntigravityInstruction(d.content)
+      if (text) {
+        const day = dayOf(ts)
+        day.count += 1
+        if (day.firstText === undefined || (day.firstTs !== undefined && ts < day.firstTs)) {
+          day.firstText = text.slice(0, 200)
+          day.firstTs = ts
+        }
+        day.lastTs = Math.max(day.lastTs, ts)
+      }
+      end = { state: 'open', ts }
+      continue
+    }
+
+    if (type === 'PLANNER_RESPONSE') {
+      const toolCalls = Array.isArray(d.tool_calls) ? d.tool_calls : []
+      for (const rawCall of toolCalls) {
+        if (!rawCall || typeof rawCall !== 'object') continue
+        const call = rawCall as { name?: unknown; args?: Record<string, unknown> }
+        const name = typeof call.name === 'string' ? call.name : ''
+        if (name !== 'write_file' && name !== 'edit_file') continue
+        const targetPath = unquoteAntigravityArg(call.args?.Path ?? call.args?.path)
+        if (!targetPath || isInternalAntigravityBrainPath(targetPath)) continue
+        const day = dayOf(ts)
+        addFile(day, { path: targetPath, kind: name === 'write_file' ? 'write' : 'edit' })
+        day.lastTs = Math.max(day.lastTs, ts)
+      }
+      if (typeof d.error === 'string' && d.error.trim()) {
+        end = { state: 'error', ts }
+      } else if (toolCalls.length > 0) {
+        end = { state: 'open', ts }
+      } else if (typeof d.content === 'string' && d.content.trim()) {
+        end = { state: 'done', ts }
+      }
+    }
+  }
+  return {
+    cwd,
+    ...(originDevice ? { originDevice } : {}),
+    days: [...days.values()].sort((a, b) => (a.date < b.date ? -1 : 1)),
+    end
+  }
 }
 
 // 트랜스크립트에서 마지막 실제 사용자 프롬프트 시각(ms)을 찾는다.
@@ -380,7 +529,11 @@ export function lastPromptAtFromTranscript(content: string): number | undefined 
   return latest || undefined
 }
 
-type IndexedMeta = CaseActivityMetaLike & SessionDepartment & { sourceKey?: string; costByDay?: Record<string, number> }
+type IndexedMeta = CaseActivityMetaLike & SessionDepartment & {
+  sourceKey?: string
+  provider?: WorkLogProvider
+  costByDay?: Record<string, number>
+}
 
 function metaTitle(meta?: IndexedMeta): string | undefined {
   if (!meta) return undefined
@@ -485,8 +638,16 @@ export function mergeWorkLog(
       const lastDate = s.days[s.days.length - 1]?.date
       const card = cardBySession.get(s.sessionId)
       for (const day of inWindow) {
+        const originDevice: 'android' | 'desktop' | undefined =
+          meta?.originDevice === 'android' || s.originDevice === 'android'
+            ? 'android'
+            : meta?.originDevice === 'desktop' || s.originDevice === 'desktop'
+              ? 'desktop'
+              : undefined
+        const provider = s.provider ?? meta?.provider
         const base = {
-          originDevice: meta?.originDevice === 'android' || meta?.originDevice === 'desktop' ? meta.originDevice : undefined,
+          originDevice,
+          ...(provider ? { provider } : {}),
           cwd: s.cwd ?? meta?.cwd,
           profileId: scan.profileId,
           sshLabel: scan.sshLabel,
@@ -598,6 +759,7 @@ export function mergeWorkLog(
     push(date, {
       sessionId: meta.sessionId,
       originDevice: meta.originDevice === 'android' || meta.originDevice === 'desktop' ? meta.originDevice : undefined,
+      ...(meta.provider ? { provider: meta.provider } : {}),
       cwd: meta.cwd,
       profileId: meta.profileId,
       sshLabel: meta.sshLabel,
