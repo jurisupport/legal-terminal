@@ -39,7 +39,7 @@ const fixture = (createPromise = Promise.resolve({ ok: true }), provider = 'clau
   const ctx = {
     id: 'agent-1', provider, isAntigravity: provider === 'antigravity', cwd: '/case', title: '사건', settingsLoaded: true,
     mode: 'ask', resumeSessionId: undefined, defaultModel: 'model-1', ssh: undefined,
-    caseContext: '사건 맥락', workspaceContext: { kind: 'case', cwd: '/case', caseId: 'case-1' }, forkFromSessionId: undefined,
+    caseContext: '사건 맥락', workspaceContext: { kind: 'case', cwd: '/case', caseId: 'case-1' }, compareMode: undefined, forkFromSessionId: undefined,
     input: '오른쪽에 작성 중인 초안', attachments: [{ kind: 'file', path: '/draft.md' }], quotedMessage: { text: '보류한 인용' },
     setInput: unchanged, setAttachments: unchanged, setQuotedMessage: unchanged, resetPromptHistoryCursor: unchanged,
     focusPrompt: unchanged, scrollTimelineToBottom: unchanged, onStatus: unchanged,

@@ -1,6 +1,12 @@
 import type { AgentWorkspaceContext } from '../../shared/agentWorkspaceContext.ts'
 import { buildAgentWorkspaceContext } from '../../shared/agentWorkspaceContext.ts'
 import { compareTodos, type TaskRecurrence } from '../../shared/todoSummary.ts'
+export {
+  buildCompareModePromptContext,
+  compareVersionPath,
+  compareVersionSuffix,
+  shouldRedirectCompareWritePath
+} from '../../shared/compareMode.ts'
 
 export function prependAgentContext(context: string | undefined, prompt: string): string {
   const scoped = context?.trim()

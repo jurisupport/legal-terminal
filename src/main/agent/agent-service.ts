@@ -51,14 +51,15 @@ import type {
   AgentWorktreeForkInput,
   AgentWorktreeForkResult
 } from './agent-types'
-import { currentAgentContext, prependAgentContext } from './agentPrompt'
-import type { AgentWorkspaceContext } from '../../shared/agentWorkspaceContext'
 import {
   buildCompareModePromptContext,
   compareVersionPath,
   compareVersionSuffix,
+  currentAgentContext,
+  prependAgentContext,
   shouldRedirectCompareWritePath
-} from '../../shared/compareMode'
+} from './agentPrompt'
+import type { AgentWorkspaceContext } from '../../shared/agentWorkspaceContext'
 import { isHomeLikeFolder } from '../../shared/caseWorkFolder'
 import { listTodos, getAgentMcpConnection, agentMcpAccountEpoch, onAgentMcpAccountChange } from '../jurisupport'
 import { MANAGED_MCP, MANAGED_MCP_ENV, managedToolName, managedToolDecision, managedMcpApproval, managedDisallowedTools, claudeManagedServers, codexManagedConfig, redactManagedSecrets, type ManagedMcpConnection } from './agentMcp'

@@ -173,7 +173,8 @@ for (const [ssh, clockOffset, failHistory, cancelHistory] of [
     input: '반복 질문', attachments: [], slashCommandName: () => undefined, sendBlockedReason: '',
     expandSlashInput: (text) => ({ text }), allSlashCommands: [], scrollTimelineToBottom: () => {}, focusPrompt: () => {},
     mode: 'default', setInput: () => {}, setAttachments: () => {}, setMentionState: () => {}, setError: () => {},
-    queuesNewInput: false, pendingHandoff: null, quotedMessage: null, onPrepareAttachment: undefined
+    queuesNewInput: false, pendingHandoff: null, quotedMessage: null, onPrepareAttachment: undefined,
+    compareMode: undefined, compareSendActive: false, onCompareSend: undefined
   }
   compile(effect('window.lt.agent.onEvent'), context)
   compile(effect('const historyKey ='), context)
