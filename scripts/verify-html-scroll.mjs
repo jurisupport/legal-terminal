@@ -26,6 +26,7 @@ const isRemotePath = path => path?.startsWith('ssh://')
 const fileNameFromPath = path => path.split('/').pop()
 const SelectionAsk = () => null
 const SelectionMenu = () => null
+const DocDownloadButton = () => null
 const TextDoc = ({ actions, text }) => <div className="html-source">{actions}<pre>{text}</pre></div>
 ${declarations}
 const root = createRoot(document.getElementById('root'))

@@ -57,9 +57,13 @@ async function electronCheck({ root, temp, output }) {
   const checks = []
   try {
     await wait("!!document.querySelector('.case-sidebar-trigger')", 'App ready')
-    win.unmaximize()
     win.setMinimumSize(0, 0)
-    win.setContentSize(1024, 658)
+    for (let i = 0; i < 40; i++) {
+      if (win.isMaximized()) win.unmaximize()
+      win.setContentSize(1024, 658)
+      if (await run('return innerWidth<=1024 && innerHeight<=658').catch(() => false)) break
+      await pause(100)
+    }
     await wait('innerWidth<=1024 && innerHeight<=658', 'Compact display size applied')
     await run(`window.testButton = label => [...document.querySelectorAll('.media-viewer button')].find(item=>item.textContent.trim()===label && item.checkVisibility({checkVisibilityCSS:true})); window.testMedia = () => [...document.querySelectorAll('.media-viewer video,.media-viewer audio')].find(item=>item.checkVisibility({checkVisibilityCSS:true}));`)
     win.webContents.send('tabs:receive', { kind: 'terminal', tab: { id: 'media-fixture-agent', kind: 'agent', agentProvider: 'claude', title: '미디어 검토', cwd: path.dirname(sample), side: 'right', createdAt: Date.now() } })
