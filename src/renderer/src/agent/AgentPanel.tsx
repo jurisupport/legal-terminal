@@ -4334,6 +4334,18 @@ export default function AgentPanel({
           </span>
         </div>
         <div className="agent-head-actions">
+          {onCompareSend && (
+            <button
+              type="button"
+              className={`agent-compare-toggle ${compareOpen || compareMode ? 'active' : ''}`}
+              disabled={queuesNewInput || authActive || dictationBusy}
+              aria-pressed={compareOpen}
+              title="여러 AI 에이전트에게 동시에 같은 질문을 보냅니다"
+              onClick={toggleCompareBar}
+            >
+              비교{compareOpen && selectedCompareProviders.length >= 2 ? ` ${selectedCompareProviders.length}` : ''}
+            </button>
+          )}
           {onFork && (
             <button
               className="agent-icon-btn"
@@ -5572,18 +5584,6 @@ export default function AgentPanel({
               <option value="codex">Codex</option>
               {offersAntigravity && <option value="antigravity">Antigravity</option>}
             </select>
-            {onCompareSend && (
-              <button
-                type="button"
-                className={`agent-compare-toggle ${compareOpen || compareMode ? 'active' : ''}`}
-                disabled={queuesNewInput || authActive || dictationBusy}
-                aria-pressed={compareOpen}
-                title="여러 AI 에이전트에게 동시에 같은 질문을 보냅니다"
-                onClick={toggleCompareBar}
-              >
-                비교{compareOpen && selectedCompareProviders.length >= 2 ? ` ${selectedCompareProviders.length}` : ''}
-              </button>
-            )}
             <button
               type="button"
               className="agent-auth-btn agent-model-btn"
