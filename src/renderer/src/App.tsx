@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
   type ButtonHTMLAttributes,
+  type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
   type ReactNode,
@@ -37,11 +38,17 @@ import AgentPanel, {
   DiffPreview,
   agentProviderLabels,
   type AgentAttachmentRequest,
+  type AgentCompareSendRequest,
   type AgentDraftState,
   type AgentDiffOpenRequest,
   type AgentProviderHandoff,
   type AgentInlineActions
 } from './agent/AgentPanel'
+import {
+  compareProviderLabel,
+  compareVersionSuffix,
+  type AgentCompareConfig
+} from '../../shared/compareMode'
 import InlineSelectionCommand from './agent/InlineSelectionCommand'
 import { preloadSessionTranscripts } from './agent/transcriptCache'
 import { ClaudeRemoteControlPanel } from './agent/ClaudeRemoteControlPanel'
@@ -458,6 +465,8 @@ interface TermTab {
   resumeSessionId?: string // 과거 세션 이어서 열기
   forkFromSessionId?: string // 새 세션에 맥락만 주입할 원본 세션
   handoffContext?: AgentProviderHandoff // 프로바이더 전환 시 이어받은 대화 맥락 — 첫 지시에 합쳐 전달
+  compareGroupId?: string // 같은 사건/질문 동시 비교 질의 그룹 ID
+  comparePeers?: AgentProvider[] // 함께 비교 실행 중인 프로바이더 목록
   ssh?: SshConn // 주어지면 원격(SSH) 사건 — cwd는 원격 경로, claude도 원격에서 실행
   sshLabel?: string // 접속 프로필 이름 (탭 툴팁/표시용)
   profileId?: string // 원격 파일 패널 라우팅용 (ssh://<profileId>/<경로>)
@@ -1764,6 +1773,8 @@ export default function App(): JSX.Element {
     })
   }, [])
   const [agentDraftClearNonce, setAgentDraftClearNonce] = useState<Record<string, number>>({})
+  const [compareSplitGroups, setCompareSplitGroups] = useState<Record<string, boolean>>({})
+  const [compareBroadcastInputs, setCompareBroadcastInputs] = useState<Record<string, string>>({})
   const [termFocusNonce, setTermFocusNonce] = useState<Record<string, number>>({})
   const [termBracketedPasteMode, setTermBracketedPasteMode] = useState<Record<string, boolean>>({})
   const termBracketedPasteModeRef = useRef<Record<string, boolean>>({})
@@ -4057,6 +4068,198 @@ export default function App(): JSX.Element {
     preloadPastSessions(tab.cwd, tab)
   }
 
+  const stripCompareProviderSuffix = (title: string): string =>
+    title.replace(/\s*·\s*(Claude|Codex|Antigravity)$/i, '').trim() || title
+
+  const compareConfigForTerm = (tab: TermTab): AgentCompareConfig | undefined => {
+    if (!tab.compareGroupId || !isAgentTab(tab)) return undefined
+    const provider = resolveAgentProvider(tab.agentProvider, tab)
+    const peers =
+      tab.comparePeers && tab.comparePeers.length >= 2
+        ? tab.comparePeers
+        : [provider]
+    return {
+      groupId: tab.compareGroupId,
+      provider,
+      peers,
+      versionSuffix: compareVersionSuffix(provider)
+    }
+  }
+
+  const toggleCompareSplit = (groupId: string): void => {
+    setCompareSplitGroups((current) => ({
+      ...current,
+      [groupId]: !current[groupId]
+    }))
+  }
+
+  const sendCompareQuery = async (
+    sourceTermId: string,
+    request: AgentCompareSendRequest
+  ): Promise<AgentCompareConfig | void> => {
+    const source = termTabsRef.current.find((term) => term.id === sourceTermId)
+    if (!source || !isAgentTab(source)) return
+    const side = termSide(source)
+    const sourceProvider = resolveAgentProvider(source.agentProvider, source)
+    const targetProviders = request.providers
+      .map((provider) => resolveAgentProvider(provider, source))
+      .filter((provider, index, list) => list.indexOf(provider) === index)
+    if (targetProviders.length < 2) return
+
+    const groupId = source.compareGroupId ?? `cmp-${newId()}`
+    const baseTitle = stripCompareProviderSuffix(source.title)
+    const includesSelf = targetProviders.includes(sourceProvider)
+    const existingGroupTabs = termTabsRef.current.filter(
+      (term) => isAgentTab(term) && term.compareGroupId === groupId
+    )
+    const createdTabs: TermTab[] = []
+    const existingBroadcastTargets: { tab: TermTab; config: AgentCompareConfig }[] = []
+
+    for (const targetProvider of targetProviders) {
+      if (targetProvider === sourceProvider && includesSelf) continue
+      const sibling = existingGroupTabs.find(
+        (term) => term.id !== source.id && resolveAgentProvider(term.agentProvider, term) === targetProvider
+      )
+      const siblingConfig: AgentCompareConfig = {
+        groupId,
+        provider: targetProvider,
+        peers: targetProviders,
+        versionSuffix: compareVersionSuffix(targetProvider)
+      }
+      if (sibling) {
+        existingBroadcastTargets.push({ tab: sibling, config: siblingConfig })
+        continue
+      }
+      const nextTab: TermTab = {
+        ...source,
+        id: newId(),
+        title: `${baseTitle} · ${compareProviderLabel(targetProvider)}`,
+        kind: 'agent',
+        autoClaude: false,
+        agentProvider: targetProvider,
+        createdAt: Date.now(),
+        originDevice: 'desktop',
+        resumeSessionId: undefined,
+        forkFromSessionId: undefined,
+        handoffContext: request.handoff,
+        compareGroupId: groupId,
+        comparePeers: targetProviders,
+        sessionTitle: undefined,
+        renamed: true,
+        side
+      }
+      createdTabs.push(nextTab)
+    }
+
+    if (createdTabs.length > 0) {
+      setAgentDrafts((current) => {
+        const next = { ...current }
+        for (const created of createdTabs) {
+          next[created.id] = {
+            input: request.text,
+            attachments: [...request.attachments],
+            quote: request.quote ?? null,
+            sendImmediately: true,
+            permissionMode: request.permissionMode
+          }
+        }
+        return next
+      })
+      setMountedTermIds((ids) => {
+        const next = new Set(ids)
+        for (const created of createdTabs) next.add(created.id)
+        return next
+      })
+    }
+
+    setTermTabs((tabs) => {
+      const updated = tabs.map((term) => {
+        if (term.id === source.id && includesSelf) {
+          return {
+            ...term,
+            title: `${baseTitle} · ${compareProviderLabel(sourceProvider)}`,
+            renamed: true,
+            compareGroupId: groupId,
+            comparePeers: targetProviders
+          }
+        }
+        if (term.compareGroupId === groupId) {
+          return { ...term, comparePeers: targetProviders }
+        }
+        return term
+      })
+      return createdTabs.length > 0 ? [...updated, ...createdTabs] : updated
+    })
+
+    if (createdTabs.length > 0) {
+      for (const created of createdTabs) {
+        registerCaseTabFromTerm(created, false)
+        preloadPastSessions(created.cwd, created)
+      }
+      if (!includesSelf) {
+        const firstCreated = createdTabs[0]
+        setActiveTerm(firstCreated.id)
+        setWorkActive(side, termKeyOf(firstCreated.id))
+      }
+    }
+
+    if (existingBroadcastTargets.length > 0) {
+      await Promise.all(
+        existingBroadcastTargets.map(async ({ tab, config }) => {
+          const actions = inlineActionsRef.current.get(tab.id)
+          if (actions?.broadcast) {
+            await actions.broadcast({
+              text: request.text,
+              attachments: request.attachments,
+              compareMode: config
+            })
+          }
+        })
+      )
+    }
+
+    appToast(
+      `${targetProviders.map(compareProviderLabel).join(' · ')}에 동시 질의를 시작했습니다. 상단 '나란히 비교'로 한 화면에서 비교할 수 있습니다.`,
+      'info'
+    )
+
+    if (!includesSelf) return
+    return {
+      groupId,
+      provider: sourceProvider,
+      peers: targetProviders,
+      versionSuffix: compareVersionSuffix(sourceProvider)
+    }
+  }
+
+  const broadcastCompareGroup = async (groupId: string, groupTabs: TermTab[]): Promise<void> => {
+    const text = (compareBroadcastInputs[groupId] ?? '').trim()
+    if (!text || groupTabs.length === 0) return
+    setCompareBroadcastInputs((current) => ({ ...current, [groupId]: '' }))
+    const results = await Promise.all(
+      groupTabs.map(async (tab) => {
+        const actions = inlineActionsRef.current.get(tab.id)
+        if (!actions?.broadcast) return { ok: false, title: tab.title, error: '세션 준비 중' }
+        const res = await actions.broadcast({
+          text,
+          compareMode: compareConfigForTerm(tab)
+        })
+        return { ok: res.ok, title: tab.title, error: res.error }
+      })
+    )
+    const failed = results.filter((r) => !r.ok)
+    if (failed.length > 0) {
+      appToast(
+        `${failed.map((f) => f.title).join(', ')} 전송 실패: ${failed[0].error ?? '오류'}`,
+        'error'
+      )
+    }
+  }
+
+  const handleAdoptCompareFile = (_versionPath: string, originalPath: string): void => {
+    appToast(`${fileNameFromPath(originalPath)} 원본 파일에 비교 버전을 반영했습니다.`, 'success')
+  }
+
   const resolveForkSourceSessionId = async (source: TermTab): Promise<string | undefined> => {
     const agentSnapshot = await window.lt.agent.snapshot(source.id).catch(() => null)
     const snapshotSessionId =
@@ -4900,7 +5103,7 @@ export default function App(): JSX.Element {
     })
   }, [activeTermIdsKey, termIdsKeyForMount]) // eslint-disable-line react-hooks/exhaustive-deps
   const shouldMountTermPane = (term: TermTab): boolean =>
-    mountedTermIds.has(term.id) || activeTermIds.has(term.id)
+    mountedTermIds.has(term.id) || activeTermIds.has(term.id) || Boolean(term.compareGroupId)
   const activeDocTab = visibleDocTabs.find((t) => t.id === activeDoc)
   const activeTermTab = visibleTermTabs.find((t) => t.id === activeTerm)
   const generalChatSide = mode === 'explorer' && isAgentTab(activeTermTab) &&
@@ -9743,6 +9946,7 @@ export default function App(): JSX.Element {
                 title={t.title}
                 documentLink={documentLinkForAgent(t)}
                 provider={resolveAgentProvider(t.agentProvider)}
+                compareMode={compareConfigForTerm(t)}
                 resumeSessionId={t.resumeSessionId}
                 forkFromSessionId={t.forkFromSessionId}
                 initialHandoff={t.handoffContext}
@@ -9765,6 +9969,7 @@ export default function App(): JSX.Element {
                 onStatus={(s, detail, hasReply) => onTermStatus(t.id, s, detail, hasReply)}
                 onFork={t.agentProvider === 'antigravity' ? undefined : () => void forkAgentTab(t.id, termSide(t))}
                 onForkAndSend={(handoff) => forkAgentTab(t.id, termSide(t), { handoff })}
+                onCompareSend={(request) => sendCompareQuery(t.id, request)}
                 onProviderChange={(provider, handoff) => changeAgentProvider(t.id, provider, handoff)}
                 onHandoffConsumed={() => consumeAgentHandoff(t.id)}
                 onWorktreeFork={t.agentProvider === 'antigravity' ? undefined : () => void forkAgentWorktreeTab(t.id, termSide(t))}
@@ -9772,6 +9977,7 @@ export default function App(): JSX.Element {
                 onOpenDiff={(request) => openAgentDiff(request, caseIdForTerm(t))}
                 onOpenFile={(path, title) => openFile(path, title ?? fileNameFromPath(path), 'left', t.caseTabId)}
                 onOpenAttachmentSource={openAgentAttachmentSource}
+                onAdoptCompareFile={handleAdoptCompareFile}
                 onPrepareAttachment={prepareAgentAttachmentForSend}
               />
             ) : (
@@ -9951,6 +10157,13 @@ export default function App(): JSX.Element {
         t.kind === 'hearing'
     )
     const visibleTermId = activeParsed?.kind === 'terminal' ? activeParsed.id : ''
+    const visibleTerm = visibleTermId ? mountedTerms.find((t) => t.id === visibleTermId) : undefined
+    const activeCompareGroupId = visibleTerm && isAgentTab(visibleTerm) ? visibleTerm.compareGroupId : undefined
+    const compareGroupTabs = activeCompareGroupId
+      ? mountedTerms.filter((t) => isAgentTab(t) && t.compareGroupId === activeCompareGroupId)
+      : []
+    const canCompareSplit = Boolean(activeCompareGroupId && compareGroupTabs.length >= 2)
+    const isCompareSplit = Boolean(canCompareSplit && activeCompareGroupId && compareSplitGroups[activeCompareGroupId])
     const hasTerms = terms.length > 0
     const sessionListSide = termSide(activeTermTab)
     const canOpenSessionList = hasTerms || (side === sessionListSide && !!sessionCaseSource)
@@ -10042,6 +10255,18 @@ export default function App(): JSX.Element {
                     }
                   }
                 ]
+              : []),
+            ...(canCompareSplit && activeCompareGroupId
+              ? [
+                  {
+                    label: isCompareSplit ? '▣ 탭 보기' : '⊞ 나란히 비교',
+                    title: isCompareSplit
+                      ? '비교 보기를 닫고 탭별로 하나씩 보기'
+                      : `비교 중인 ${compareGroupTabs.length}개 에이전트를 나란히 비교`,
+                    active: isCompareSplit,
+                    onClick: () => toggleCompareSplit(activeCompareGroupId)
+                  }
+                ]
               : [])
           ]}
           extra={
@@ -10107,7 +10332,70 @@ export default function App(): JSX.Element {
             onClose={() => setSessionListOpen(false)}
           />
         )}
-        <div className="work-content">
+        {isCompareSplit && activeCompareGroupId && (
+          <div className="compare-split-toolbar" role="region" aria-label="동시 비교 보기 제어">
+            <div className="compare-split-meta">
+              <span className="compare-split-title">나란히 비교</span>
+              <span className="compare-split-peers">
+                {compareGroupTabs.map((tab) => {
+                  const status = termStatus.get(tab.id)
+                  const providerLabel = compareProviderLabel(resolveAgentProvider(tab.agentProvider, tab))
+                  return (
+                    <span
+                      key={tab.id}
+                      className={`compare-split-peer ${status === 'working' ? 'working' : status === 'done' ? 'done' : status === 'question' || status === 'error' ? 'attention' : ''}`}
+                    >
+                      <span className="compare-split-dot" aria-hidden="true" />
+                      {providerLabel}
+                    </span>
+                  )
+                })}
+              </span>
+            </div>
+            <form
+              className="compare-split-broadcast"
+              onSubmit={(e) => {
+                e.preventDefault()
+                void broadcastCompareGroup(activeCompareGroupId, compareGroupTabs)
+              }}
+            >
+              <input
+                type="text"
+                className="compare-split-broadcast-input"
+                value={compareBroadcastInputs[activeCompareGroupId] ?? ''}
+                placeholder={`비교 중인 ${compareGroupTabs.length}개 에이전트에 동시 후속 질문…`}
+                onChange={(e) =>
+                  setCompareBroadcastInputs((current) => ({
+                    ...current,
+                    [activeCompareGroupId]: e.target.value
+                  }))
+                }
+              />
+              <button
+                type="submit"
+                className="compare-split-broadcast-btn"
+                disabled={!(compareBroadcastInputs[activeCompareGroupId] ?? '').trim()}
+              >
+                동시 전송
+              </button>
+              <button
+                type="button"
+                className="compare-split-close-btn"
+                onClick={() => toggleCompareSplit(activeCompareGroupId)}
+              >
+                탭 보기
+              </button>
+            </form>
+          </div>
+        )}
+        <div
+          className={`work-content${isCompareSplit ? ' compare-split' : ''}`}
+          style={
+            isCompareSplit
+              ? ({ '--compare-cols': String(compareGroupTabs.length) } as CSSProperties)
+              : undefined
+          }
+        >
           {workTabs.length === 0 &&
             (side === 'right' ? (
               currentCase ? (
@@ -10142,15 +10430,21 @@ export default function App(): JSX.Element {
                 const target = e.target as HTMLElement
                 if (shouldFocusDocContainer(target)) e.currentTarget.focus()
               }}
-              style={{ display: doc.id === activeDocForPane?.id ? 'flex' : 'none' }}
+              style={{ display: !isCompareSplit && doc.id === activeDocForPane?.id ? 'flex' : 'none' }}
             >
               {renderDocContent(doc)}
             </div>
           ))}
-          {mountedTerms.map((t) => (
+          {mountedTerms.map((t) => {
+            const inCompareSplit = Boolean(
+              isCompareSplit && activeCompareGroupId && isAgentTab(t) && t.compareGroupId === activeCompareGroupId
+            )
+            const paneVisible = inCompareSplit || t.id === visibleTermId
+            const colStatus = termStatus.get(t.id)
+            return (
             <div
               key={t.id}
-              className="term-pane"
+              className={inCompareSplit ? 'term-pane compare-column' : 'term-pane'}
               data-term-id={t.id}
               data-work-side={side}
               tabIndex={isAgentTab(t) ? -1 : undefined}
@@ -10163,8 +10457,56 @@ export default function App(): JSX.Element {
                   setTermFocusNonce((current) => bumpFocusNonce(current, t.id))
                 }
               }}
-              style={{ display: t.id === visibleTermId ? 'block' : 'none' }}
+              style={{ display: inCompareSplit ? 'flex' : t.id === visibleTermId ? 'block' : 'none' }}
             >
+              {inCompareSplit && (
+                <div className="compare-col-header">
+                  <span className="compare-col-title">
+                    <span
+                      className={`compare-split-dot ${colStatus === 'working' ? 'working' : colStatus === 'done' ? 'done' : colStatus === 'question' || colStatus === 'error' ? 'attention' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <strong>{compareProviderLabel(resolveAgentProvider(t.agentProvider, t))}</strong>
+                    <span className="compare-col-status">
+                      {colStatus === 'working'
+                        ? '작업 중'
+                        : colStatus === 'question'
+                          ? '확인 필요'
+                          : colStatus === 'error'
+                            ? '오류'
+                            : colStatus === 'done'
+                              ? '완료'
+                              : '대기'}
+                    </span>
+                  </span>
+                  <span className="compare-col-actions">
+                    <button
+                      type="button"
+                      title="이 에이전트만 단독으로 보기"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        selectTerm(t.id)
+                        if (activeCompareGroupId) {
+                          setCompareSplitGroups((current) => ({ ...current, [activeCompareGroupId]: false }))
+                        }
+                      }}
+                    >
+                      단독 보기
+                    </button>
+                    <button
+                      type="button"
+                      title="이 비교 탭 닫기"
+                      aria-label={`${t.title} 탭 닫기`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        closeTerm(t.id)
+                      }}
+                    >
+                      ×
+                    </button>
+                  </span>
+                </div>
+              )}
               {isAgentTab(t) ? (
                 <AgentPanel
                   id={t.id}
@@ -10172,6 +10514,7 @@ export default function App(): JSX.Element {
                   title={t.title}
                   documentLink={documentLinkForAgent(t)}
                   provider={resolveAgentProvider(t.agentProvider)}
+                  compareMode={compareConfigForTerm(t)}
                   resumeSessionId={t.resumeSessionId}
                   forkFromSessionId={t.forkFromSessionId}
                   initialHandoff={t.handoffContext}
@@ -10179,9 +10522,9 @@ export default function App(): JSX.Element {
                   profileId={t.profileId}
                   caseTabId={t.caseTabId}
                   caseContext={agentCaseContextForTerm(t)}
-                workspaceContext={agentWorkspaceContextForTerm(t, contextAppVersion)}
-                onTasksChanged={() => setTodoNonce((value) => value + 1)}
-                  visible={t.id === visibleTermId}
+                  workspaceContext={agentWorkspaceContextForTerm(t, contextAppVersion)}
+                  onTasksChanged={() => setTodoNonce((value) => value + 1)}
+                  visible={paneVisible}
                   focusNonce={termFocusNonce[t.id] ?? 0}
                   initialDraft={agentDraftsRef.current[t.id] ?? agentDrafts[t.id]}
                   clearDraftNonce={agentDraftClearNonce[t.id]}
@@ -10194,6 +10537,7 @@ export default function App(): JSX.Element {
                   onStatus={(s, detail, hasReply) => onTermStatus(t.id, s, detail, hasReply)}
                   onFork={t.agentProvider === 'antigravity' ? undefined : () => void forkAgentTab(t.id, side)}
                   onForkAndSend={(handoff) => forkAgentTab(t.id, side, { handoff })}
+                  onCompareSend={(request) => sendCompareQuery(t.id, request)}
                   onProviderChange={(provider, handoff) => changeAgentProvider(t.id, provider, handoff)}
                   onHandoffConsumed={() => consumeAgentHandoff(t.id)}
                   onWorktreeFork={t.agentProvider === 'antigravity' ? undefined : () => void forkAgentWorktreeTab(t.id, side)}
@@ -10201,6 +10545,7 @@ export default function App(): JSX.Element {
                   onOpenDiff={(request) => openAgentDiff(request, caseIdForTerm(t))}
                   onOpenFile={(path, title) => openFile(path, title ?? fileNameFromPath(path), 'left', t.caseTabId)}
                   onOpenAttachmentSource={openAgentAttachmentSource}
+                  onAdoptCompareFile={handleAdoptCompareFile}
                   onPrepareAttachment={prepareAgentAttachmentForSend}
                 />
               ) : (
@@ -10228,7 +10573,8 @@ export default function App(): JSX.Element {
                 />
               )}
             </div>
-          ))}
+            )
+          })}
         </div>
       </div>
     )

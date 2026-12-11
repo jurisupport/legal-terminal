@@ -8703,3 +8703,261 @@ fieldset.todo-card { margin: 0; min-width: 0; max-width: 100%; box-sizing: borde
     animation-duration: 1ms;
   }
 }
+
+/* ── 다중 에이전트 동시 비교 질의 ── */
+.agent-compare-toggle {
+  min-height: var(--agent-control-height);
+  padding: 0 8px !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 4px;
+  color: var(--fg-muted);
+  background: var(--bg);
+  font-size: var(--agent-small-font-size);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.agent-compare-toggle:not(:disabled):hover {
+  color: var(--fg);
+  background: var(--surface-hover);
+}
+.agent-compare-toggle.active {
+  color: var(--accent) !important;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border)) !important;
+  background: color-mix(in srgb, var(--accent) 12%, transparent) !important;
+}
+.agent-compare-toggle:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.agent-compare-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg));
+  min-width: 0;
+}
+.agent-compare-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.agent-compare-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--fg-muted);
+  font-size: var(--agent-small-font-size);
+  cursor: pointer;
+  user-select: none;
+}
+.agent-compare-chip input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.agent-compare-chip.checked {
+  color: var(--fg);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+}
+.agent-compare-hint {
+  color: var(--fg-muted);
+  font-size: var(--agent-micro-font-size);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.agent-tool-flag.compare {
+  color: var(--accent);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.agent-compare-adopt-btn {
+  color: var(--accent) !important;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)) !important;
+  background: color-mix(in srgb, var(--accent) 10%, transparent) !important;
+  border-radius: 4px;
+}
+.agent-compare-adopt-btn:not(:disabled):hover {
+  background: color-mix(in srgb, var(--accent) 18%, transparent) !important;
+}
+
+.compare-split-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-panel, var(--bg)));
+  min-width: 0;
+}
+.compare-split-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.compare-split-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+  white-space: nowrap;
+}
+.compare-split-peers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.compare-split-peer {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.compare-split-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fg-muted);
+  flex: 0 0 auto;
+}
+.compare-split-peer.working .compare-split-dot,
+.compare-split-dot.working {
+  background: var(--warn);
+}
+.compare-split-peer.done .compare-split-dot,
+.compare-split-dot.done {
+  background: var(--success);
+}
+.compare-split-peer.attention .compare-split-dot,
+.compare-split-dot.attention {
+  background: var(--danger);
+}
+.compare-split-broadcast {
+  flex: 1 1 260px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.compare-split-broadcast-input {
+  flex: 1 1 140px;
+  min-width: 0;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12px;
+}
+.compare-split-broadcast-btn,
+.compare-split-close-btn {
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.compare-split-broadcast-btn {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg));
+  color: var(--accent);
+  font-weight: 500;
+}
+.compare-split-broadcast-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.compare-split-close-btn:hover,
+.compare-split-broadcast-btn:not(:disabled):hover {
+  background: var(--surface-hover);
+}
+
+.work-content.compare-split {
+  display: grid;
+  grid-template-columns: repeat(var(--compare-cols, 2), minmax(260px, 1fr));
+  gap: 1px;
+  background: var(--border);
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.work-content.compare-split > .term-pane.compare-column {
+  position: relative;
+  inset: auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg);
+}
+.work-content.compare-split > .term-pane.compare-column > .agent-panel {
+  flex: 1;
+  min-height: 0;
+}
+.compare-col-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel, var(--bg));
+  font-size: 12px;
+  min-width: 0;
+}
+.compare-col-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compare-col-status {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.compare-col-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+.compare-col-actions button {
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+.compare-col-actions button:hover {
+  color: var(--fg);
+  background: var(--surface-hover);
+}

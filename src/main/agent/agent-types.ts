@@ -1,5 +1,8 @@
 import type { MediaSelection } from '../../shared/media'
 import type { AgentWorkspaceContext } from '../../shared/agentWorkspaceContext'
+import type { AgentCompareConfig } from '../../shared/compareMode'
+
+export type { AgentCompareConfig }
 
 export type AgentPermissionMode = 'ask' | 'plan' | 'acceptEdits' | 'bypassPermissions' | 'dontAsk'
 
@@ -57,6 +60,7 @@ export interface AgentCreateOptions {
   ssh?: AgentSshConn
   context?: string
   workspaceContext?: AgentWorkspaceContext
+  compareMode?: AgentCompareConfig
 }
 
 export interface AgentWorktreeForkInput {
@@ -137,6 +141,7 @@ export interface AgentSendInput {
   permissionMode?: AgentPermissionMode
   delivery?: 'normal' | 'queue' | 'steer'
   workspaceContext?: AgentWorkspaceContext
+  compareMode?: AgentCompareConfig
 }
 
 export interface AgentAuthInput {

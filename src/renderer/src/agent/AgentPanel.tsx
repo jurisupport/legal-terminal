@@ -1,5 +1,12 @@
 import { normalizeMediaSelection, mediaSelectionKey } from '../../../shared/media'
 import type { AgentWorkspaceContext } from '../../../shared/agentWorkspaceContext'
+import {
+  COMPARE_PROVIDER_ORDER,
+  compareProviderLabel,
+  defaultCompareProviders,
+  normalizeCompareProviders,
+  parseCompareVersionPath
+} from '../../../shared/compareMode'
 import { isAgentTaskMutation } from '../../../shared/agentTodo'
 import {
   startTransition,
@@ -82,6 +89,7 @@ import {
 } from './mention'
 import type {
   AgentAttachment,
+  AgentCompareConfig,
   AgentEvent,
   AgentMessageQuote,
   AgentModelOption,
@@ -128,8 +136,22 @@ export interface AgentProviderHandoff {
   count: number
 }
 
+export interface AgentCompareSendRequest {
+  providers: AgentProvider[]
+  text: string
+  attachments: AgentAttachment[]
+  quote?: PendingAgentQuote | null
+  permissionMode: AgentPermissionMode
+  handoff?: AgentProviderHandoff
+}
+
 export type AgentInlineActions = {
   submit(request: { text: string; attachment: AgentAttachment }): Promise<{ ok: boolean; error?: string }>
+  broadcast?(request: {
+    text: string
+    attachments?: AgentAttachment[]
+    compareMode?: AgentCompareConfig
+  }): Promise<{ ok: boolean; error?: string }>
   suggest(prefix: string): string | undefined
 }
 
@@ -139,6 +161,7 @@ interface AgentPanelProps {
   cwd: string
   title: string
   provider: AgentProvider
+  compareMode?: AgentCompareConfig
   resumeSessionId?: string
   forkFromSessionId?: string
   initialHandoff?: AgentProviderHandoff
@@ -160,6 +183,7 @@ interface AgentPanelProps {
   onStatus?: (status: AgentRunStatus, detail?: string, hasReply?: boolean) => void
   onFork?: () => void
   onForkAndSend?: (handoff?: AgentProviderHandoff) => Promise<void>
+  onCompareSend?: (request: AgentCompareSendRequest) => Promise<AgentCompareConfig | void>
   onProviderChange?: (provider: AgentProvider, handoff?: AgentProviderHandoff) => void
   onHandoffConsumed?: () => void
   onWorktreeFork?: () => void
@@ -167,6 +191,7 @@ interface AgentPanelProps {
   onOpenDiff?: (request: AgentDiffOpenRequest) => void
   onOpenFile?: (path: string, title?: string) => void
   onOpenAttachmentSource?: (attachment: AgentAttachment) => void
+  onAdoptCompareFile?: (versionPath: string, originalPath: string) => void
   // 전송 직전 첨부를 바꿔치기할 기회 (예: 미저장 md 문서 → 임시저장 작업본). null이면 원본 유지.
   onPrepareAttachment?: (attachment: AgentAttachment) => Promise<AgentAttachment | null>
   onInlineActions?: (id: string, actions: AgentInlineActions | null) => void
@@ -184,6 +209,7 @@ export interface AgentDraftState {
   attachments: AgentAttachment[]
   quote?: PendingAgentQuote | null
   sendImmediately?: boolean
+  permissionMode?: AgentPermissionMode
 }
 
 interface TimelineItem {
@@ -2073,6 +2099,7 @@ export default function AgentPanel({
   title,
   documentLink,
   provider,
+  compareMode,
   resumeSessionId,
   forkFromSessionId,
   initialHandoff,
@@ -2093,6 +2120,7 @@ export default function AgentPanel({
   onStatus,
   onFork,
   onForkAndSend,
+  onCompareSend,
   onProviderChange,
   onHandoffConsumed,
   onWorktreeFork,
@@ -2100,6 +2128,7 @@ export default function AgentPanel({
   onOpenDiff,
   onOpenFile,
   onOpenAttachmentSource,
+  onAdoptCompareFile,
   onPrepareAttachment,
   onInlineActions
 }: AgentPanelProps): JSX.Element {
@@ -2130,8 +2159,12 @@ export default function AgentPanel({
   const [input, setInput] = useState(() => initialDraft?.input ?? '')
   const [dictationBusy, setDictationBusy] = useState(false)
   const [quotedMessage, setQuotedMessage] = useState<PendingAgentQuote | null>(() => initialDraft?.quote ?? null)
-  const [defaultMode, setDefaultMode] = useState<AgentPermissionMode>(DEFAULT_AGENT_PERMISSION_MODE)
-  const [antigravityMode, setAntigravityMode] = useState<AgentPermissionMode>('ask')
+  const [defaultMode, setDefaultMode] = useState<AgentPermissionMode>(
+    () => initialDraft?.permissionMode ?? DEFAULT_AGENT_PERMISSION_MODE
+  )
+  const [antigravityMode, setAntigravityMode] = useState<AgentPermissionMode>(
+    () => (initialDraft?.permissionMode === 'plan' || initialDraft?.permissionMode === 'bypassPermissions' ? initialDraft.permissionMode : 'ask')
+  )
   const mode = isAntigravity ? antigravityMode : defaultMode
   const [status, setStatus] = useState<AgentPanelStatus>('idle')
   const [error, setError] = useState('')
@@ -2170,6 +2203,23 @@ export default function AgentPanel({
   const [resumedModel, setResumedModel] = useState<string | null>()
   const [showNewOutputNotice, setShowNewOutputNotice] = useState(false)
   const [revertingDiffIds, setRevertingDiffIds] = useState<Set<string>>(new Set())
+  const [adoptingDiffIds, setAdoptingDiffIds] = useState<Set<string>>(new Set())
+  const [adoptedDiffIds, setAdoptedDiffIds] = useState<Set<string>>(new Set())
+  const [compareOpen, setCompareOpen] = useState(false)
+  const availableCompareProviders = useMemo<AgentProvider[]>(
+    () => (offersAntigravity ? [...COMPARE_PROVIDER_ORDER] : ['claude', 'codex']),
+    [offersAntigravity]
+  )
+  const [compareProviders, setCompareProviders] = useState<AgentProvider[]>(() =>
+    compareMode?.peers?.length
+      ? normalizeCompareProviders(compareMode.peers, offersAntigravity ? COMPARE_PROVIDER_ORDER : ['claude', 'codex'])
+      : defaultCompareProviders(provider, offersAntigravity)
+  )
+  const selectedCompareProviders = useMemo(
+    () => normalizeCompareProviders(compareProviders, availableCompareProviders),
+    [availableCompareProviders, compareProviders]
+  )
+  const compareSendActive = compareOpen && Boolean(onCompareSend) && selectedCompareProviders.length >= 2
   const [usage, setUsage] = useState<AgentUsageView>(() => emptyAgentUsageView())
   const [escInterruptArmed, setEscInterruptArmed] = useState(false)
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
@@ -2647,7 +2697,8 @@ export default function AgentPanel({
         source: ssh ? 'ssh' : 'local',
         ssh,
         context: caseContext,
-        workspaceContext
+        workspaceContext,
+        compareMode
       })
       .then(async (result) => {
         if (!inlineSession.active) return { ok: false, error: 'Agent 대화가 변경되거나 닫혔습니다.' }
@@ -3304,7 +3355,7 @@ export default function AgentPanel({
   }
 
   const inlineState = {
-    session: inlineSession, sendBlockedReason, mode, queuesNewInput, workspaceContext,
+    session: inlineSession, sendBlockedReason, mode, queuesNewInput, workspaceContext, compareMode,
     pendingHandoff, allSlashCommands, onPrepareAttachment, onHandoffConsumed, selectPermissionMode
   }
   const inlineStateRef = useRef(inlineState)
@@ -3318,6 +3369,42 @@ export default function AgentPanel({
         if (!active || inlineStateRef.current.session.id !== id || !prefix.trim()) return undefined
         // ponytail: complete short single-line instructions; richer multiline previews can be added when needed.
         return [...promptHistoryRef.current].reverse().find((prompt) => prompt.length <= 500 && !prompt.includes('\n') && prompt !== prefix && prompt.startsWith(prefix))
+      },
+      broadcast: async ({ text, attachments: extraAttachments = [], compareMode: nextCompare }) => {
+        const rawText = text.trim()
+        if (!rawText && extraAttachments.length === 0) return { ok: false, error: '전송할 내용이 없습니다.' }
+        let state = inlineStateRef.current
+        const session = state.session
+        const isCurrent = (): boolean => active && session.active && inlineStateRef.current.session === session
+        if (!isCurrent()) return unavailable()
+        if (state.sendBlockedReason) return { ok: false, error: state.sendBlockedReason }
+        try {
+          if (session.creation) await session.creation
+          if (!isCurrent()) return unavailable()
+          state = inlineStateRef.current
+          if (state.sendBlockedReason) return { ok: false, error: state.sendBlockedReason }
+          const handoff = state.pendingHandoff
+          const result = await window.lt.agent.send(session.id, {
+            workspaceContext: state.workspaceContext,
+            compareMode: nextCompare ?? state.compareMode,
+            text: handoff ? `${handoff.preamble}\n${rawText}` : rawText,
+            ...(handoff ? { displayText: rawText } : {}),
+            attachments: extraAttachments,
+            permissionMode: agentRequestMode(session.provider, state.mode),
+            delivery: state.queuesNewInput ? 'queue' : 'normal'
+          })
+          if (!result.ok) return { ok: false, error: result.error ?? 'Agent 요청을 보낼 수 없습니다.' }
+          if (isCurrent()) {
+            if (rawText) promptHistoryRef.current = mergePromptHistory(promptHistoryRef.current, [rawText])
+            if (handoff && inlineStateRef.current.pendingHandoff === handoff) {
+              setPendingHandoff((current) => (current === handoff ? null : current))
+              state.onHandoffConsumed?.()
+            }
+          }
+          return { ok: true }
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) }
+        }
       },
       submit: async ({ text, attachment }) => {
         const session = inlineStateRef.current.session
@@ -3354,6 +3441,7 @@ export default function AgentPanel({
           const handoff = state.pendingHandoff
           const result = await window.lt.agent.send(session.id, {
             workspaceContext: state.workspaceContext,
+            compareMode: state.compareMode,
             text: handoff ? `${handoff.preamble}\n${expanded.text}` : expanded.text,
             ...(handoff ? { displayText: expanded.text } : {}),
             attachments: [prepared],
@@ -3515,8 +3603,28 @@ export default function AgentPanel({
           sendAttachments.map(async (attachment) => (await onPrepareAttachment(attachment).catch(() => null)) ?? attachment)
         )
       : sendAttachments
+    let effectiveCompareMode = compareMode
+    if (compareSendActive && onCompareSend && !commandName) {
+      const targetProviders = selectedCompareProviders
+      const includesSelf = targetProviders.includes(provider)
+      const createdCompare = await onCompareSend({
+        providers: targetProviders,
+        text: requestText,
+        attachments: outgoingAttachments,
+        quote,
+        permissionMode: nextMode,
+        handoff: providerHandoffFromTimeline(items)
+      })
+      setCompareOpen(false)
+      if (!includesSelf) {
+        if (quote) setQuotedMessage((current) => (current === quote ? null : current))
+        return
+      }
+      if (createdCompare) effectiveCompareMode = createdCompare
+    }
     const result = await window.lt.agent.send(id, {
       workspaceContext,
+      compareMode: effectiveCompareMode,
       text: handoff ? `${handoff.preamble}\n${requestText}` : requestText,
       ...(handoff || quote ? { displayText } : {}),
       ...(quote
@@ -3650,6 +3758,73 @@ export default function AgentPanel({
       }
     },
     [cwd, profileId, ssh, status]
+  )
+
+  const adoptCompareDiffItem = useCallback(
+    async (item: TimelineItem): Promise<void> => {
+      if (status === 'working') return
+      const rawPath = item.diff?.filePath ?? item.filePath
+      if (!rawPath) return
+      const parsed = parseCompareVersionPath(rawPath)
+      if (!parsed) return
+      const versionAppPath = agentFilePathForApp(rawPath, cwd, profileId, ssh)
+      const originalAppPath = agentFilePathForApp(parsed.originalPath, cwd, profileId, ssh)
+      if (!versionAppPath || !originalAppPath) return
+      const versionName = fileNameFromPath(versionAppPath)
+      const originalName = fileNameFromPath(originalAppPath)
+      if (!await window.lt.dialog.confirm(`${versionName} 내용을 원본 파일(${originalName})에 반영할까요?`)) return
+
+      setAdoptingDiffIds((current) => new Set(current).add(item.id))
+      setError('')
+      try {
+        const result = await window.lt.fs.adoptCompareVersion(versionAppPath, { targetPath: originalAppPath })
+        if (!result.ok) throw new Error(result.error ?? '원본 파일 반영에 실패했습니다.')
+        window.dispatchEvent(
+          new CustomEvent(REMOTE_FILE_CHANGED_EVENT, {
+            detail: { paths: [originalAppPath], caseTabId }
+          })
+        )
+        setAdoptedDiffIds((current) => new Set(current).add(item.id))
+        onAdoptCompareFile?.(versionAppPath, originalAppPath)
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e))
+      } finally {
+        setAdoptingDiffIds((current) => {
+          const next = new Set(current)
+          next.delete(item.id)
+          return next
+        })
+      }
+    },
+    [caseTabId, cwd, onAdoptCompareFile, profileId, ssh, status]
+  )
+
+  const toggleCompareBar = useCallback((): void => {
+    setCompareOpen((open) => {
+      const next = !open
+      if (next) {
+        setCompareProviders(
+          compareMode?.peers?.length
+            ? normalizeCompareProviders(compareMode.peers, availableCompareProviders)
+            : defaultCompareProviders(provider, offersAntigravity)
+        )
+      }
+      return next
+    })
+  }, [availableCompareProviders, compareMode?.peers, offersAntigravity, provider])
+
+  const toggleCompareProvider = useCallback(
+    (target: AgentProvider): void => {
+      setCompareProviders((current) => {
+        const normalized = normalizeCompareProviders(current, availableCompareProviders)
+        if (normalized.includes(target)) {
+          if (normalized.length <= 1) return normalized
+          return normalized.filter((item) => item !== target)
+        }
+        return normalizeCompareProviders([...normalized, target], availableCompareProviders)
+      })
+    },
+    [availableCompareProviders]
   )
 
   const resolvePermission = useCallback(
@@ -4583,9 +4758,14 @@ export default function AgentPanel({
           }
           const cardStatus = timelineStatusLabel(item)
           const revertingDiff = revertingDiffIds.has(item.id)
+          const adoptingDiff = adoptingDiffIds.has(item.id)
+          const adoptedDiff = adoptedDiffIds.has(item.id)
           const showRevertDiff = item.kind === 'diff' && item.status === 'applied' && canRevertDiff(item.diff)
+          const changedFilePath = item.diff?.filePath ?? item.filePath
+          const compareVersionInfo = item.kind === 'diff' && changedFilePath ? parseCompareVersionPath(changedFilePath) : null
+          const showAdoptCompareFile = Boolean(compareVersionInfo && item.status !== 'reverted')
           const showOpenChangedFile =
-            item.kind === 'diff' && !!onOpenFile && !!(item.diff?.filePath ?? item.filePath)
+            item.kind === 'diff' && !!onOpenFile && !!changedFilePath
           const promptCopyText =
             item.kind === 'queue' && item.text && item.text.trim().length > 0 ? item.text : ''
           const diffToggleKey = `diff:${item.id}`
@@ -4611,6 +4791,11 @@ export default function AgentPanel({
                       </span>
                     )}
                     <span className="agent-tool-meta">
+                      {compareVersionInfo && (
+                        <span className="agent-tool-flag compare">
+                          {adoptedDiff ? '원본 채택됨' : '비교 사본'}
+                        </span>
+                      )}
                       {item.status === 'reverted' && <span className="agent-tool-flag">되돌림</span>}
                       <span className="agent-process-chevron" aria-hidden="true">
                         ›
@@ -4668,7 +4853,7 @@ export default function AgentPanel({
                 />
               )}
               {item.kind === 'diff' &&
-                (Boolean(item.diff && onOpenDiff) || showOpenChangedFile || showRevertDiff) && (
+                (Boolean(item.diff && onOpenDiff) || showOpenChangedFile || showAdoptCompareFile || showRevertDiff) && (
                 <div className="agent-card-actions">
                   {item.diff && onOpenDiff && (
                     <button
@@ -4686,6 +4871,17 @@ export default function AgentPanel({
                       onClick={() => openFileFromItem(item)}
                     >
                       문서 열기
+                    </button>
+                  )}
+                  {showAdoptCompareFile && compareVersionInfo && (
+                    <button
+                      type="button"
+                      className="agent-compare-adopt-btn"
+                      disabled={adoptingDiff || status === 'working'}
+                      title={`${fileNameFromPath(compareVersionInfo.originalPath)} 원본 파일에 이 에이전트 버전을 반영합니다`}
+                      onClick={() => void adoptCompareDiffItem(item)}
+                    >
+                      {adoptingDiff ? '반영 중…' : adoptedDiff ? '원본 반영됨' : '원본에 채택'}
                     </button>
                   )}
                   {showRevertDiff && (
@@ -5284,6 +5480,34 @@ export default function AgentPanel({
             </div>
           </div>
         )}
+        {compareOpen && onCompareSend && (
+          <div className="agent-compare-bar" role="group" aria-label="동시 비교 질의 대상 에이전트">
+            <div className="agent-compare-chips">
+              {availableCompareProviders.map((candidate) => {
+                const checked = selectedCompareProviders.includes(candidate)
+                return (
+                  <label
+                    key={candidate}
+                    className={`agent-compare-chip ${checked ? 'checked' : ''}`}
+                    title={`${compareProviderLabel(candidate)}에 동시 질의`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleCompareProvider(candidate)}
+                    />
+                    <span>{compareProviderLabel(candidate)}</span>
+                  </label>
+                )
+              })}
+            </div>
+            <span className="agent-compare-hint">
+              {selectedCompareProviders.length >= 2
+                ? '변경 시 파일명_에이전트 복사본으로 생성'
+                : '2개 이상 선택하면 동시 비교 질의'}
+            </span>
+          </div>
+        )}
         <div className="agent-composer-bar">
           <div className="agent-composer-left">
             <button
@@ -5348,6 +5572,18 @@ export default function AgentPanel({
               <option value="codex">Codex</option>
               {offersAntigravity && <option value="antigravity">Antigravity</option>}
             </select>
+            {onCompareSend && (
+              <button
+                type="button"
+                className={`agent-compare-toggle ${compareOpen || compareMode ? 'active' : ''}`}
+                disabled={queuesNewInput || authActive || dictationBusy}
+                aria-pressed={compareOpen}
+                title="여러 AI 에이전트에게 동시에 같은 질문을 보냅니다"
+                onClick={toggleCompareBar}
+              >
+                비교{compareOpen && selectedCompareProviders.length >= 2 ? ` ${selectedCompareProviders.length}` : ''}
+              </button>
+            )}
             <button
               type="button"
               className="agent-auth-btn agent-model-btn"
@@ -5443,10 +5679,14 @@ export default function AgentPanel({
               <button
                 className="agent-send-btn"
                 disabled={!canSubmit}
-                title="전송 (Enter)"
+                title={
+                  compareSendActive
+                    ? `선택한 ${selectedCompareProviders.length}개 에이전트에 동시 전송 (Enter)`
+                    : '전송 (Enter)'
+                }
                 onClick={() => void send()}
               >
-                전송 <IconSend size={13} />
+                {compareSendActive ? `동시 전송 (${selectedCompareProviders.length})` : '전송'} <IconSend size={13} />
               </button>
             )}
           </div>

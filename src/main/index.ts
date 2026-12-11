@@ -34,6 +34,7 @@ import {
 } from './dictation'
 import { saveDictationBackup, listDictationBackups, removeDictationBackup, transcribeWithBackup } from './dictationRecovery'
 import type { DictationBackup, DictationBackupQuery } from '../shared/dictationRecovery'
+import { parseCompareVersionPath } from '../shared/compareMode'
 import {
   getPairing,
   setPairing,
@@ -3111,6 +3112,38 @@ ipcMain.handle('fs:writeText', async (_e, p: { path: string; content: string; ex
     return { ok: false, error: String(e) }
   }
 })
+
+ipcMain.handle(
+  'fs:adoptCompareVersion',
+  async (_e, p: { versionPath: string; targetPath?: string; removeVersion?: boolean }) => {
+    try {
+      const versionPath = p?.versionPath?.trim()
+      if (!versionPath) return { ok: false, error: '채택할 버전 파일 경로가 필요합니다.' }
+      const parsed = parseCompareVersionPath(versionPath)
+      if (!parsed) return { ok: false, error: '비교 모드 버전 파일만 원본에 채택할 수 있습니다.' }
+      const targetPath = p.targetPath?.trim() || parsed.originalPath
+      if (targetPath !== parsed.originalPath) {
+        return { ok: false, error: '대상 원본 파일 경로가 버전 파일과 일치하지 않습니다.' }
+      }
+      if (isRemote(versionPath)) {
+        const remoteTarget = parseRemote(targetPath)
+        const buf = await rfsReadBytes(versionPath)
+        await rfsWriteBytes(
+          makeRemote(remoteTarget.profileId, posix.dirname(remoteTarget.path)),
+          posix.basename(remoteTarget.path),
+          buf
+        )
+        if (p.removeVersion) await rfsDelete(versionPath).catch(() => {})
+      } else {
+        await copyFile(versionPath, targetPath)
+        if (p.removeVersion) await rm(versionPath, { force: true }).catch(() => {})
+      }
+      return { ok: true, targetPath }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  }
+)
 
 ipcMain.handle('fs:stat', async (_e, filePath: string) => {
   try {

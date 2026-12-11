@@ -7,6 +7,8 @@ import type { BoardApi } from '../../shared/workBoard'
 import type { RemotionPreviewOptions, RemotionPreviewSelection, RemotionPreviewResult } from '../../shared/remotionPreview'
 import type { MediaApi, MediaSelection, MediaViewState } from '../../shared/media'
 import type { AgentWorkspaceContext } from '../../shared/agentWorkspaceContext'
+import type { AgentCompareConfig } from '../../shared/compareMode'
+export type { AgentCompareConfig }
 import type { SendClaudeOptions } from '../../shared/claudeAsk'
 import type { Project, ProjectFolderLink, ProjectInput } from '../../shared/project'
 import type { RecurringTasksNotice, TaskRecurrence, TaskRecurrenceFrequency } from '../../shared/todoSummary'
@@ -647,6 +649,7 @@ export interface AgentCreateOptions {
   source?: 'local' | 'ssh'
   ssh?: SshConn
   context?: string
+  compareMode?: AgentCompareConfig
 }
 
 export interface AgentWorktreeForkInput {
@@ -757,6 +760,7 @@ export interface AgentSendInput {
   attachments?: AgentAttachment[]
   permissionMode?: AgentPermissionMode
   delivery?: 'normal' | 'queue' | 'steer'
+  compareMode?: AgentCompareConfig
 }
 
 export interface AgentPermissionDecision {
@@ -1159,6 +1163,10 @@ export interface LtApi {
     }>
     deleteDocumentDraft: (identity: DocumentDraftIdentity) => Promise<{ ok: boolean; error?: string }>
     copyInto: (destDir: string, srcPaths: string[]) => Promise<{ copied: string[] }>
+    adoptCompareVersion: (
+      versionPath: string,
+      options?: { targetPath?: string; removeVersion?: boolean }
+    ) => Promise<{ ok: boolean; targetPath?: string; error?: string }>
     move: (src: string, destDir: string) => Promise<{ ok: boolean; path?: string; error?: string }>
     rename: (path: string, name: string) => Promise<{ ok: boolean; path?: string; error?: string }>
     delete: (path: string) => Promise<{ ok: boolean; error?: string }>

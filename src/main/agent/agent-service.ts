@@ -2,11 +2,11 @@ import { normalizeMediaSelection, mediaSelectionText } from '../../shared/media'
 import type { IpcMain, WebContents } from 'electron'
 import { createHash, randomUUID } from 'crypto'
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'child_process'
-import { existsSync } from 'fs'
+import { copyFileSync, existsSync, mkdirSync } from 'fs'
 import { mkdir, realpath, stat } from 'fs/promises'
 import { homedir, tmpdir } from 'os'
 import { createRequire } from 'module'
-import { basename, dirname, join, relative, win32 } from 'path'
+import { basename, dirname, isAbsolute, join, relative, win32 } from 'path'
 import { readSessionTokenUsage, rememberSessionMeta, sessionDepartment } from '../sessions'
 import type { SessionDepartment } from '../workLogData'
 import {
@@ -23,6 +23,7 @@ import {
 import type {
   AgentAttachment,
   AgentCommandResult,
+  AgentCompareConfig,
   AgentCreateOptions,
   AgentContextUsage,
   AgentEvent,
@@ -52,6 +53,12 @@ import type {
 } from './agent-types'
 import { currentAgentContext, prependAgentContext } from './agentPrompt'
 import type { AgentWorkspaceContext } from '../../shared/agentWorkspaceContext'
+import {
+  buildCompareModePromptContext,
+  compareVersionPath,
+  compareVersionSuffix,
+  shouldRedirectCompareWritePath
+} from '../../shared/compareMode'
 import { isHomeLikeFolder } from '../../shared/caseWorkFolder'
 import { listTodos, getAgentMcpConnection, agentMcpAccountEpoch, onAgentMcpAccountChange } from '../jurisupport'
 import { MANAGED_MCP, MANAGED_MCP_ENV, managedToolName, managedToolDecision, managedMcpApproval, managedDisallowedTools, claudeManagedServers, codexManagedConfig, redactManagedSecrets, type ManagedMcpConnection } from './agentMcp'
@@ -134,6 +141,7 @@ interface AgentSession {
   ssh?: AgentSshConn
   context?: string
   workspaceContext?: AgentWorkspaceContext
+  compareMode?: AgentCompareConfig
   managedMcp?: ManagedMcpConnection
   projectMcp?: ProjectMcpConnection
   projectMcpReady?: boolean
@@ -3718,6 +3726,11 @@ function handleCodexApprovalRequest(
     grantRoot: stringValue(params.grantRoot),
     permissions: params.permissions
   }
+  const compareNote =
+    isFileChange && session.compareMode
+      ? `비교 모드: 원본 대신 _${(session.compareMode.versionSuffix || compareVersionSuffix(session.compareMode.provider)).trim().toLowerCase()} 버전 파일에 반영되는지 확인해 주세요.`
+      : undefined
+  const description = [stringValue(params.reason), compareNote].filter(Boolean).join('\n') || undefined
   const request: AgentPermissionRequest = {
     requestId,
     sessionId: session.id,
@@ -3726,7 +3739,7 @@ function handleCodexApprovalRequest(
     input,
     inputPreview: safeJsonPreview(input),
     title: isFileChange ? '파일 변경 승인' : '명령 실행 승인',
-    description: stringValue(params.reason)
+    description
   }
   emit(session, { type: 'permission:request', request })
   emit(session, { type: 'status', sessionId: session.id, status: 'waiting_permission' })
@@ -4589,10 +4602,22 @@ function handleRemotePermissionRequest(
     return true
   }
 
+  const preparedCompare = prepareCompareToolInput(session, toolName, input)
+  if (preparedCompare.redirected && preparedCompare.needsCopyFromOriginal) {
+    writeRemoteControlResponse(session, requestId, {
+      behavior: 'deny',
+      message: `비교 모드에서는 원본 파일(${preparedCompare.originalPath})을 직접 수정할 수 없습니다. 먼저 원본을 ${preparedCompare.targetPath}로 복사한 뒤 ${preparedCompare.targetPath}만 수정해 주세요.`,
+      toolUseID: toolUseId
+    })
+    return true
+  }
+  const effectiveInput = preparedCompare.input
+  const effectiveDescription = [stringValue(request.description), preparedCompare.note].filter(Boolean).join('\n') || undefined
+
   if (shouldAutoAllow(session, toolName)) {
     writeRemoteControlResponse(session, requestId, {
       behavior: 'allow',
-      updatedInput: input,
+      updatedInput: effectiveInput,
       toolUseID: toolUseId
     })
     return true
@@ -4603,11 +4628,11 @@ function handleRemotePermissionRequest(
     sessionId: session.id,
     toolUseId,
     toolName,
-    input,
-    inputPreview: safeJsonPreview(input),
+    input: effectiveInput,
+    inputPreview: safeJsonPreview(effectiveInput),
     title: stringValue(request.title),
     displayName: stringValue(request.display_name),
-    description: stringValue(request.description),
+    description: effectiveDescription,
     blockedPath: stringValue(request.blocked_path),
     decisionReason: stringValue(request.decision_reason)
   }
@@ -4631,7 +4656,7 @@ function handleRemotePermissionRequest(
   pending = {
     sessionId: session.id,
     toolUseId,
-    input,
+    input: effectiveInput,
     suggestions,
     timer,
     finish: (value, decision, emitWorking = false): void => {
@@ -5192,6 +5217,57 @@ function shouldAutoAllow(session: AgentSession, toolName: string): boolean {
   return false
 }
 
+const COMPARE_FILE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
+
+interface PreparedCompareToolInput {
+  input: Record<string, unknown>
+  redirected: boolean
+  originalPath?: string
+  targetPath?: string
+  needsCopyFromOriginal?: boolean
+  note?: string
+}
+
+function prepareCompareToolInput(
+  session: AgentSession,
+  toolName: string,
+  input: Record<string, unknown>
+): PreparedCompareToolInput {
+  if (!session.compareMode || !COMPARE_FILE_WRITE_TOOLS.has(toolName)) {
+    return { input, redirected: false }
+  }
+  const pathKey = toolName === 'NotebookEdit' ? 'notebook_path' : 'file_path'
+  const rawPath = stringValue(input[pathKey])
+  if (!rawPath) return { input, redirected: false }
+  const suffix = (session.compareMode.versionSuffix || compareVersionSuffix(session.compareMode.provider))
+    .trim()
+    .toLowerCase()
+  if (!shouldRedirectCompareWritePath(rawPath, suffix)) {
+    return { input, redirected: false }
+  }
+  const targetPath = compareVersionPath(rawPath, suffix)
+  if (targetPath === rawPath) return { input, redirected: false }
+  const originalName = basename(rawPath)
+  const targetName = basename(targetPath)
+  return {
+    input: { ...input, [pathKey]: targetPath },
+    redirected: true,
+    originalPath: rawPath,
+    targetPath,
+    needsCopyFromOriginal: toolName !== 'Write',
+    note: `비교 모드: 원본(${originalName}) 대신 ${targetName} 복사본에 반영합니다.`
+  }
+}
+
+function ensureLocalCompareCopy(session: AgentSession, prepared: PreparedCompareToolInput): void {
+  if (!prepared.redirected || !prepared.needsCopyFromOriginal || !prepared.originalPath || !prepared.targetPath) return
+  const originalAbs = isAbsolute(prepared.originalPath) ? prepared.originalPath : join(session.cwd, prepared.originalPath)
+  const targetAbs = isAbsolute(prepared.targetPath) ? prepared.targetPath : join(session.cwd, prepared.targetPath)
+  if (!existsSync(originalAbs) || existsSync(targetAbs)) return
+  mkdirSync(dirname(targetAbs), { recursive: true })
+  copyFileSync(originalAbs, targetAbs)
+}
+
 function requestPermission(
   session: AgentSession,
   toolName: string,
@@ -5223,10 +5299,22 @@ function requestPermission(
       if (!handled) resolve({ behavior: 'allow', updatedInput: input, toolUseID: options.toolUseID } as PermissionResult)
     })
   }
+  const preparedCompare = prepareCompareToolInput(session, toolName, input)
+  const effectiveInput = preparedCompare.input
+  const effectiveDescription = [options.description, preparedCompare.note].filter(Boolean).join('\n') || undefined
   if (shouldAutoAllow(session, toolName) || isDepartmentReadOnlyToolAllowed(session.activeDepartmentTools, toolName)) {
+    try {
+      ensureLocalCompareCopy(session, preparedCompare)
+    } catch (error) {
+      return Promise.resolve({
+        behavior: 'deny',
+        message: `비교 모드 복사본 생성에 실패했습니다: ${error instanceof Error ? error.message : String(error)}`,
+        toolUseID: options.toolUseID
+      } as PermissionResult)
+    }
     return Promise.resolve({
       behavior: 'allow',
-      updatedInput: input,
+      updatedInput: effectiveInput,
       toolUseID: options.toolUseID
     } as PermissionResult)
   }
@@ -5237,11 +5325,11 @@ function requestPermission(
     sessionId: session.id,
     toolUseId,
     toolName,
-    input,
-    inputPreview: safeJsonPreview(input),
+    input: effectiveInput,
+    inputPreview: safeJsonPreview(effectiveInput),
     title: options.title,
     displayName: options.displayName,
-    description: options.description,
+    description: effectiveDescription,
     blockedPath: options.blockedPath,
     decisionReason: options.decisionReason
   }
@@ -5262,6 +5350,19 @@ function requestPermission(
       clearTimeout(timer)
       options.signal.removeEventListener('abort', onAbort)
       session.pendingPermissions.delete(requestId)
+      if (decision === 'allow') {
+        try {
+          ensureLocalCompareCopy(session, preparedCompare)
+        } catch (error) {
+          emit(session, { type: 'permission:resolved', sessionId: session.id, requestId, decision: 'reject' })
+          resolve({
+            behavior: 'deny',
+            message: `비교 모드 복사본 생성에 실패했습니다: ${error instanceof Error ? error.message : String(error)}`,
+            toolUseID: toolUseId
+          } as PermissionResult)
+          return
+        }
+      }
       emit(session, { type: 'permission:resolved', sessionId: session.id, requestId, decision })
       if (emitWorking) emit(session, { type: 'status', sessionId: session.id, status: 'working' })
       resolve({ ...value, toolUseID: toolUseId } as PermissionResult)
@@ -5290,7 +5391,7 @@ function requestPermission(
     session.pendingPermissions.set(requestId, {
       sessionId: session.id,
       toolUseId,
-      input,
+      input: effectiveInput,
       suggestions: options.suggestions,
       finish,
       timer
@@ -5498,6 +5599,7 @@ export function createAgentSession(opts: AgentCreateOptions, webContents: WebCon
     if (cwdChangeError) return { ok: false, error: cwdChangeError }
     existing.context = opts.context?.trim() || existing.context
     if (opts.workspaceContext) existing.workspaceContext = opts.workspaceContext
+    if (opts.compareMode) existing.compareMode = opts.compareMode
     attach(existing, webContents)
     emit(existing, {
       type: 'session:init',
@@ -5546,6 +5648,7 @@ export function createAgentSession(opts: AgentCreateOptions, webContents: WebCon
     ssh: opts.ssh,
     context: opts.context?.trim() || undefined,
     workspaceContext: opts.workspaceContext,
+    compareMode: opts.compareMode,
     authStatus: provider === 'antigravity' ? undefined : 'checking',
     viewers: new Map(),
     pendingPermissions: new Map(),
@@ -6266,6 +6369,7 @@ function startAgentTurn(session: AgentSession, input: AgentSendInput, codexComma
   session.commandProbe?.abort()
   session.commandProbe = undefined
   if (input.permissionMode) session.permissionMode = input.permissionMode
+  if (input.compareMode) session.compareMode = input.compareMode
   const turnModel = session.model
   const sessionId = session.id
   const messageId = randomUUID()
@@ -6341,7 +6445,8 @@ function startAgentTurn(session: AgentSession, input: AgentSendInput, codexComma
         : session.context
       const deptContext = await activeSessionDepartmentContext(session).catch(() => ({ prompt: undefined, tools: undefined }))
       session.activeDepartmentTools = deptContext.tools
-      const context = [baseContext, projectContext, deptContext.prompt].filter(Boolean).join('\n\n')
+      const compareContext = session.compareMode ? buildCompareModePromptContext(session.compareMode) : undefined
+      const context = [baseContext, projectContext, deptContext.prompt, compareContext].filter(Boolean).join('\n\n')
       if (abortController.signal.aborted || session.running !== abortController || sessions.get(session.id) !== session) return
       const prompt = prependAgentContext(context, renderPrompt(input))
       if (session.source === 'ssh') {

@@ -1131,6 +1131,14 @@ const api = {
       ipcRenderer.invoke('fs:deleteDocumentDraft', identity),
     copyInto: (destDir: string, srcPaths: string[]): Promise<{ copied: string[] }> =>
       ipcRenderer.invoke('fs:copyInto', { destDir, srcPaths }),
+    adoptCompareVersion: (
+      versionPath: string,
+      options?: { targetPath?: string; removeVersion?: boolean }
+    ): Promise<{ ok: boolean; targetPath?: string; error?: string }> =>
+      ipcRenderer.invoke('fs:adoptCompareVersion', {
+        versionPath,
+        ...(options ?? {})
+      }),
     clipboardFiles: (): Promise<{ paths: string[]; formats: string[] }> =>
       ipcRenderer.invoke('fs:clipboardFiles'),
     saveClipboardImage: (data: Uint8Array, mimeType?: string): Promise<{ path: string }> =>
