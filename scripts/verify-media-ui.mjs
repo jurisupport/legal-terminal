@@ -57,12 +57,30 @@ async function electronCheck({ root, temp, output }) {
   const checks = []
   try {
     await wait("!!document.querySelector('.case-sidebar-trigger')", 'App ready')
-    win.setMinimumSize(0, 0)
-    for (let i = 0; i < 40; i++) {
+    win.setMinimumSize(320, 240)
+    let compactApplied = false
+    for (let i = 0; i < 20; i++) {
       if (win.isMaximized()) win.unmaximize()
+      win.setBounds({ x: 20, y: 40, width: 1024, height: 686 })
       win.setContentSize(1024, 658)
-      if (await run('return innerWidth<=1024 && innerHeight<=658').catch(() => false)) break
+      if (await run('return innerWidth<=1024 && innerHeight<=658').catch(() => false)) {
+        compactApplied = true
+        break
+      }
       await pause(100)
+    }
+    let emulatedCompact = false
+    if (!compactApplied) {
+      // macOS CI headless displays can clamp native BrowserWindow dimensions to 1280x800; emulate the exact compact viewport.
+      win.webContents.enableDeviceEmulation({
+        screenPosition: 'desktop',
+        screenSize: { width: 1024, height: 658 },
+        viewPosition: { x: 0, y: 0 },
+        deviceScaleFactor: 0,
+        viewSize: { width: 1024, height: 658 },
+        scale: 1
+      })
+      emulatedCompact = true
     }
     await wait('innerWidth<=1024 && innerHeight<=658', 'Compact display size applied')
     await run(`window.testButton = label => [...document.querySelectorAll('.media-viewer button')].find(item=>item.textContent.trim()===label && item.checkVisibility({checkVisibilityCSS:true})); window.testMedia = () => [...document.querySelectorAll('.media-viewer video,.media-viewer audio')].find(item=>item.checkVisibility({checkVisibilityCSS:true}));`)
@@ -153,6 +171,7 @@ async function electronCheck({ root, temp, output }) {
     checks.push('Compact window keeps pending media and a visible conversation with viewport-gated image loading')
     checks.push('Assistant Markdown image and video links display in the conversation')
 
+    if (emulatedCompact) win.webContents.disableDeviceEmulation()
     win.unmaximize()
     win.setSize(1280, 800)
     await pause(150)
