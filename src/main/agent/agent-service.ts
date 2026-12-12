@@ -864,6 +864,10 @@ function localClaudeAuthExecutable(): string {
   }
 }
 
+// Preserve the remote login shell's PATH precedence (e.g. ~/.local/bin standalone CLIs)
+// while still appending standard user/Homebrew fallback locations if missing.
+const REMOTE_FALLBACK_PATH = 'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin"'
+
 function remoteClaudeCommand(session: AgentSession): string {
   const mode = cliPermissionMode(session.permissionMode)
   const flags = [
@@ -883,7 +887,7 @@ function remoteClaudeCommand(session: AgentSession): string {
     .filter(Boolean)
     .join(' ')
   const inner = [
-    'PATH="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$PATH"',
+    REMOTE_FALLBACK_PATH,
     unsetClaudeAuthEnvCommand(),
     'export CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true',
     `cd ${shq(session.cwd)} || exit`,
@@ -904,7 +908,7 @@ function remoteClaudeSlashProbeCommand(session: AgentSession): string {
     shellArgFlag('--effort', claudeEffort(session.reasoningEffort)).trim()
   ].filter(Boolean).join(' ')
   const inner = [
-    'PATH="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$PATH"',
+    REMOTE_FALLBACK_PATH,
     unsetClaudeAuthEnvCommand(),
     `cd ${shq(session.cwd)} || exit`,
     'claude_bin=$(command -v claude 2>/dev/null || true)',
@@ -916,7 +920,7 @@ function remoteClaudeSlashProbeCommand(session: AgentSession): string {
 
 function remoteClaudeUsageCommand(): string {
   const inner = [
-    'PATH="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$PATH"',
+    REMOTE_FALLBACK_PATH,
     unsetClaudeAuthEnvCommand(),
     'cd "${TMPDIR:-/tmp}" || exit',
     'claude_bin=$(command -v claude 2>/dev/null || true)',
@@ -935,7 +939,7 @@ function remoteCodexCommand(session: AgentSession, protectExecution = false, dir
     ? 'if "$codex_bin" app-server daemon bootstrap --remote-control </dev/null >/dev/null 2>&1; then exec "$codex_bin" app-server proxy; fi; exec "$codex_bin" app-server'
     : `exec ${executable} app-server`
   const inner = [
-    'PATH="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$PATH"',
+    REMOTE_FALLBACK_PATH,
     `cd ${shq(session.cwd)} || exit`,
     remoteCaseHomeGuard(session),
     'codex_bin=$(command -v codex 2>/dev/null || true)',
@@ -948,7 +952,7 @@ function remoteCodexCommand(session: AgentSession, protectExecution = false, dir
 
 function remoteCodexAuthCommand(): string {
   const inner = [
-    'PATH="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$PATH"',
+    REMOTE_FALLBACK_PATH,
     'codex_bin=$(command -v codex 2>/dev/null || true)',
     'if [ -z "$codex_bin" ]; then echo "codex command not found on remote PATH" >&2; exit 127; fi',
     '"$codex_bin" logout >/dev/null 2>&1 || true',
@@ -959,7 +963,7 @@ function remoteCodexAuthCommand(): string {
 
 function remoteCodexAuthStatusCommand(): string {
   const inner = [
-    'PATH="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$PATH"',
+    REMOTE_FALLBACK_PATH,
     'codex_bin=$(command -v codex 2>/dev/null || true)',
     'if [ -z "$codex_bin" ]; then echo "codex command not found on remote PATH" >&2; exit 127; fi',
     'exec "$codex_bin" login status'
@@ -969,7 +973,7 @@ function remoteCodexAuthStatusCommand(): string {
 
 function remoteClaudeAuthCommand(): string {
   const inner = [
-    'PATH="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$PATH"',
+    REMOTE_FALLBACK_PATH,
     unsetClaudeAuthEnvCommand(),
     'claude_bin=$(command -v claude 2>/dev/null || true)',
     'if [ -z "$claude_bin" ]; then echo "claude command not found on remote PATH" >&2; exit 127; fi',
@@ -993,7 +997,7 @@ function remoteClaudeAuthPortCommand(pid: number): string {
 
 function remoteClaudeAuthStatusCommand(): string {
   const inner = [
-    'PATH="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$PATH"',
+    REMOTE_FALLBACK_PATH,
     unsetClaudeAuthEnvCommand(),
     'claude_bin=$(command -v claude 2>/dev/null || true)',
     'if [ -z "$claude_bin" ]; then echo "claude command not found on remote PATH" >&2; exit 127; fi',
@@ -1017,12 +1021,21 @@ export function cleanEnv(
   }
   env.CLAUDE_AGENT_SDK_CLIENT_APP = `legal-terminal/${sourceEnv.npm_package_version ?? 'dev'}`
   if (platform !== 'win32') {
-    env.PATH = [
-      '/opt/homebrew/bin',
-      '/usr/local/bin',
-      '/opt/local/bin',
-      env.PATH
-    ].filter(Boolean).join(':')
+    const localBin = sourceEnv.HOME ? `${sourceEnv.HOME.replace(/\/+$/, '')}/.local/bin` : undefined
+    const existing = (env.PATH ?? '').split(':').filter(Boolean)
+    const firstSystemIndex = existing.findIndex((dir) => ['/usr/bin', '/bin', '/usr/sbin', '/sbin'].includes(dir))
+    const userPrefix = firstSystemIndex === -1 ? existing : existing.slice(0, firstSystemIndex)
+    const rest = firstSystemIndex === -1 ? [] : existing.slice(firstSystemIndex)
+    env.PATH = Array.from(
+      new Set([
+        ...userPrefix,
+        ...(localBin ? [localBin] : []),
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        '/opt/local/bin',
+        ...rest
+      ])
+    ).join(':')
   }
   return env
 }
@@ -3092,7 +3105,7 @@ async function localSideQuery(prompt: string): Promise<SideQueryOutcome> {
 
 function remoteClaudeSideQueryCommand(): string {
   const inner = [
-    'PATH="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$PATH"',
+    REMOTE_FALLBACK_PATH,
     unsetClaudeAuthEnvCommand(),
     'cd "${TMPDIR:-/tmp}" || exit',
     'claude_bin=$(command -v claude 2>/dev/null || true)',

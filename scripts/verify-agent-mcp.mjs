@@ -96,6 +96,7 @@ assert.equal(signal.aborted,true);assert.equal(s.managedAccountInvalid,true);ass
 // SSH token travels as the first stdin line, never in the shell command or process argv.
 epoch=1;s=session('codex');s.provider='codex';s.source='ssh';s.ssh={host:'test',user:'test',remoteControl:true};s.managedMcp=connection
 const command=api.remoteCodexCommand(s);assert.equal(command.includes(token),false);assert.ok(command.includes(`read -r ${mcp.MANAGED_MCP_ENV}`));assert.equal(command.includes('daemon bootstrap'),false)
+assert.ok(command.includes('PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin"'))
 nextProcess=new FakeProcess();api.startCodexProcess(s)
 assert.equal(JSON.stringify(launches.at(-1)[1]).includes(token),false)
 assert.ok(calls.some(c=>c[0]==='stdin'&&c[1]===token+'\n'))

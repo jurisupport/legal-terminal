@@ -443,7 +443,7 @@ except Exception as error:
 
 function remoteCommand(): string {
   const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`
-  const command = `PATH="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$PATH"; exec python3 -u -c ${quote(REMOTE_AGENT_BROKER)}`
+  const command = `PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin"; exec python3 -u -c ${quote(REMOTE_AGENT_BROKER)}`
   return `exec $SHELL -ilc ${quote(command)}`
 }
 
