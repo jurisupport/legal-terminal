@@ -926,13 +926,13 @@ function remoteClaudeUsageCommand(): string {
   return `exec $SHELL -ilc ${shq(inner)}`
 }
 
-function remoteCodexCommand(session: AgentSession, protectExecution = false): string {
+function remoteCodexCommand(session: AgentSession, protectExecution = false, direct = false): string {
   const executable = protectExecution ? `${agentExecutionCommand(session)} "$codex_bin"` : '"$codex_bin"'
   const tokenEnvs = [...(session.projectMcp ? [PROJECT_MCP_ENV] : []), ...(session.managedMcp ? [MANAGED_MCP_ENV] : [])]
   const launch = tokenEnvs.length
     ? `set +x; ${tokenEnvs.map(name => `IFS= read -r ${name} || exit 1; export ${name}`).join('; ')}; exec ${executable} app-server`
-    : session.ssh?.remoteControl && !protectExecution
-    ? 'if "$codex_bin" app-server daemon bootstrap --remote-control >/dev/null 2>&1; then exec "$codex_bin" app-server proxy; fi; exec "$codex_bin" app-server'
+    : session.ssh?.remoteControl && !protectExecution && !direct
+    ? 'if "$codex_bin" app-server daemon bootstrap --remote-control </dev/null >/dev/null 2>&1; then exec "$codex_bin" app-server proxy; fi; exec "$codex_bin" app-server'
     : `exec ${executable} app-server`
   const inner = [
     'PATH="/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$PATH"',
@@ -1254,15 +1254,24 @@ function refreshAgentAuthStatus(session: AgentSession): void {
       emitAuthStatus(session, 'error', error instanceof Error ? sshErrorMessage(error) : String(error))
       return
     }
+    proc.stdin.end()
     let output = ''
     const append = (chunk: Buffer): void => {
       output += cleanProcessText(chunk.toString('utf8'))
     }
     proc.stdout.on('data', append)
     proc.stderr.on('data', append)
-    let failedToStart = false
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      proc.kill()
+      emitAuthStatus(session, 'error', 'Codex 로그인 상태 확인 시간이 초과되었습니다.')
+    }, 20_000)
     proc.on('error', (error) => {
-      failedToStart = true
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
       emitAuthStatus(
         session,
         (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'unavailable' : 'error',
@@ -1270,7 +1279,9 @@ function refreshAgentAuthStatus(session: AgentSession): void {
       )
     })
     proc.on('close', (code) => {
-      if (failedToStart) return
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
       const loggedIn = loggedInFromAuthStatusOutput(output)
       if (loggedIn === true) {
         emitAuthStatus(session, 'authenticated')
@@ -1308,15 +1319,24 @@ function refreshAgentAuthStatus(session: AgentSession): void {
     return
   }
 
+  proc.stdin.end()
   let output = ''
   const append = (chunk: Buffer): void => {
     output = (output + cleanProcessText(chunk.toString('utf8'))).slice(-6000)
   }
   proc.stdout.on('data', append)
   proc.stderr.on('data', append)
-  let failedToStart = false
+  let settled = false
+  const timer = setTimeout(() => {
+    if (settled) return
+    settled = true
+    proc.kill()
+    emitAuthStatus(session, 'error', 'Claude 로그인 상태 확인 시간이 초과되었습니다.')
+  }, 20_000)
   proc.on('error', (error) => {
-    failedToStart = true
+    if (settled) return
+    settled = true
+    clearTimeout(timer)
     emitAuthStatus(
       session,
       (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'unavailable' : 'error',
@@ -1324,7 +1344,9 @@ function refreshAgentAuthStatus(session: AgentSession): void {
     )
   })
   proc.on('close', (code) => {
-    if (failedToStart) return
+    if (settled) return
+    settled = true
+    clearTimeout(timer)
     const loggedIn = loggedInFromAuthStatusOutput(output)
     if (loggedIn === true) {
       emitAuthStatus(session, 'authenticated')
@@ -3475,17 +3497,49 @@ function codexNotify(session: AgentSession, method: string, params?: unknown): v
   codexSend(session, params === undefined ? { method } : { method, params })
 }
 
-function codexRequest(session: AgentSession, method: string, params?: unknown): Promise<unknown> {
+function codexRequest(
+  session: AgentSession,
+  method: string,
+  params?: unknown,
+  timeoutMs?: number
+): Promise<unknown> {
   const id = (session.codexRequestSeq ?? 0) + 1
   session.codexRequestSeq = id
   if (!session.codexPending) session.codexPending = new Map()
   return new Promise((resolve, reject) => {
-    session.codexPending!.set(id, { resolve, reject, method })
+    let settled = false
+    const timer =
+      typeof timeoutMs === 'number' && timeoutMs > 0
+        ? setTimeout(() => {
+            if (settled) return
+            settled = true
+            session.codexPending?.delete(id)
+            if (!session.running && session.codexProcess && !session.codexExecutionProtected) {
+              const hung = session.codexProcess
+              session.codexProcess = undefined
+              session.codexInitialized = false
+              session.codexThreadReady = false
+              hung.kill()
+            }
+            reject(new Error(`Codex 요청(${method}) 시간이 초과되었습니다.`))
+          }, timeoutMs)
+        : undefined
+    const done = (fn: () => void): void => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      fn()
+    }
+    session.codexPending!.set(id, {
+      resolve: (value) => done(() => resolve(value)),
+      reject: (error) => done(() => reject(error)),
+      method
+    })
     try {
       codexSend(session, params === undefined ? { id, method } : { id, method, params })
     } catch (error) {
       session.codexPending!.delete(id)
-      reject(error instanceof Error ? error : new Error(String(error)))
+      done(() => reject(error instanceof Error ? error : new Error(String(error))))
     }
   })
 }
@@ -3514,7 +3568,12 @@ function codexMaybeModel(session: AgentSession, includeEffort = false): Record<s
   }
 }
 
-function startCodexProcess(session: AgentSession, protectExecution = false, restoring?: RemoteAgentRunInfo): void {
+function startCodexProcess(
+  session: AgentSession,
+  protectExecution = false,
+  restoring?: RemoteAgentRunInfo,
+  direct = false
+): void {
   if (projectWorkspaceUpdating(session)) throw new Error(PROJECT_WORKSPACE_UPDATING)
   if (session.codexProcess) {
     if (protectExecution && !session.codexExecutionProtected) throw new Error('실행 연결이 변경되었습니다. 다시 보내 주세요.')
@@ -3533,7 +3592,7 @@ function startCodexProcess(session: AgentSession, protectExecution = false, rest
       ? protectExecution && session.remoteRunMetadata
         ? new RemoteAgentTransport({ ...remoteOptions(session),
             ...(restoring ? { runId: restoring.runId } : { command: remoteCodexCommand(session, true), metadata: session.remoteRunMetadata }) })
-        : spawn(sshBin, [...sshArgs(session.ssh, { usage: 'interactive' }), remoteCodexCommand(session, protectExecution)], {
+        : spawn(sshBin, [...sshArgs(session.ssh, { usage: 'interactive' }), remoteCodexCommand(session, protectExecution, direct)], {
           windowsHide: true,
           env: cleanEnv()
         })
@@ -3612,9 +3671,7 @@ function startCodexProcess(session: AgentSession, protectExecution = false, rest
 async function stopCodexProcess(session: AgentSession, proc = session.codexProcess): Promise<void> {
   if (!proc || (session.detached && durableProcess(proc)) || ((proc.exitCode != null || proc.signalCode != null) && session.codexProcess !== proc)) return
   await new Promise<void>((resolve) => {
-    // A project tunnel can fail with an MCP call pending; EOF must not wait forever.
-    const timer = session.source === 'ssh' && session.workspaceContext?.kind === 'project'
-      ? setTimeout(() => proc.kill(), 3000) : undefined
+    const timer = session.source === 'ssh' ? setTimeout(() => proc.kill(), 3000) : undefined
     proc.once('close', () => { clearTimeout(timer); resolve() })
     if (!proc.stdin.destroyed && !proc.stdin.writableEnded) proc.stdin.end()
   })
@@ -3676,18 +3733,36 @@ async function ensureCodexThread(session: AgentSession, protectExecution = false
   return threadId
 }
 
-async function ensureCodexInitialized(session: AgentSession): Promise<void> {
+async function ensureCodexInitialized(
+  session: AgentSession,
+  options?: { direct?: boolean; timeoutMs?: number }
+): Promise<void> {
   if (session.codexInitialized && session.codexProcess) return
-  startCodexProcess(session)
+  startCodexProcess(session, false, undefined, Boolean(options?.direct))
   const proc = session.codexProcess
-  await codexRequest(session, 'initialize', {
-    clientInfo: {
-      name: 'legal_terminal',
-      title: 'Legal Terminal',
-      version: process.env.npm_package_version ?? 'dev'
-    },
-    capabilities: { experimentalApi: true }
-  })
+  try {
+    await codexRequest(
+      session,
+      'initialize',
+      {
+        clientInfo: {
+          name: 'legal_terminal',
+          title: 'Legal Terminal',
+          version: process.env.npm_package_version ?? 'dev'
+        },
+        capabilities: { experimentalApi: true }
+      },
+      options?.timeoutMs
+    )
+  } catch (error) {
+    if (session.codexProcess === proc && !session.running) {
+      session.codexProcess = undefined
+      session.codexInitialized = false
+      session.codexThreadReady = false
+      proc?.kill()
+    }
+    throw error
+  }
   if (session.codexProcess !== proc) throw new Error('실행 연결이 변경되었습니다. 다시 보내 주세요.')
   codexNotify(session, 'initialized')
   session.codexInitialized = true
@@ -5897,16 +5972,21 @@ export async function listAgentModels(sessionId: string): Promise<AgentModelList
     }
   }
   try {
-    await ensureCodexInitialized(session)
+    await ensureCodexInitialized(session, { direct: true, timeoutMs: 20_000 })
     const models: AgentModelOption[] = []
     let cursor: string | null | undefined
     for (let page = 0; page < 5; page++) {
       const result = asRecord(
-        await codexRequest(session, 'model/list', {
-          cursor,
-          limit: 50,
-          includeHidden: false
-        })
+        await codexRequest(
+          session,
+          'model/list',
+          {
+            cursor,
+            limit: 50,
+            includeHidden: false
+          },
+          20_000
+        )
       )
       for (const item of unknownArray(result?.data)) {
         const option = codexModelOption(item)
@@ -5918,7 +5998,7 @@ export async function listAgentModels(sessionId: string): Promise<AgentModelList
     const configResult = asRecord(await codexRequest(session, 'config/read', {
       cwd: session.cwd,
       includeLayers: false
-    }).catch(() => undefined))
+    }, 10_000).catch(() => undefined))
     const config = asRecord(configResult?.config)
     const configuredModel = stringValue(config?.model)
     if (configuredModel) {

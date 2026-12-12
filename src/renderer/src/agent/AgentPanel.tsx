@@ -2312,6 +2312,7 @@ export default function AgentPanel({
     setAuthInput('')
     setAttachments([])
     setQuotedMessage(null)
+    setSessionReady(false)
     setAuthStatus(usesAgentAuth ? 'checking' : 'unavailable')
     setAuthStatusMessage('')
     setModelOptions([])
@@ -4003,10 +4004,19 @@ export default function AgentPanel({
     if (!result.ok) setError(result.error ?? `${agentLabel} 로그인 입력을 보낼 수 없습니다.`)
   }
 
-  const loadModelOptions = useCallback(async (): Promise<void> => {
-    if (modelLoadStartedRef.current) return
+  const loadModelOptions = useCallback(async (force = false): Promise<void> => {
+    if (!force && modelLoadStartedRef.current) return
     modelLoadStartedRef.current = true
     setModelLoading(true)
+    if (inlineSession.creation) {
+      const created = await inlineSession.creation.catch(() => ({ ok: false }))
+      if (!inlineSession.active) return
+      if (!created.ok) {
+        setModelLoading(false)
+        modelLoadStartedRef.current = false
+        return
+      }
+    }
     const result = await window.lt.agent.models(id).catch((error): Awaited<ReturnType<typeof window.lt.agent.models>> => ({
       ok: false, error: String(error instanceof Error ? error.message : error)
     }))
@@ -4032,7 +4042,7 @@ export default function AgentPanel({
   const openModelPicker = async (): Promise<void> => {
     setError('')
     setModelPickerOpen(true)
-    await loadModelOptions()
+    await loadModelOptions(modelOptions.length === 0 && !modelLoading)
   }
 
   const chooseModel = async (model?: string, reasoningEffort?: string): Promise<void> => {
@@ -5065,7 +5075,19 @@ export default function AgentPanel({
         <div className="agent-model-picker">
           <div className="agent-model-picker-head">
             <span>{agentLabel} 모델</span>
-            <button type="button" onClick={() => setModelPickerOpen(false)}>닫기</button>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                disabled={modelLoading}
+                onClick={() => {
+                  setError('')
+                  void loadModelOptions(true)
+                }}
+              >
+                {modelLoading ? '불러오는 중…' : '새로고침'}
+              </button>
+              <button type="button" onClick={() => setModelPickerOpen(false)}>닫기</button>
+            </div>
           </div>
           <div className="agent-model-current">
             {isAntigravity ? '다음 요청 모델: ' : '현재 세션: '}{isAntigravity && !selectedModel ? 'CLI 기본값' : resumedModelLabel ?? currentModel.modelLabel}
