@@ -1254,7 +1254,7 @@ function refreshAgentAuthStatus(session: AgentSession): void {
       emitAuthStatus(session, 'error', error instanceof Error ? sshErrorMessage(error) : String(error))
       return
     }
-    proc.stdin.end()
+    proc.stdin?.end?.()
     let output = ''
     const append = (chunk: Buffer): void => {
       output += cleanProcessText(chunk.toString('utf8'))
@@ -1262,16 +1262,19 @@ function refreshAgentAuthStatus(session: AgentSession): void {
     proc.stdout.on('data', append)
     proc.stderr.on('data', append)
     let settled = false
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      proc.kill()
-      emitAuthStatus(session, 'error', 'Codex 로그인 상태 확인 시간이 초과되었습니다.')
-    }, 20_000)
+    const timer =
+      typeof setTimeout === 'function'
+        ? setTimeout(() => {
+            if (settled) return
+            settled = true
+            proc.kill?.()
+            emitAuthStatus(session, 'error', 'Codex 로그인 상태 확인 시간이 초과되었습니다.')
+          }, 20_000)
+        : undefined
     proc.on('error', (error) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
       emitAuthStatus(
         session,
         (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'unavailable' : 'error',
@@ -1281,7 +1284,7 @@ function refreshAgentAuthStatus(session: AgentSession): void {
     proc.on('close', (code) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
       const loggedIn = loggedInFromAuthStatusOutput(output)
       if (loggedIn === true) {
         emitAuthStatus(session, 'authenticated')
@@ -1319,7 +1322,7 @@ function refreshAgentAuthStatus(session: AgentSession): void {
     return
   }
 
-  proc.stdin.end()
+  proc.stdin?.end?.()
   let output = ''
   const append = (chunk: Buffer): void => {
     output = (output + cleanProcessText(chunk.toString('utf8'))).slice(-6000)
@@ -1327,16 +1330,19 @@ function refreshAgentAuthStatus(session: AgentSession): void {
   proc.stdout.on('data', append)
   proc.stderr.on('data', append)
   let settled = false
-  const timer = setTimeout(() => {
-    if (settled) return
-    settled = true
-    proc.kill()
-    emitAuthStatus(session, 'error', 'Claude 로그인 상태 확인 시간이 초과되었습니다.')
-  }, 20_000)
+  const timer =
+    typeof setTimeout === 'function'
+      ? setTimeout(() => {
+          if (settled) return
+          settled = true
+          proc.kill?.()
+          emitAuthStatus(session, 'error', 'Claude 로그인 상태 확인 시간이 초과되었습니다.')
+        }, 20_000)
+      : undefined
   proc.on('error', (error) => {
     if (settled) return
     settled = true
-    clearTimeout(timer)
+    if (timer) clearTimeout(timer)
     emitAuthStatus(
       session,
       (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'unavailable' : 'error',
@@ -1346,7 +1352,7 @@ function refreshAgentAuthStatus(session: AgentSession): void {
   proc.on('close', (code) => {
     if (settled) return
     settled = true
-    clearTimeout(timer)
+    if (timer) clearTimeout(timer)
     const loggedIn = loggedInFromAuthStatusOutput(output)
     if (loggedIn === true) {
       emitAuthStatus(session, 'authenticated')
