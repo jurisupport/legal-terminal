@@ -465,9 +465,11 @@ function SessionDetailDialog({
     const transcriptProvider: AgentProvider | null =
       item.provider === 'antigravity'
         ? 'antigravity'
-        : !item.provider || item.provider === 'claude'
-          ? 'claude'
-          : null
+        : item.provider === 'codex'
+          ? 'codex'
+          : !item.provider || item.provider === 'claude'
+            ? 'claude'
+            : null
     const canFetchLive = Boolean(item.isLive && item.tabId && window.lt?.agent?.snapshot)
     const canFetchDisk = Boolean(transcriptProvider && window.lt?.sessions?.transcript)
     if (!canFetchLive && (!item.sessionId || !canFetchDisk)) {
@@ -497,7 +499,7 @@ function SessionDetailDialog({
         const effectiveSessionId = item.sessionId || snapshotSession?.resumeSessionId
         if (effectiveSessionId && canFetchDisk && transcriptProvider) {
           const res = await window.lt.sessions
-            .transcript(effectiveSessionId, ssh, transcriptProvider === 'antigravity' ? 'antigravity' : undefined)
+            .transcript(effectiveSessionId, ssh, transcriptProvider)
             .catch(() => null)
           if (alive) setTranscript(res)
         }

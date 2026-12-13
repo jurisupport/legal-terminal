@@ -492,6 +492,7 @@ interface AppSettings {
   officeProfile?: OfficeProfileSettings
   draftsRoot?: string
   recordsRoot?: string
+  downloadDir?: string
   caseOpenTarget?: string
   pdfZoom?: string
   termFont?: string
@@ -959,6 +960,7 @@ const api = {
     info: (): Promise<{
       version: string
       homeDirectory: string
+      downloadsDirectory: string
       platform: string
       versions: { electron: string; node: string; chrome: string }
     }> => ipcRenderer.invoke('app:info'),

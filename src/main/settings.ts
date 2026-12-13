@@ -59,6 +59,8 @@ export interface Settings {
   draftsRoot?: string
   /** 소송기록 루트 — 사건별 전자소송기록 폴더가 하위에 존재 */
   recordsRoot?: string
+  /** 파일 다운로드 기본 저장 폴더 — 미설정 시 OS 다운로드 폴더 사용 */
+  downloadDir?: string
   /** 사건 대시보드에서 좌클릭 기본 열기 대상: local 또는 remote:<sshProfileId> */
   caseOpenTarget?: string
   /** 앱 테마: 'dark' (기본) | 'light' | 'sepia' | 'system' */

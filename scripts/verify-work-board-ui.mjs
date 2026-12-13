@@ -112,14 +112,8 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
   const downloads = path.join(temp, 'downloads')
   fs.mkdirSync(downloads,{recursive:true})
   app.setPath('downloads', downloads)
-  let saveRequest = null
-  dialog.showSaveDialog = async (parent, options) => {
-    assert.ok(saveRequest, 'only explicitly requested downloads can open a save dialog')
-    assert.equal(parent, win)
-    assert.equal(path.basename(options.defaultPath), saveRequest.name)
-    const { destination, cancel } = saveRequest
-    saveRequest = null
-    return { canceled:cancel, filePath:cancel ? '' : destination }
+  dialog.showSaveDialog = async () => {
+    throw new Error('direct downloads must not open a save dialog')
   }
   const external = []
   shell.openExternal = async url => { external.push(url) }
@@ -826,19 +820,11 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
     assert.equal(queries.length, providerRuns, 'takeover does not execute approved or blocked work again')
     // A synced pre-native todo card has a permission marker but no business report.
     listMode = 'rows'
-    async function saveFromCard(selector, buttonText, source, cancel = false) {
-      const name = path.basename(source)
-      const destination = path.join(downloads, name)
+    async function saveFromCard(selector, buttonText, source, expectedName = path.basename(source)) {
+      const destination = path.join(downloads, expectedName)
       const original = fs.readFileSync(source)
-      saveRequest = {name,destination,cancel}
       await click(selector, buttonText)
-      await wait(() => !saveRequest, 'native save dialog: ' + name)
-      if (cancel) {
-        await wait(() => evaluate("document.querySelector('.wb-dialog')?.innerText.includes('다운로드를 취소했습니다.')"), 'cancel acknowledged')
-        assert.equal(fs.existsSync(destination),false,'cancel creates no file')
-      } else {
-        await wait(() => fs.existsSync(destination) && fs.readFileSync(destination).equals(original), 'download preserves bytes: ' + name)
-      }
+      await wait(() => fs.existsSync(destination) && fs.readFileSync(destination).equals(original), 'download preserves bytes: ' + expectedName)
     }
     async function verifyReadReferences(oldTitle) {
       const htmlName = '진행중사건목록_20261117.html'
@@ -858,8 +844,8 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
 
       const source = path.join(formerBoardWorkspace,htmlName)
       const downloadButton = name => section + ' button[aria-label="' + name + ' 다운로드"]'
-      await saveFromCard(downloadButton(htmlName),'',source,true)
       await saveFromCard(downloadButton(htmlName),'',source)
+      await saveFromCard(downloadButton(htmlName),'',source, htmlName.replace('.html', ' (1).html'))
       await click(section + ' button',htmlName + ' 열기')
       let viewer
       await wait(() => {

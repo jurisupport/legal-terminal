@@ -8,9 +8,15 @@ const panel = ast('../src/renderer/src/agent/AgentPanel.tsx')
 const sessions = ast('../src/main/sessions.ts')
 const compile = (source, context, result) => Function(...Object.keys(context),
   ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText + `\nreturn ${result}`)(...Object.values(context))
-const helpers = (source, names) => source.statements.filter(node => names.includes(node.name?.text)).map(node => node.getText(source)).join('\n')
+const helpers = (source, names) => source.statements.filter(node => names.includes(node.name?.text)).map(node => node.getText(source).replace(/^export\s+/, '')).join('\n')
 const parse = compile(helpers(sessions, ['parseTranscriptMessages', 'extractTranscriptText', 'clipTranscriptText', 'recordValue']),
   { cleanUserInstruction, MAX_SESSION_HISTORY_MESSAGES: 100, MAX_SESSION_MESSAGE_CHARS: 20000 }, 'parseTranscriptMessages')
+const parseAntigravity = compile(helpers(sessions, [
+  'parseAntigravityTranscriptMessages', 'extractAntigravityUserText', 'unquoteToolArg', 'isInternalAntigravityPath', 'clipTranscriptText', 'recordValue'
+]), { cleanUserInstruction, MAX_SESSION_HISTORY_MESSAGES: 100, MAX_SESSION_MESSAGE_CHARS: 20000 }, 'parseAntigravityTranscriptMessages')
+const parseCodex = compile(helpers(sessions, [
+  'parseCodexTranscriptMessages', 'extractCodexMessageText', 'isCodexBootstrapUserMessage', 'clipTranscriptText', 'recordValue'
+]), { cleanUserInstruction, MAX_SESSION_HISTORY_MESSAGES: 100, MAX_SESSION_MESSAGE_CHARS: 20000 }, 'parseCodexTranscriptMessages')
 const { mergeTranscriptTimeline, transcriptToTimeline } = compile(helpers(panel, ['mergeTranscriptTimeline', 'transcriptToTimeline']), {}, '({ mergeTranscriptTimeline, transcriptToTimeline })')
 const history = messages => transcriptToTimeline({ sessionId: 'shared-session', messages }, 'Claude')
 const user = (id, text = '반복 질문') => ({ id, role: 'user', text })
@@ -59,6 +65,63 @@ const retry = mergeTranscriptTimeline(failed, first)
 assert.equal(retry.filter(x => x.kind === 'user').length, 2, 'a failed PC request and a phone retry are different turns')
 assert.equal(retry.at(-1).text, '답변', 'a retry answer cannot be hidden by a same-text failed request')
 
+// Antigravity & Codex assign disk transcript IDs without client user UUIDs; PC turns must bind cleanly without duplicating.
+const agPhoneHistory = transcriptToTimeline({
+  sessionId: 'ag-shared',
+  ...parseAntigravity([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-13T12:00:00Z', content: '<USER_REQUEST>\n이메일 확인해줘\n</USER_REQUEST>' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', created_at: '2026-12-13T12:01:00Z', model: 'gemini-4-neon-high', content: '이메일 3통을 확인했습니다.' }
+  ].map(JSON.stringify).join('\n'), 'ag-shared')
+}, 'Antigravity')
+assert.equal(agPhoneHistory.length, 2)
+let agItems = mergeTranscriptTimeline([], agPhoneHistory)
+const agPcTool = { id: 'ag-tool', kind: 'process', processSteps: [{ id: 'search', status: 'done' }] }
+agItems = [
+  ...agItems,
+  { id: 'pc-ag-user-1', kind: 'user', text: '진행상황 확인해봐' },
+  agPcTool,
+  { id: 'pc-ag-ans-1', kind: 'assistant', text: '추가 회신은 없습니다.', status: 'done' }
+]
+const agAfterPcAndPhone = transcriptToTimeline({
+  sessionId: 'ag-shared',
+  ...parseAntigravity([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-13T12:00:00Z', content: '<USER_REQUEST>\n이메일 확인해줘\n</USER_REQUEST>' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', created_at: '2026-12-13T12:01:00Z', model: 'gemini-4-neon-high', content: '이메일 3통을 확인했습니다.' },
+    { step_index: 11, type: 'USER_INPUT', created_at: '2026-12-13T12:02:00Z', content: '<USER_REQUEST>\n<legal-terminal-case-context>\n{}\n</legal-terminal-case-context>\n<legal-terminal-user-request>\n진행상황 확인해봐\n</legal-terminal-user-request>\n</USER_REQUEST>' },
+    { step_index: 12, type: 'PLANNER_RESPONSE', created_at: '2026-12-13T12:02:30Z', model: 'gemini-4-neon-high', content: '잠시 확인 중입니다.' },
+    { step_index: 13, type: 'PLANNER_RESPONSE', created_at: '2026-12-13T12:03:00Z', model: 'gemini-4-neon-high', content: '추가 회신은 없습니다.' },
+    { step_index: 14, type: 'USER_INPUT', created_at: '2026-12-13T12:04:00Z', content: '<USER_REQUEST>\n진행상황 확인해봐\n</USER_REQUEST>' },
+    { step_index: 15, type: 'PLANNER_RESPONSE', created_at: '2026-12-13T12:04:30Z', model: 'gemini-4-neon-high', content: '추가 회신은 없습니다.' }
+  ].map(JSON.stringify).join('\n'), 'ag-shared')
+}, 'Antigravity')
+agItems = mergeTranscriptTimeline(agItems, agAfterPcAndPhone)
+assert.equal(agItems.filter(x => x.kind === 'user').length, 3, 'PC Antigravity turn binds cleanly and repeated phone turn appends')
+assert.equal(agItems.filter(x => x.kind === 'assistant').length, 3, 'multi-block PC Antigravity response must not duplicate')
+assert.equal(agItems.find(x => x.id === 'ag-tool'), agPcTool, 'local Antigravity tool steps are preserved')
+assert.equal(mergeTranscriptTimeline(agItems, agAfterPcAndPhone), agItems, 'subsequent Antigravity polls are idempotent')
+
+// Fresh PC Antigravity turn followed by phone turn must not duplicate the initial PC turn on first poll.
+const freshAgPc = [
+  { id: 'fresh-u1', kind: 'user', text: '이메일 확인해줘' },
+  { id: 'fresh-a1', kind: 'assistant', text: '이메일 3통을 확인했습니다.', status: 'done' }
+]
+const freshMerged = mergeTranscriptTimeline(freshAgPc, agPhoneHistory)
+assert.equal(freshMerged.filter(x => x.kind === 'user').length, 1, 'fresh PC turn binds to first Antigravity transcript poll')
+assert.equal(freshMerged.filter(x => x.kind === 'assistant').length, 1)
+
+// Codex transcript parser skips bootstrap instructions and extracts real user/assistant turns + model.
+const codexParsed = parseCodex([
+  { type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+  { type: 'response_item', timestamp: '2026-12-13T09:18:15.200Z', payload: { type: 'message', id: 'msg_boot', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions\n<INSTRUCTIONS>rules</INSTRUCTIONS>' }] } },
+  { type: 'response_item', timestamp: '2026-12-13T09:18:15.206Z', payload: { type: 'message', id: 'msg_u1', role: 'user', content: [{ type: 'input_text', text: '<legal-terminal-case-context>{}</legal-terminal-case-context>\n<legal-terminal-user-request>\n퇴고 좀 해봐\n</legal-terminal-user-request>' }] } },
+  { type: 'response_item', timestamp: '2026-12-13T09:18:18.439Z', payload: { type: 'message', id: 'msg_a1', role: 'assistant', content: [{ type: 'output_text', text: '퇴고를 시작합니다.' }] } }
+].map(JSON.stringify).join('\n'), 'codex-shared')
+assert.equal(codexParsed.model, 'gpt-6.3-astra')
+assert.deepEqual(codexParsed.messages.map(m => ({ id: m.id, role: m.role, text: m.text })), [
+  { id: 'msg_u1', role: 'user', text: '퇴고 좀 해봐' },
+  { id: 'msg_a1', role: 'assistant', text: '퇴고를 시작합니다.' }
+])
+
 const lines = [
   { type: 'user', uuid: 'u-1', message: { role: 'user', content: '원격 질문' } },
   { type: 'assistant', uuid: 'a-1', message: { role: 'assistant', id: 'same-model-message', content: [{ type: 'text', text: '첫 블록' }] } },
@@ -100,6 +163,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve))
 let cleanup, event, interval, loads = 0, remembered = 0, resolveLoad, rejectLoad
 const listeners = new Map()
 let polled = []
+let lastLoadOptions
 const context = {
   useEffect: callback => { cleanup = callback() },
   provider: 'claude', resumeSessionId: 'shared-session', visible: true, status: 'idle',
@@ -121,6 +185,7 @@ const context = {
   clearInterval: () => { interval = undefined },
   loadSessionTranscript: (_id, _ssh, options) => {
     assert.equal(options.refresh, true)
+    lastLoadOptions = options
     loads++
     return new Promise((resolve, reject) => { resolveLoad = resolve; rejectLoad = reject })
   },
@@ -178,11 +243,22 @@ cleanup()
 assert.equal(listeners.size, 0)
 assert.equal(interval, undefined)
 assert.equal(remembered, 0, 'polling must not reset prompt recall or its saved draft')
-for (const inactive of [{ visible: false }, { visible: true, status: 'working' }, { status: 'idle', provider: 'codex' }]) {
+// Antigravity and Codex sessions also poll with their provider when visible and idle.
+for (const activeProvider of ['antigravity', 'codex']) {
+  Object.assign(context, { visible: true, status: 'idle', provider: activeProvider, resumeSessionId: `${activeProvider}-session` })
+  compile(pollEffect, context, 'undefined')
+  await tick()
+  assert.equal(lastLoadOptions.provider, activeProvider, `${activeProvider} polls must pass provider`)
+  resolveLoad(null)
+  await tick()
+  cleanup()
+}
+const loadsAfterProviders = loads
+for (const inactive of [{ visible: false }, { visible: true, status: 'working' }, { status: 'idle', resumeSessionId: undefined }]) {
   Object.assign(context, inactive)
   compile(pollEffect, context, 'undefined')
   await tick()
-  assert.equal(loads, 5, 'only visible idle Claude chats poll')
+  assert.equal(loads, loadsAfterProviders, 'only visible idle sessions with a resumeSessionId poll')
   assert.equal(interval, undefined)
 }
 

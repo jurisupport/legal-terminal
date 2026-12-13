@@ -586,6 +586,7 @@ export interface AppSettings {
   officeProfile?: OfficeProfileSettings
   draftsRoot?: string
   recordsRoot?: string
+  downloadDir?: string
   caseOpenTarget?: string
   pdfZoom?: string
   termFont?: string
@@ -1046,6 +1047,7 @@ export interface LtApi {
     info: () => Promise<{
       version: string
       homeDirectory: string
+      downloadsDirectory: string
       platform: string
       versions: { electron: string; node: string; chrome: string }
     }>

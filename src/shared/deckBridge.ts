@@ -160,7 +160,14 @@ export type DeckActionCommand =
   | { type: 'close_board' }
   | { type: 'toggle_board'; view?: SessionBoardView }
   | { type: 'board_set_filter'; quickFilter: SessionBoardQuickFilter }
-  | { type: 'board_toggle_done'; overrideKey: string; done: boolean }
+  | {
+      type: 'board_toggle_done'
+      overrideKey: string
+      done: boolean
+      sessionId?: string
+      tabId?: string
+      lastTs?: number
+    }
 
 export const DECK_BOARD_CONTROL_EVENT = 'lt:deck-board-control'
 export const DECK_BOARD_STATE_EVENT = 'lt:deck-board-state'

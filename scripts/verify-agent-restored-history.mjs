@@ -224,3 +224,45 @@ for (const [ssh, clockOffset, failHistory, cancelHistory] of [
 console.log('restored remote history: timestamps, all load orders, late session IDs, stable user IDs, and live work preserved')
 console.log('fresh local/remote sessions: one first question, no self-history reload, repeated questions preserved')
 console.log('resumed local/remote sessions: sends wait for history, tolerate failures/clock skew, and preserve repeats')
+
+// Antigravity and Codex resumed sessions must load initial history with their provider.
+for (const provider of ['antigravity', 'codex']) {
+  let items = []
+  let loadedProvider
+  let invalidatedProvider
+  const context = {
+    ...values, ...helpers, noticeContextRef: { current: {} },
+    useEffect: (callback) => callback(),
+    agentLabel: provider === 'antigravity' ? 'Antigravity' : 'Codex',
+    provider,
+    ssh: { host: 'example.invalid', user: 'test' },
+    resumeSessionId: `${provider}-phone-session`,
+    loadedHistoryKeyRef: { current: null },
+    historyLoadRef: { current: undefined },
+    pendingHistorySendRef: { current: undefined },
+    restoredTurnStartedAtRef: { current: undefined },
+    hasLiveMessagesRef: { current: false },
+    transcriptSourceKey: () => 'remote',
+    loadSessionTranscript: async (_id, _ssh, opts) => {
+      loadedProvider = opts?.provider
+      return {
+        sessionId: `${provider}-phone-session`,
+        messages: [
+          { id: `${provider}-u1`, role: 'user', text: '폰에서 보낸 질문' },
+          { id: `${provider}-a1`, role: 'assistant', text: '폰에서 받은 답변' }
+        ]
+      }
+    },
+    invalidateSessionTranscript: (_id, _ssh, p) => { invalidatedProvider = p },
+    rememberPrompts: () => {},
+    setResumedModel: () => {},
+    setItems: (update) => { items = update(items) }
+  }
+  compile(effect('const historyKey ='), context)
+  await context.historyLoadRef.current
+  assert.equal(loadedProvider, provider, `${provider} initial history load must pass provider`)
+  assert.equal(invalidatedProvider, provider, `${provider} cache invalidation must pass provider`)
+  assert.deepEqual(items.map((item) => item.text), ['폰에서 보낸 질문', '폰에서 받은 답변'],
+    `${provider} phone history must populate the PC timeline on open`)
+}
+console.log('antigravity/codex resumed sessions: initial phone history loads with provider and populates timeline')

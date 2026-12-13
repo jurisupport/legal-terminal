@@ -23,7 +23,7 @@ globalThis.editTestRunner = async ({ task, phase }) => {
   return {text:'새 보고 · ' + task.title}
 }
 const result = await build({
-  stdin:{contents:"export {WorkBoard} from './src/main/workBoard'; export * from './src/main/workBoardDownload'",resolveDir:process.cwd()},
+  stdin:{contents:"export {WorkBoard} from './src/main/workBoard'; export * from './src/main/workBoardDownload'; export {setSettings} from './src/main/settings'",resolveDir:process.cwd()},
   bundle:true,write:false,format:'cjs',platform:'node',external:['electron'],
   plugins:[{name:'isolated-board',setup(b) {
     b.onResolve({filter:/^\.\/(?:workBoardRunner|workBoardScope|workBoardTodos|remoteFs)$/}, a=>({path:a.path,namespace:'fixture'}))

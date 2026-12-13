@@ -1921,8 +1921,58 @@ function mergeTranscriptTimeline(current: TimelineItem[], history: TimelineItem[
   const merged = [...current]
   const known = (item: TimelineItem, saved: TimelineItem): boolean =>
     item.id === saved.id || `history-${item.id}` === saved.id || Boolean(item.transcriptIds?.includes(saved.id))
+  const norm = (value?: string): string => (value ?? '').trim()
+  // Providers like Antigravity and Codex assign transcript IDs on disk without echoing a client user UUID.
+  // Match an unbound completed local turn at/after `fromIndex` by user prompt + assistant answer so polling
+  // preserves local tools/attachments and never duplicates the PC turn, while never hiding a failed-turn retry.
+  const matchUnboundLocalTurn = (fromIndex: number, turn: TimelineItem[]): number => {
+    const savedUser = turn[0]
+    if (!savedUser || savedUser.kind !== 'user') return -1
+    const savedAssistants = turn.slice(1).filter(item => item.kind === 'assistant')
+    if (savedAssistants.length === 0) return -1
+    const savedUserText = norm(savedUser.text)
+    const savedJoined = norm(savedAssistants.map(item => item.text ?? '').join('\n'))
+    const savedLast = norm(savedAssistants[savedAssistants.length - 1]?.text)
+    if (!savedJoined && !savedLast) return -1
+    for (let i = fromIndex; i < merged.length; i++) {
+      const item = merged[i]
+      if (item.kind !== 'user' || item.id.startsWith('history-') || item.transcriptIds?.length) continue
+      const localUserText = norm(item.text) || (item.attachments?.length ? '[첨부 자료]' : '')
+      if (localUserText !== savedUserText) continue
+      let turnEnd = i + 1
+      while (turnEnd < merged.length && merged[turnEnd].kind !== 'user') turnEnd++
+      const localSlice = merged.slice(i + 1, turnEnd)
+      if (localSlice.some(entry => entry.kind === 'error')) continue
+      const localAssistants = localSlice.filter(entry => entry.kind === 'assistant')
+      if (localAssistants.length === 0) continue
+      const localText = norm(localAssistants.map(entry => entry.text ?? '').join('\n'))
+      if (!localText) continue
+      if (
+        localText === savedJoined ||
+        localText === savedLast ||
+        (savedLast.length > 0 && localText.endsWith(savedLast)) ||
+        (savedJoined.length > 0 && savedJoined.endsWith(localText))
+      ) {
+        return i
+      }
+    }
+    return -1
+  }
+  const hasKnownOverlap = history.some(saved => current.some(item => known(item, saved)))
+  let hasUnboundOverlap = false
+  if (!hasKnownOverlap) {
+    for (let s = 0; s < history.length;) {
+      let e = s + 1
+      while (e < history.length && history[e].kind !== 'user') e++
+      if (history[s].kind === 'user' && matchUnboundLocalTurn(0, history.slice(s, e)) >= 0) {
+        hasUnboundOverlap = true
+        break
+      }
+      s = e
+    }
+  }
   // A bounded snapshot with no overlap is newer than the already displayed history.
-  let cursor = history.some(saved => current.some(item => known(item, saved))) ? 0 : current.length
+  let cursor = hasKnownOverlap || hasUnboundOverlap ? 0 : current.length
   let changed = false
   for (let start = 0; start < history.length;) {
     let end = start + 1
@@ -1936,6 +1986,9 @@ function mergeTranscriptTimeline(current: TimelineItem[], history: TimelineItem[
         index = merged.findIndex(item => item.kind === 'assistant' && !item.id.startsWith('history-') &&
           turn.some(saved => known(item, saved)))
         while (index >= 0 && merged[index].kind !== 'user') index--
+      }
+      if (index < 0) {
+        index = matchUnboundLocalTurn(cursor, turn)
       }
       if (index >= 0 && !merged[index].id.startsWith('history-')) {
         const ids = new Set(merged[index].transcriptIds)
@@ -2723,7 +2776,7 @@ export default function AgentPanel({
         setSessionReady(result.ok)
         if (!result.ok) setError(result.error ?? 'Agent 세션을 만들 수 없습니다.')
         if (!result.ok || !forkFromSessionId || resumeSessionId) return result
-        const transcript = await loadSessionTranscript(forkFromSessionId, ssh, { refresh: true }).catch(() => null)
+        const transcript = await loadSessionTranscript(forkFromSessionId, ssh, { refresh: true, provider }).catch(() => null)
         if (!inlineSession.active) return { ok: false, error: 'Agent 대화가 변경되거나 닫혔습니다.' }
         if (!transcript || transcript.messages.length === 0) return result
         const sendResult = await window.lt.agent.send(id, {
@@ -2751,19 +2804,19 @@ export default function AgentPanel({
   }, [initialHandoff])
 
   useEffect(() => {
-    if (provider !== 'claude') return
+    if (provider !== 'claude' && provider !== 'antigravity' && provider !== 'codex') return
     if (!resumeSessionId) return
     // A fresh session gets its saved ID after sending; its live turn is already displayed.
     if (hasLiveMessagesRef.current && restoredTurnStartedAtRef.current === undefined) return
-    const historyKey = `${transcriptSourceKey(ssh)}:${resumeSessionId}`
+    const historyKey = `${provider}:${transcriptSourceKey(ssh)}:${resumeSessionId}`
     if (loadedHistoryKeyRef.current === historyKey) return
     loadedHistoryKeyRef.current = historyKey
     setResumedModel(undefined)
     let alive = true
-    const historyLoad = loadSessionTranscript(resumeSessionId, ssh)
+    const historyLoad = loadSessionTranscript(resumeSessionId, ssh, { provider })
       .then((transcript) => {
         // 이어 열린 순간부터 대화가 늘어나므로, 프리로드본은 여기서 한 번 쓰고 버린다.
-        invalidateSessionTranscript(resumeSessionId, ssh)
+        invalidateSessionTranscript(resumeSessionId, ssh, provider)
         if (!alive) return
         setResumedModel(transcript?.model ?? null)
         if (!transcript || transcript.messages.length === 0) return
@@ -2794,7 +2847,7 @@ export default function AgentPanel({
   }, [agentLabel, provider, rememberPrompts, resumeSessionId, ssh])
 
   useEffect(() => {
-    if (provider !== 'claude' || !resumeSessionId || !visible || isActiveAgentStatus(status)) return
+    if ((provider !== 'claude' && provider !== 'antigravity' && provider !== 'codex') || !resumeSessionId || !visible || isActiveAgentStatus(status)) return
     let alive = true
     let revision = 0
     let busy = false
@@ -2816,7 +2869,7 @@ export default function AgentPanel({
       try {
         await historyLoadRef.current
         if (!alive || busy || requestedRevision !== revision || document.hidden) return
-        const transcript = await loadSessionTranscript(resumeSessionId, ssh, { refresh: true })
+        const transcript = await loadSessionTranscript(resumeSessionId, ssh, { refresh: true, provider })
         if (!alive || busy || requestedRevision !== revision || document.hidden || !transcript?.messages.length) return
         setResumedModel(transcript.model ?? null)
         const history = transcriptToTimeline(transcript, agentLabel)
@@ -4356,7 +4409,9 @@ export default function AgentPanel({
           <span className="agent-title-sub" title={cwd}>
             {isGeneralChat
               ? ssh
-                ? provider === 'claude' ? `폰과 이어쓰기 · 같은 서버 ${ssh.host}` : `${agentLabel} 대화 · 서버 ${ssh.host}`
+                ? provider === 'claude' || provider === 'antigravity' || provider === 'codex'
+                  ? `폰과 이어쓰기 · 같은 서버 ${ssh.host}`
+                  : `${agentLabel} 대화 · 서버 ${ssh.host}`
                 : '이 컴퓨터에서 대화합니다'
               : cwd}
           </span>

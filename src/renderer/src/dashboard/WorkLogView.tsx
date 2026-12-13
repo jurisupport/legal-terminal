@@ -510,13 +510,13 @@ function WorkLogDetail({
     }
     let alive = true
     window.lt.sessions
-      .transcript(item.sessionId, ssh)
+      .transcript(item.sessionId, ssh, item.provider)
       .then((t) => alive && setTranscript(t))
       .catch(() => alive && setTranscript(null))
     return () => {
       alive = false
     }
-  }, [item.sessionId, item.board, item.profileId, ssh])
+  }, [item.sessionId, item.board, item.profileId, item.provider, ssh])
   const asked = (transcript?.messages ?? []).filter(
     (m) => m.role === 'user' && m.timestamp !== undefined && dayKeyIso(m.timestamp) === date
   )

@@ -15,13 +15,20 @@ import { MEDIA_SCHEME, copyCachedMedia, registerMediaIpc, registerMediaProtocol 
 import { normalizeMediaSelection, type MediaAskRequest } from '../shared/media'
 import { app, protocol, BrowserWindow, shell, ipcMain, dialog, screen, session, Menu, clipboard, Notification, powerMonitor, net, type WebContents } from 'electron'
 import { spawn } from 'child_process'
-import { createHash } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
 import { join, basename, dirname, extname, isAbsolute, resolve, sep, posix } from 'path'
-import { readdir, readFile, realpath, stat, writeFile, copyFile, rm, mkdir, rename, cp } from 'fs/promises'
+import { readdir, readFile, realpath, stat, writeFile, copyFile, rm, mkdir, rename, cp, unlink } from 'fs/promises'
 import { existsSync, watch, type Dirent, type FSWatcher } from 'fs'
 import { fileURLToPath } from 'url'
 import { inflateRawSync } from 'zlib'
 import { getSettings, setSettings, getCaseManagementState, updateCaseManagementState, type Settings } from './settings'
+import {
+  copyFileToUniqueDownloadPath,
+  createUniqueDownloadDir,
+  publishUniqueFile,
+  reserveUniqueDownloadPath,
+  resolveDownloadDir
+} from './downloadPaths'
 import { checkUpdate, compareVersions, fetchLatestRelease } from './update'
 import { promptBundledSkillInstall } from './skillInstall'
 import { imageInfo } from './imageSize'
@@ -145,7 +152,6 @@ const nativeNotifications = new Map<string, Notification>()
 const forceClosingWindowIds = new Set<number>()
 const GITHUB_PROJECT_URL = 'https://github.com/jurisupport/legal-terminal'
 const DEFAULT_WINDOW_TITLE = 'legal-terminal'
-let lastDownloadDir: string | undefined
 
 function getAppIconPath(): string | undefined {
   const iconPath = app.isPackaged
@@ -771,6 +777,7 @@ ipcMain.handle('app:openHtml', async (_e, path: string) => {
 ipcMain.handle('app:info', () => ({
   version: app.getVersion(),
   homeDirectory: app.getPath('home'),
+  downloadsDirectory: app.getPath('downloads'),
   platform: process.platform,
   versions: {
     electron: process.versions.electron,
@@ -1191,6 +1198,10 @@ const publicSettings = ({ jurisupportTokenEnc: _js, openaiApiKeyEnc: _openai, ca
 ipcMain.handle('settings:get', async () => publicSettings(await getSettings()))
 ipcMain.handle('settings:set', async (_e, patch: Partial<Settings>) => {
   const { jurisupportTokenEnc: _js, openaiApiKeyEnc: _openai, caseManagementState: _caseManagement, ...safePatch } = patch
+  if (Object.hasOwn(safePatch, 'downloadDir')) {
+    const trimmed = typeof safePatch.downloadDir === 'string' ? safePatch.downloadDir.trim() : ''
+    safePatch.downloadDir = trimmed || undefined
+  }
   return publicSettings(await setSettings(safePatch))
 })
 ipcMain.handle('dictation:keyStatus', () => dictationKeyStatus())
@@ -2142,22 +2153,9 @@ function remoteBasename(uri: string): string {
   return posix.basename(path) || 'download'
 }
 
-async function getDownloadDefaultDir(): Promise<string> {
-  const candidate = lastDownloadDir ?? (await getSettings()).lastDownloadDir
-  if (candidate) {
-    try {
-      const st = await stat(candidate)
-      if (st.isDirectory()) return candidate
-    } catch {
-      /* 설정에 남은 폴더가 사라졌으면 기본 다운로드 폴더로 되돌린다. */
-    }
-  }
-  return app.getPath('downloads')
-}
-
-function rememberDownloadDir(dir: string): void {
-  lastDownloadDir = dir
-  void setSettings({ lastDownloadDir: dir }).catch(() => {})
+async function getConfiguredDownloadDir(): Promise<string> {
+  const configured = (await getSettings()).downloadDir
+  return resolveDownloadDir(configured, app.getPath('downloads'))
 }
 
 interface AutoDownloadRecordsResult {
@@ -2364,6 +2362,8 @@ interface RemoteDownloadPlanFile {
   source: string
   destPath: string
   label: string
+  rawName?: string
+  atomicPublish?: boolean
 }
 
 interface RemoteDownloadPlan {
@@ -2492,7 +2492,7 @@ async function downloadRemoteToLocalWithProgress(
   srcUri: string,
   destPath: string,
   onProgress: (update: DownloadProgressUpdate) => void
-): Promise<number> {
+): Promise<{ count: number; lastPath?: string }> {
   const plan = await collectRemoteDownloadPlan(srcUri, destPath)
   return downloadRemotePlanWithProgress(plan, destPath, onProgress)
 }
@@ -2501,13 +2501,14 @@ async function downloadRemotePlanWithProgress(
   plan: RemoteDownloadPlan,
   destPath: string,
   onProgress: (update: DownloadProgressUpdate) => void
-): Promise<number> {
+): Promise<{ count: number; lastPath?: string }> {
   const totalFiles = plan.files.length
   onProgress({ phase: 'downloading', totalFiles, completedFiles: 0, destPath })
 
   for (const dir of plan.dirs) await mkdir(dir, { recursive: true })
 
   let completedFiles = 0
+  let lastPath: string | undefined
   for (const file of plan.files) {
     onProgress({
       phase: 'downloading',
@@ -2516,22 +2517,57 @@ async function downloadRemotePlanWithProgress(
       currentFile: file.label,
       destPath
     })
-    await mkdir(dirname(file.destPath), { recursive: true })
-    if (!await copyCachedMedia(file.source, file.destPath)) {
-      await writeFile(
-        file.destPath,
-        await rfsReadBytes(file.source, (progress) =>
-          onProgress({
-            phase: 'downloading',
-            totalFiles,
-            completedFiles,
-            currentFile: file.label,
-            destPath,
-            totalBytes: progress.totalBytes,
-            downloadedBytes: progress.downloadedBytes
-          })
+    const targetDir = dirname(file.destPath)
+    await mkdir(targetDir, { recursive: true })
+    if (file.atomicPublish) {
+      const temporary = join(targetDir, `.legal-download-${randomUUID()}.tmp`)
+      try {
+        if (!(await copyCachedMedia(file.source, temporary))) {
+          await writeFile(
+            temporary,
+            await rfsReadBytes(file.source, (progress) =>
+              onProgress({
+                phase: 'downloading',
+                totalFiles,
+                completedFiles,
+                currentFile: file.label,
+                destPath,
+                totalBytes: progress.totalBytes,
+                downloadedBytes: progress.downloadedBytes
+              })
+            )
+          )
+        }
+        const published = await publishUniqueFile(
+          temporary,
+          targetDir,
+          file.rawName ?? basename(file.destPath),
+          file.destPath
         )
-      )
+        lastPath = published.path
+      } finally {
+        await unlink(temporary).catch((error) => {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        })
+      }
+    } else {
+      if (!(await copyCachedMedia(file.source, file.destPath))) {
+        await writeFile(
+          file.destPath,
+          await rfsReadBytes(file.source, (progress) =>
+            onProgress({
+              phase: 'downloading',
+              totalFiles,
+              completedFiles,
+              currentFile: file.label,
+              destPath,
+              totalBytes: progress.totalBytes,
+              downloadedBytes: progress.downloadedBytes
+            })
+          )
+        )
+      }
+      lastPath = file.destPath
     }
     completedFiles += 1
     onProgress({
@@ -2539,11 +2575,11 @@ async function downloadRemotePlanWithProgress(
       totalFiles,
       completedFiles,
       currentFile: file.label,
-      destPath
+      destPath: lastPath ?? destPath
     })
   }
 
-  return totalFiles
+  return { count: totalFiles, lastPath }
 }
 
 ipcMain.handle('fs:mkdir', async (_e, p: { dir: string; name: string }) => {
@@ -2876,8 +2912,6 @@ ipcMain.handle('fs:copyInto', async (_e, p: { destDir: string; srcPaths: string[
 })
 
 ipcMain.handle('fs:download', async (event, input: string | string[]) => {
-  const parentWindow = BrowserWindow.fromWebContents(event.sender) ?? mainWindow
-  if (!parentWindow || parentWindow.isDestroyed()) return { ok: false, error: '창을 찾을 수 없습니다.' }
   const sources = [
     ...new Set(
       (Array.isArray(input) ? input : [input]).filter(
@@ -2896,25 +2930,42 @@ ipcMain.handle('fs:download', async (event, input: string | string[]) => {
       name: `선택한 ${sources.length}개 항목`,
       isDir: true
     }
+    const releases: Array<() => void> = []
     try {
-      const defaultDownloadDir = await getDownloadDefaultDir()
-      const result = await dialog.showOpenDialog(parentWindow, {
-        title: '선택한 항목 다운로드 위치',
-        defaultPath: defaultDownloadDir,
-        properties: ['openDirectory', 'createDirectory']
-      })
-      if (result.canceled || result.filePaths.length === 0) return { ok: true, canceled: true }
-      const destDir = result.filePaths[0]
-      rememberDownloadDir(destDir)
+      const destDir = await getConfiguredDownloadDir()
       sendDownloadProgress(event.sender, progressBase, { phase: 'preparing', destPath: destDir })
-      const plans = await Promise.all(
-        sources.map((source) => collectRemoteDownloadPlan(source, join(destDir, remoteBasename(source))))
-      )
+      const batchReserved = new Set<string>()
+      const plans: RemoteDownloadPlan[] = []
+      for (const source of sources) {
+        const st = await rfsStat(source)
+        const rawName = remoteBasename(source)
+        if (st.isDir) {
+          const uniqueDir = await createUniqueDownloadDir(destDir, rawName, batchReserved)
+          plans.push(await collectRemoteDownloadPlan(source, uniqueDir.path))
+        } else {
+          const reserved = await reserveUniqueDownloadPath(destDir, rawName, 'file', {
+            extraReserved: batchReserved
+          })
+          releases.push(reserved.release)
+          plans.push({
+            dirs: [],
+            files: [
+              {
+                source,
+                destPath: reserved.path,
+                label: reserved.name,
+                rawName,
+                atomicPublish: true
+              }
+            ]
+          })
+        }
+      }
       const plan: RemoteDownloadPlan = {
         dirs: [...new Set(plans.flatMap((item) => item.dirs))],
         files: plans.flatMap((item) => item.files)
       }
-      const count = await downloadRemotePlanWithProgress(plan, destDir, (update) =>
+      const { count } = await downloadRemotePlanWithProgress(plan, destDir, (update) =>
         sendDownloadProgress(event.sender, progressBase, update)
       )
       sendDownloadProgress(event.sender, progressBase, {
@@ -2927,79 +2978,81 @@ ipcMain.handle('fs:download', async (event, input: string | string[]) => {
     } catch (error) {
       sendDownloadProgress(event.sender, progressBase, { phase: 'error', error: String(error) })
       return { ok: false, error: String(error) }
+    } finally {
+      for (const release of releases) release()
     }
   }
   const source = sources[0]
   if (!isRemote(source)) {
-    // 로컬 파일(자동 다운로드된 소송기록 캐시 등)은 '원하는 위치에 사본 저장'으로 동작한다.
+    // 로컬 파일(자동 다운로드된 소송기록 캐시 등)을 설정된 다운로드 폴더에 바로 저장한다.
     try {
       const st = await stat(source)
       if (st.isDirectory()) return { ok: false, error: '로컬 폴더는 사본 저장을 지원하지 않습니다.' }
-      const r = await dialog.showSaveDialog(parentWindow, {
-        title: '내 컴퓨터에 저장',
-        defaultPath: join(await getDownloadDefaultDir(), basename(source))
-      })
-      if (r.canceled || !r.filePath) return { ok: true, canceled: true }
-      rememberDownloadDir(dirname(r.filePath))
-      await copyFile(source, r.filePath)
-      shell.showItemInFolder(r.filePath)
-      return { ok: true, path: r.filePath, count: 1 }
+      const destDir = await getConfiguredDownloadDir()
+      const saved = await copyFileToUniqueDownloadPath(source, destDir)
+      return { ok: true, path: saved.path, count: 1 }
     } catch (error) {
       return { ok: false, error: String(error) }
     }
   }
   let progressBase: DownloadProgressBase | undefined
+  let releaseReservation: (() => void) | undefined
   try {
     const st = await rfsStat(source)
-    const name = remoteBasename(source)
-    progressBase = { id: createDownloadId(), source, name, isDir: st.isDir }
-    const defaultDownloadDir = await getDownloadDefaultDir()
+    const rawName = remoteBasename(source)
+    const destDir = await getConfiguredDownloadDir()
     if (st.isDir) {
-      const r = await dialog.showOpenDialog(parentWindow, {
-        title: '원격 폴더 다운로드 위치',
-        defaultPath: defaultDownloadDir,
-        properties: ['openDirectory', 'createDirectory']
-      })
-      if (r.canceled || r.filePaths.length === 0) return { ok: true, canceled: true }
-      const selectedDir = r.filePaths[0]
-      rememberDownloadDir(selectedDir)
-      const path = join(selectedDir, name)
-      sendDownloadProgress(event.sender, progressBase, { phase: 'preparing', destPath: path })
-      const count = await downloadRemoteToLocalWithProgress(source, path, (update) =>
+      const uniqueDir = await createUniqueDownloadDir(destDir, rawName)
+      progressBase = { id: createDownloadId(), source, name: uniqueDir.name, isDir: true }
+      sendDownloadProgress(event.sender, progressBase, { phase: 'preparing', destPath: uniqueDir.path })
+      const { count } = await downloadRemoteToLocalWithProgress(source, uniqueDir.path, (update) =>
         sendDownloadProgress(event.sender, progressBase as DownloadProgressBase, update)
       )
       sendDownloadProgress(event.sender, progressBase, {
         phase: 'done',
         totalFiles: count,
         completedFiles: count,
-        destPath: path
+        destPath: uniqueDir.path
       })
-      return { ok: true, path, count }
+      return { ok: true, path: uniqueDir.path, count }
     }
-    const r = await dialog.showSaveDialog(parentWindow, {
-      title: '원격 파일 다운로드',
-      defaultPath: join(defaultDownloadDir, name)
-    })
-    if (r.canceled || !r.filePath) return { ok: true, canceled: true }
-    rememberDownloadDir(dirname(r.filePath))
+    const reserved = await reserveUniqueDownloadPath(destDir, rawName, 'file')
+    releaseReservation = reserved.release
+    progressBase = { id: createDownloadId(), source, name: reserved.name, isDir: false }
     sendDownloadProgress(event.sender, progressBase, {
       phase: 'downloading',
       totalFiles: 1,
       completedFiles: 0,
-      currentFile: name,
-      destPath: r.filePath
+      currentFile: reserved.name,
+      destPath: reserved.path
     })
-    const count = await downloadRemoteToLocalWithProgress(source, r.filePath, (update) =>
-      sendDownloadProgress(event.sender, progressBase as DownloadProgressBase, update)
+    const { count, lastPath } = await downloadRemotePlanWithProgress(
+      {
+        dirs: [],
+        files: [
+          {
+            source,
+            destPath: reserved.path,
+            label: reserved.name,
+            rawName,
+            atomicPublish: true
+          }
+        ]
+      },
+      reserved.path,
+      (update) => sendDownloadProgress(event.sender, progressBase as DownloadProgressBase, update)
     )
+    const finalPath = lastPath ?? reserved.path
+    const finalName = basename(finalPath)
+    progressBase.name = finalName
     sendDownloadProgress(event.sender, progressBase, {
       phase: 'done',
       totalFiles: count,
       completedFiles: count,
-      currentFile: name,
-      destPath: r.filePath
+      currentFile: finalName,
+      destPath: finalPath
     })
-    return { ok: true, path: r.filePath, count }
+    return { ok: true, path: finalPath, count }
   } catch (error) {
     if (progressBase) {
       sendDownloadProgress(event.sender, progressBase, {
@@ -3008,6 +3061,8 @@ ipcMain.handle('fs:download', async (event, input: string | string[]) => {
       })
     }
     return { ok: false, error: String(error) }
+  } finally {
+    releaseReservation?.()
   }
 })
 

@@ -1441,30 +1441,270 @@ async function readLocalAntigravityTranscript(sessionId: string): Promise<Transc
   return read
 }
 
+function extractCodexMessageText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((block) => {
+      const record = recordValue(block)
+      if (!record) return ''
+      const type = typeof record.type === 'string' ? record.type : ''
+      if (type !== 'input_text' && type !== 'output_text' && type !== 'text') return ''
+      return typeof record.text === 'string' ? record.text : ''
+    })
+    .filter((text) => text.trim().length > 0)
+    .join('\n')
+}
+
+function isCodexBootstrapUserMessage(raw: string): boolean {
+  if (/<legal-terminal-user-request>/i.test(raw)) return false
+  const trimmed = raw.trimStart()
+  return (
+    trimmed.startsWith('# AGENTS.md instructions') ||
+    trimmed.startsWith('<recommended_plugins>') ||
+    trimmed.startsWith('<environment_context>') ||
+    trimmed.startsWith('<permissions instructions>') ||
+    trimmed.startsWith('<collaboration_mode>') ||
+    trimmed.startsWith('<INSTRUCTIONS>')
+  )
+}
+
+export function parseCodexTranscriptMessages(
+  content: string,
+  sessionId: string
+): { messages: SessionTranscriptMessage[]; model?: string } {
+  const messages: SessionTranscriptMessage[] = []
+  let model: string | undefined
+  let lineIndex = 0
+  for (const line of content.split('\n')) {
+    lineIndex += 1
+    if (!line.trim() || !line.includes('{')) continue
+    let entry: Record<string, unknown>
+    try {
+      entry = JSON.parse(line) as Record<string, unknown>
+    } catch {
+      continue
+    }
+    const type = typeof entry.type === 'string' ? entry.type : ''
+    if (type === 'turn_context') {
+      const payload = recordValue(entry.payload)
+      if (typeof payload?.model === 'string' && payload.model) model = payload.model
+      continue
+    }
+    if (type !== 'response_item') continue
+    const payload = recordValue(entry.payload)
+    if (!payload || payload.type !== 'message') continue
+    const role = payload.role === 'user' || payload.role === 'assistant' ? payload.role : undefined
+    if (!role) continue
+    const text = extractCodexMessageText(payload.content).trim()
+    if (!text) continue
+    if (role === 'user' && isCodexBootstrapUserMessage(text)) continue
+    const visibleText =
+      role === 'user'
+        ? cleanUserInstruction(text, true) ?? (text.includes('[legal-terminal attachments]') ? '[첨부 자료]' : undefined)
+        : text
+    if (!visibleText) continue
+    const timestamp =
+      typeof entry.timestamp === 'number'
+        ? entry.timestamp
+        : typeof entry.timestamp === 'string'
+          ? Date.parse(entry.timestamp)
+          : NaN
+    messages.push({
+      id: typeof payload.id === 'string' && payload.id ? payload.id : `${sessionId}-codex-${lineIndex}`,
+      role,
+      text: clipTranscriptText(visibleText),
+      ...(Number.isFinite(timestamp) ? { timestamp } : {})
+    })
+  }
+  return { messages: messages.slice(-MAX_SESSION_HISTORY_MESSAGES), model }
+}
+
+async function findLocalCodexTranscriptFile(sessionId: string): Promise<string | undefined> {
+  const root = join(homedir(), '.codex', 'sessions')
+  const suffix = `-${sessionId}.jsonl`
+  const exact = `${sessionId}.jsonl`
+  const walk = async (dir: string, depth: number): Promise<string | undefined> => {
+    if (depth > 4) return undefined
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return undefined
+    }
+    for (const ent of entries) {
+      if (ent.isFile() && (ent.name.endsWith(suffix) || ent.name === exact)) {
+        return join(dir, ent.name)
+      }
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue
+      const found = await walk(join(dir, ent.name), depth + 1)
+      if (found) return found
+    }
+    return undefined
+  }
+  return walk(root, 0)
+}
+
+async function readLocalCodexTranscript(sessionId: string): Promise<TranscriptRead | null> {
+  if (!safeSessionId(sessionId)) return null
+  const cacheKey = `codex:${sessionId}`
+  let file = localSessionFileCache.get(cacheKey)
+  let fileStat: { size: number; mtimeMs: number } | undefined
+  if (file) {
+    try {
+      fileStat = await stat(file)
+    } catch {
+      localSessionFileCache.delete(cacheKey)
+      file = undefined
+    }
+  }
+  if (!file) {
+    file = await findLocalCodexTranscriptFile(sessionId)
+    if (!file) return null
+    fileStat = await stat(file).catch(() => undefined)
+  }
+  if (!fileStat) return null
+  setBoundedCache(localSessionFileCache, cacheKey, file, 256)
+  const cached = localTranscriptReadCache.get(cacheKey)
+  if (cached && cached.file === file && cached.mtime === fileStat.mtimeMs && cached.size === fileStat.size) {
+    return cached.read
+  }
+  const read = await readTail(file, MAX_SESSION_TRANSCRIPT_BYTES, fileStat)
+  setBoundedCache(localTranscriptReadCache, cacheKey, {
+    file,
+    mtime: fileStat.mtimeMs,
+    size: fileStat.size,
+    read
+  })
+  return read
+}
+
+async function readRemoteCodexTranscript(ssh: SshConn, sessionId: string): Promise<TranscriptRead | null> {
+  if (!safeSessionId(sessionId)) return null
+  const cacheKey = `codex:${sshCacheKey(ssh)}:${sessionId}`
+  const cached = remoteTranscriptReadCache.get(cacheKey)
+  const pyFilter = [
+    'import base64, json, sys',
+    'path = sys.argv[1]',
+    'out = []',
+    'model_entry = None',
+    'with open(path, "r", encoding="utf-8", errors="replace") as fh:',
+    '    for line in fh:',
+    '        if not line.strip() or "{" not in line: continue',
+    '        try: d = json.loads(line)',
+    '        except Exception: continue',
+    '        t = d.get("type")',
+    '        if t == "turn_context":',
+    '            pl = d.get("payload") or {}',
+    '            m = pl.get("model")',
+    '            if isinstance(m, str) and m:',
+    '                model_entry = {"type": "turn_context", "payload": {"model": m}}',
+    '        elif t == "response_item":',
+    '            pl = d.get("payload") or {}',
+    '            if pl.get("type") != "message": continue',
+    '            role = pl.get("role")',
+    '            if role not in ("user", "assistant"): continue',
+    '            parts = []',
+    '            for blk in (pl.get("content") or []):',
+    '                if isinstance(blk, dict) and blk.get("type") in ("input_text", "output_text", "text") and isinstance(blk.get("text"), str):',
+    '                    parts.append(blk["text"])',
+    '            txt = "\\n".join(p for p in parts if p.strip()).strip()',
+    '            if not txt: continue',
+    '            limit = 120000 if role == "user" else 40000',
+    '            clipped = txt[-limit:] if role == "user" else txt[:limit]',
+    '            out.append({"type": "response_item", "timestamp": d.get("timestamp"), "payload": {"type": "message", "id": pl.get("id"), "role": role, "content": [{"type": "text", "text": clipped}]}})',
+    'items = ([model_entry] if model_entry else []) + out[-100:]',
+    'payload = "\\n".join(json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in items)',
+    'sys.stdout.write(base64.b64encode(payload.encode("utf-8")).decode("ascii"))'
+  ].join('\n')
+  const script = `
+sid=${shq(sessionId)}
+cached_f=${shq(cached?.remotePath ?? '')}
+cached_m=${shq(cached?.mtimeRaw ?? '')}
+cached_s=${shq(cached?.sizeRaw ?? '')}
+root="$HOME/.codex/sessions"
+[ -d "$root" ] || exit 0
+if [ -n "$cached_f" ] && [ -f "$cached_f" ]; then
+  f="$cached_f"
+else
+  f=$(find "$root" -type f \\( -name "*-$sid.jsonl" -o -name "$sid.jsonl" \\) -print -quit 2>/dev/null)
+fi
+[ -n "$f" ] || exit 0
+size=$(wc -c < "$f" 2>/dev/null | tr -d '[:space:]')
+size=\${size:-0}
+m=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)
+if [ -n "$cached_f" ] && [ "$f" = "$cached_f" ] && [ "$m" = "$cached_m" ] && [ "$size" = "$cached_s" ]; then
+  printf 'U\\n'
+  exit 0
+fi
+if command -v python3 >/dev/null 2>&1; then
+  printf '0\\t%s\\t%s\\t%s\\t' "$m" "$size" "$(printf '%s' "$f" | base64 | tr -d '\\n\\r')"
+  python3 -c ${shq(pyFilter)} "$f" 2>/dev/null
+elif [ "$size" -gt ${MAX_SESSION_TRANSCRIPT_BYTES} ]; then
+  printf '1\\t%s\\t%s\\t%s\\t' "$m" "$size" "$(printf '%s' "$f" | base64 | tr -d '\\n\\r')"
+  tail -c ${MAX_SESSION_TRANSCRIPT_BYTES} "$f" | base64 | tr -d '\\n\\r'
+else
+  printf '0\\t%s\\t%s\\t%s\\t' "$m" "$size" "$(printf '%s' "$f" | base64 | tr -d '\\n\\r')"
+  cat "$f" | base64 | tr -d '\\n\\r'
+fi
+printf '\\n'
+`.trim()
+  const stdout = await execSessionSsh(ssh, script, 20000, MAX_REMOTE_TRANSCRIPT_BUFFER)
+  if (!stdout || !stdout.trim()) return null
+  const trimmed = stdout.trim()
+  if (trimmed === 'U' && cached) return cached.read
+  const [truncatedRaw, mtimeRaw, sizeRaw, pathB64, b64] = trimmed.split('\t')
+  if (b64 === undefined) return null
+  const mtime = Number(mtimeRaw) * 1000
+  const size = Number(sizeRaw)
+  try {
+    const remotePath = pathB64 ? Buffer.from(pathB64, 'base64').toString('utf8') : (cached?.remotePath ?? '')
+    const read: TranscriptRead = {
+      content: b64 ? Buffer.from(b64, 'base64').toString('utf8') : '',
+      mtime: Number.isFinite(mtime) ? mtime : 0,
+      size: Number.isFinite(size) ? size : 0,
+      truncated: truncatedRaw === '1'
+    }
+    if (remotePath) {
+      setBoundedCache(remoteTranscriptReadCache, cacheKey, { remotePath, mtimeRaw, sizeRaw, read })
+    }
+    return read
+  } catch {
+    return null
+  }
+}
+
 export async function readSessionTranscript(
   sessionId: string,
   ssh?: SshConn,
   provider: SessionTranscriptProvider = 'claude'
 ): Promise<SessionTranscript | null> {
   if (!sessionId || !safeSessionId(sessionId)) return null
-  if (provider === 'codex') return null
-  const isAntigravity = provider === 'antigravity'
-  const transcript = isAntigravity
-    ? ssh
-      ? await readRemoteAntigravityTranscript(ssh, sessionId)
-      : await readLocalAntigravityTranscript(sessionId)
-    : await readTranscript(sessionId, ssh)
+  const transcript =
+    provider === 'antigravity'
+      ? ssh
+        ? await readRemoteAntigravityTranscript(ssh, sessionId)
+        : await readLocalAntigravityTranscript(sessionId)
+      : provider === 'codex'
+        ? ssh
+          ? await readRemoteCodexTranscript(ssh, sessionId)
+          : await readLocalCodexTranscript(sessionId)
+        : await readTranscript(sessionId, ssh)
   if (!transcript) return null
-  const cacheKey = `${isAntigravity ? 'antigravity:' : ''}${sshCacheKey(ssh)}:${sessionId}`
+  const cacheKey = `${provider}:${sshCacheKey(ssh)}:${sessionId}`
   const cached = parsedSessionTranscriptCache.get(cacheKey)
   if (cached && cached.mtime === transcript.mtime && cached.size === transcript.size) {
     return cached.transcript
   }
   const parsed: SessionTranscript = {
     sessionId,
-    ...(isAntigravity
+    ...(provider === 'antigravity'
       ? parseAntigravityTranscriptMessages(transcript.content, sessionId)
-      : parseTranscriptMessages(transcript.content, sessionId)),
+      : provider === 'codex'
+        ? parseCodexTranscriptMessages(transcript.content, sessionId)
+        : parseTranscriptMessages(transcript.content, sessionId)),
     mtime: transcript.mtime,
     truncated: transcript.truncated
   }

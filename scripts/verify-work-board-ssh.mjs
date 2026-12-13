@@ -64,6 +64,7 @@ const source = buildSync({
   stdin: {contents: `
     export {WorkBoard} from './src/main/workBoard'
     export * from './src/main/workBoardDownload'
+    export {setSettings} from './src/main/settings'
     export {boardRevision, boardFollowUpRevision} from './src/shared/workBoard'
     export {WorkBoardStore} from './src/main/workBoardStore'
     export {Departments} from './src/main/departments'

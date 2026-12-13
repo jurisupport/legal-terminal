@@ -11941,6 +11941,8 @@ export default function App(): JSX.Element {
         return
       }
       case 'board_toggle_done': {
+        const stamp = Math.max(Date.now(), typeof action.lastTs === 'number' ? action.lastTs : 0)
+        const targetState = action.done ? 'done' : 'review'
         if (boardOpen) {
           window.dispatchEvent(
             new CustomEvent<DeckBoardControlDetail>(DECK_BOARD_CONTROL_EVENT, {
@@ -11953,15 +11955,28 @@ export default function App(): JSX.Element {
             const cur = raw ? (JSON.parse(raw) as SessionBoardOverrides) : {}
             const next: SessionBoardOverrides = {
               ...cur,
-              [action.overrideKey]: { state: action.done ? 'done' : 'review', at: Date.now() }
+              [action.overrideKey]: { state: targetState, at: stamp },
+              ...(action.sessionId ? { [`sid:${action.sessionId}`]: { state: targetState, at: stamp } } : {}),
+              ...(action.tabId ? { [`tab:${action.tabId}`]: { state: targetState, at: stamp } } : {})
             }
             window.localStorage.setItem('lt:session-board:overrides:v1', JSON.stringify(next))
             void window.lt?.sessions?.saveBoardState?.({ overrides: next }).catch(() => {})
           } catch {
             // ignore
           }
-          window.setTimeout(() => deckPublishRef.current(), 60)
         }
+        if (action.done && action.tabId) {
+          const doneTabId = action.tabId
+          setTermAttention((ids) => {
+            if (!ids.has(doneTabId)) return ids
+            const next = new Set(ids)
+            next.delete(doneTabId)
+            return next
+          })
+          dismissToastForTerm(doneTabId)
+          window.lt.app.dismissNotify(doneTabId)
+        }
+        window.setTimeout(() => deckPublishRef.current(), 60)
         return
       }
     }
