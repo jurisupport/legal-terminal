@@ -61,39 +61,39 @@ import {
   assert.match(promptContext, /준비서면_claude\.md/)
 
   // Responsive layout resolution with min column width & hysteresis
-  assert.equal(COMPARE_MIN_COLUMN_WIDTH, 360)
+  assert.equal(COMPARE_MIN_COLUMN_WIDTH, 320)
   assert.equal(COMPARE_LAYOUT_HYSTERESIS, 24)
   assert.equal(
-    resolveCompareLayout({ containerWidth: 719, columnCount: 2, preference: 'auto' }),
+    resolveCompareLayout({ containerWidth: 639, columnCount: 2, preference: 'auto' }),
     'tabs'
   )
   assert.equal(
-    resolveCompareLayout({ containerWidth: 720, columnCount: 2, preference: 'auto' }),
+    resolveCompareLayout({ containerWidth: 640, columnCount: 2, preference: 'auto' }),
     'columns'
   )
   assert.equal(
-    resolveCompareLayout({ containerWidth: 1079, columnCount: 3, preference: 'auto' }),
+    resolveCompareLayout({ containerWidth: 959, columnCount: 3, preference: 'auto' }),
     'tabs'
   )
   assert.equal(
-    resolveCompareLayout({ containerWidth: 1080, columnCount: 3, preference: 'auto' }),
+    resolveCompareLayout({ containerWidth: 960, columnCount: 3, preference: 'auto' }),
     'columns'
   )
   // Hysteresis keeps previous state inside ±24px buffer
   assert.equal(
-    resolveCompareLayout({ containerWidth: 1060, columnCount: 3, preference: 'auto', previousResolved: 'columns' }),
+    resolveCompareLayout({ containerWidth: 940, columnCount: 3, preference: 'auto', previousResolved: 'columns' }),
     'columns'
   )
   assert.equal(
-    resolveCompareLayout({ containerWidth: 1055, columnCount: 3, preference: 'auto', previousResolved: 'columns' }),
+    resolveCompareLayout({ containerWidth: 935, columnCount: 3, preference: 'auto', previousResolved: 'columns' }),
     'tabs'
   )
   assert.equal(
-    resolveCompareLayout({ containerWidth: 1100, columnCount: 3, preference: 'auto', previousResolved: 'tabs' }),
+    resolveCompareLayout({ containerWidth: 980, columnCount: 3, preference: 'auto', previousResolved: 'tabs' }),
     'tabs'
   )
   assert.equal(
-    resolveCompareLayout({ containerWidth: 1104, columnCount: 3, preference: 'auto', previousResolved: 'tabs' }),
+    resolveCompareLayout({ containerWidth: 984, columnCount: 3, preference: 'auto', previousResolved: 'tabs' }),
     'columns'
   )
   // Manual overrides ignore container width
@@ -215,6 +215,7 @@ async function runElectronCheck({ root, temp, channels }) {
   const w = new BrowserWindow({
     width: 1440,
     height: 960,
+    enableLargerThanScreen: true,
     show: false,
     webPreferences: {
       preload: path.join(root, 'out/preload/index.js'),

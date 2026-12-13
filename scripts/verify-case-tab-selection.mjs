@@ -553,6 +553,11 @@ for (const scenario of ['active', 'last', 'background', 'cancel-working', 'cance
     documentAgentTabs: { draft: 'agent-left', other: 'other-agent' },
     termStatus: new Map([['agent-left', scenario.includes('question') ? 'question' : 'idle'], ['other-agent', 'working']]),
     termAttention: new Set(['agent-left', 'other-agent']),
+    compareFileCounts: {},
+    compareWideGroupId: null,
+    compareLayoutPrefs: {},
+    compareTargets: {},
+    compareBroadcastInputs: {},
     caseTabContextMenu: { tabId: 'case' }
   }
   const needsConfirm = !['active', 'last', 'background', 'queued-removal'].includes(scenario)
@@ -583,6 +588,9 @@ for (const scenario of ['active', 'last', 'background', 'cancel-working', 'cance
     workspaceLocationKey: (source) => source.drafts,
     currentCaseFromTerm: (term) => ({ drafts: '/' + term.caseTabId }),
     pendingAgentClosesRef: { current: new Map() },
+    compareLastResolvedRef: { current: {} },
+    stripCompareProviderSuffix: (title) => title,
+    resolveAgentProvider: (provider) => provider ?? 'claude',
     activateWorkKeyAfterClose: (side, key) => {
       context.setActiveWork((active) => ({ ...active, [side]: key }))
       if (key.startsWith('terminal:')) context.setActiveTerm(key.slice('terminal:'.length))

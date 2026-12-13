@@ -4208,6 +4208,7 @@ export default function App(): JSX.Element {
   }
 
   const toggleCompareWide = (groupId: string): void => {
+    delete compareLastResolvedRef.current[groupId]
     setCompareWideGroupId((current) => {
       const opening = current !== groupId
       if (opening) {
@@ -13018,13 +13019,15 @@ function DownloadProgressToast({ progress }: { progress: FsDownloadProgress }): 
       ? '원격 폴더를 살펴보는 중입니다.'
       : progress.phase === 'error'
         ? progress.error || '알 수 없는 오류'
-        : byteDetail
-          ? `${byteDetail}${total > 1 ? ` · 파일 ${completed}/${total}개` : ''}${progress.currentFile ? ` · ${progress.currentFile}` : ''}`
-          : total > 0
-            ? `파일 ${completed}/${total}개${progress.currentFile ? ` · ${progress.currentFile}` : ''}`
-          : progress.isDir
-              ? '빈 폴더 또는 파일 목록 생성 중'
-              : progress.currentFile || '파일을 내려받는 중입니다.'
+        : progress.phase === 'done' && progress.destPath
+          ? progress.destPath
+          : byteDetail
+            ? `${byteDetail}${total > 1 ? ` · 파일 ${completed}/${total}개` : ''}${progress.currentFile ? ` · ${progress.currentFile}` : ''}`
+            : total > 0
+              ? `파일 ${completed}/${total}개${progress.currentFile ? ` · ${progress.currentFile}` : ''}`
+              : progress.isDir
+                ? '빈 폴더 또는 파일 목록 생성 중'
+                : progress.currentFile || '파일을 내려받는 중입니다.'
 
   return (
     <div className={`download-progress ${progress.phase}`} role="status" aria-live="polite">
@@ -15829,6 +15832,7 @@ function SettingsView(): JSX.Element {
   const [s, setS] = useState<AppSettings>({})
   const [loaded, setLoaded] = useState(false)
   const [appVersion, setAppVersion] = useState('확인 중...')
+  const [defaultDownloadDir, setDefaultDownloadDir] = useState('')
   const [update, setUpdate] = useState<UpdateUiState>({ status: 'idle' })
   const [termFontSizeInput, setTermFontSizeInput] = useState(String(DEFAULT_TERM_FONT_SIZE))
   const [mdFontSizeInput, setMdFontSizeInput] = useState(String(DEFAULT_MD_FONT_SIZE))
@@ -15854,7 +15858,13 @@ function SettingsView(): JSX.Element {
       setLoaded(true)
     }
     window.lt.settings.get().then(applySettings)
-    window.lt.app.info().then((info) => setAppVersion(info.version)).catch(() => setAppVersion('알 수 없음'))
+    window.lt.app
+      .info()
+      .then((info) => {
+        setAppVersion(info.version)
+        setDefaultDownloadDir(info.downloadsDirectory ?? '')
+      })
+      .catch(() => setAppVersion('알 수 없음'))
     window.lt.js.tokenStatus().then(setJsTokenStatus).catch(() => setJsTokenStatus(null))
     window.lt.dictation.keyStatus().then(setDictationKeyStatus).catch(() => setDictationKeyStatus(null))
     const onSettingsUpdated = (e: Event): void => applySettings((e as CustomEvent<AppSettings>).detail)
@@ -16020,12 +16030,17 @@ function SettingsView(): JSX.Element {
     />
   )
 
-  const pick = async (key: 'draftsRoot' | 'recordsRoot'): Promise<void> => {
+  const pick = async (key: 'draftsRoot' | 'recordsRoot' | 'downloadDir'): Promise<void> => {
     const title =
       key === 'draftsRoot'
         ? '작성서류 루트 폴더 선택 (모든 사건)'
-        : '소송기록 루트 폴더 선택 (사건별 전자소송기록)'
-    const r = await window.lt.dialog.pickFolder({ title, defaultPath: s[key] })
+        : key === 'recordsRoot'
+          ? '소송기록 루트 폴더 선택 (사건별 전자소송기록)'
+          : '다운로드 폴더 선택'
+    const r = await window.lt.dialog.pickFolder({
+      title,
+      defaultPath: s[key] || (key === 'downloadDir' ? defaultDownloadDir || undefined : undefined)
+    })
     if (!r) return
     await savePatch({ [key]: r.path })
   }
@@ -16124,6 +16139,27 @@ function SettingsView(): JSX.Element {
           <button className="empty-action" onClick={() => pick('recordsRoot')}>
             폴더 선택
           </button>
+        </div>
+      </section>
+
+      <section className="setting-row">
+        <div className="setting-label">
+          다운로드 폴더 <span className="muted small">— 다운로드 클릭 시 바로 저장 (겹치는 파일은 (1) 자동 추가)</span>
+        </div>
+        <div className="setting-value">
+          <code>{s.downloadDir ?? (defaultDownloadDir ? `기본값 (${defaultDownloadDir})` : '기본 다운로드 폴더')}</code>
+          <button className="empty-action" onClick={() => pick('downloadDir')}>
+            폴더 선택
+          </button>
+          {s.downloadDir && (
+            <button
+              className="header-btn setting-reset-btn"
+              type="button"
+              onClick={() => void savePatch({ downloadDir: '' })}
+            >
+              기본값으로
+            </button>
+          )}
         </div>
       </section>
 
@@ -16611,7 +16647,7 @@ function SettingsView(): JSX.Element {
       savedNotice={savedNotice}
       footerNote={loaded ? '변경 즉시 저장됩니다 (터미널·마크다운 편집기는 새로 열 때 적용).' : '불러오는 중…'}
       groups={[
-        { id: 'general', label: '일반 · 폴더', keywords: '버전 업데이트 작성서류 소송기록 루트 사건 기본 열기 로컬 원격', content: <>{versionRow}{folderRows}</> },
+        { id: 'general', label: '일반 · 폴더', keywords: '버전 업데이트 작성서류 소송기록 루트 다운로드 폴더 경로 저장 사건 기본 열기 로컬 원격', content: <>{versionRow}{folderRows}</> },
         { id: 'appearance', label: '화면 · 알림', keywords: '테마 다크 라이트 세피아 알림음 볼륨 완료 알림 터미널 폰트 글자 크기', content: appearanceRows },
         { id: 'ai', label: 'AI · 에이전트', keywords: 'Claude Codex Antigravity Agent 답변 글자 크기 기본 AI 홈 폴더 사건 대화 세션 정리 작업폴더 옮기기', content: aiRows },
         { id: 'integrations', label: '연동 · 음성', keywords: 'OpenAI API 키 음성 받아쓰기 전사 JuriSupport 토큰 MCP', content: integrationRows },
