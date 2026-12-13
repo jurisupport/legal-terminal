@@ -1,6 +1,28 @@
 import { constants } from 'node:fs'
 import { copyFile, link, lstat, mkdir, open, rename, stat, unlink } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { basename, isAbsolute, join, parse, posix } from 'node:path'
+
+export function safeDownloadsPath(
+  getPath: (name: 'downloads' | 'home') => string,
+  fallbackHome?: string
+): string {
+  try {
+    const downloads = getPath('downloads')
+    if (downloads) return downloads
+  } catch {
+    // Headless or restricted Windows profiles may lack a registered shell Downloads folder.
+  }
+  let home = fallbackHome
+  if (!home) {
+    try {
+      home = getPath('home')
+    } catch {
+      home = homedir()
+    }
+  }
+  return join(home || homedir(), 'Downloads')
+}
 
 export type DownloadEntryKind = 'file' | 'dir'
 

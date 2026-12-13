@@ -166,7 +166,11 @@ import {
 import { mergeWorkspaceSessions } from './workspaceSessions'
 import {
   CASE_ORDER_KEY,
+  CASE_SORT_KEY,
   readCaseOrder,
+  readClosedCaseOrder,
+  readSidebarSortMode,
+  sortSidebarCases,
   orderCaseTabs,
   moveCaseTab,
   readSidebarActivity,
@@ -1847,6 +1851,17 @@ export default function App(): JSX.Element {
   )
   const leftWorkPaneRef = useCallback((node: HTMLDivElement | null) => attachWorkPaneNode('left', node), [attachWorkPaneNode])
   const rightWorkPaneRef = useCallback((node: HTMLDivElement | null) => attachWorkPaneNode('right', node), [attachWorkPaneNode])
+  useLayoutEffect(() => {
+    const syncWidths = (): void => {
+      for (const side of ['left', 'right'] as const) {
+        const node = workPaneNodesRef.current[side]
+        if (node) updateWorkPaneWidth(side, node.getBoundingClientRect().width)
+      }
+    }
+    syncWidths()
+    const raf = window.requestAnimationFrame(syncWidths)
+    return () => window.cancelAnimationFrame(raf)
+  }, [compareWideGroupId, updateWorkPaneWidth])
   const [termFocusNonce, setTermFocusNonce] = useState<Record<string, number>>({})
   const [termBracketedPasteMode, setTermBracketedPasteMode] = useState<Record<string, boolean>>({})
   const termBracketedPasteModeRef = useRef<Record<string, boolean>>({})
@@ -11698,7 +11713,12 @@ export default function App(): JSX.Element {
       // ignore
     }
 
-    const casesPayload: DeckCaseItem[] = sidebarCases.slice(0, 32).map((c) => {
+    const sortedSidebarCases = sortSidebarCases(
+      sidebarCases,
+      readSidebarSortMode(CASE_SORT_KEY, 'custom'),
+      readClosedCaseOrder()
+    )
+    const casesPayload: DeckCaseItem[] = sortedSidebarCases.slice(0, 48).map((c) => {
       const tab = sidebarCaseTabs.find((item) => item.id === c.id)
       const tabTerms = tab ? termsForCaseTab(tab) : []
       const termById = new Map(tabTerms.map((t) => [t.id, t]))

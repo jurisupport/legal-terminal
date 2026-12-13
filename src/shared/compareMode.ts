@@ -3,7 +3,7 @@ export type CompareAgentProvider = 'claude' | 'codex' | 'antigravity'
 export type CompareLayoutPreference = 'auto' | 'tabs' | 'columns'
 export type CompareResolvedLayout = 'tabs' | 'columns'
 
-export const COMPARE_MIN_COLUMN_WIDTH = 320
+export const COMPARE_MIN_COLUMN_WIDTH = 310
 export const COMPARE_LAYOUT_HYSTERESIS = 24
 
 export interface AgentCompareConfig {

@@ -6,7 +6,7 @@ import type { WorkBoard } from './workBoard'
 import { boardReportAvailable } from '../shared/workBoard'
 import { withBoardDocumentFile } from './workBoardDocumentText'
 import { getSettings } from './settings'
-import { publishUniqueFile, sanitizeDownloadEntryName } from './downloadPaths'
+import { publishUniqueFile, safeDownloadsPath, sanitizeDownloadEntryName } from './downloadPaths'
 
 type Source = { path: string; report?: string }
 
@@ -50,7 +50,7 @@ async function assertSafeBoardDownloadDir(resolvedDir: string, board: WorkBoard)
 
 async function resolveBoardDownloadDir(board: WorkBoard): Promise<string> {
   const configured = (await getSettings()).downloadDir?.trim()
-  const candidate = configured || app.getPath('downloads')
+  const candidate = configured || safeDownloadsPath((name) => app.getPath(name))
   if (!isAbsolute(candidate)) throw new Error('다운로드할 로컬 폴더를 확인해 주세요.')
   await assertSafeBoardDownloadDir(await deepestExistingDir(candidate), board)
   if (!(await inspect(candidate))) {

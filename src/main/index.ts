@@ -27,7 +27,8 @@ import {
   createUniqueDownloadDir,
   publishUniqueFile,
   reserveUniqueDownloadPath,
-  resolveDownloadDir
+  resolveDownloadDir,
+  safeDownloadsPath
 } from './downloadPaths'
 import { checkUpdate, compareVersions, fetchLatestRelease } from './update'
 import { promptBundledSkillInstall } from './skillInstall'
@@ -777,7 +778,7 @@ ipcMain.handle('app:openHtml', async (_e, path: string) => {
 ipcMain.handle('app:info', () => ({
   version: app.getVersion(),
   homeDirectory: app.getPath('home'),
-  downloadsDirectory: app.getPath('downloads'),
+  downloadsDirectory: safeDownloadsPath((name) => app.getPath(name)),
   platform: process.platform,
   versions: {
     electron: process.versions.electron,
@@ -2155,7 +2156,7 @@ function remoteBasename(uri: string): string {
 
 async function getConfiguredDownloadDir(): Promise<string> {
   const configured = (await getSettings()).downloadDir
-  return resolveDownloadDir(configured, app.getPath('downloads'))
+  return resolveDownloadDir(configured, safeDownloadsPath((name) => app.getPath(name)))
 }
 
 interface AutoDownloadRecordsResult {
@@ -2191,7 +2192,7 @@ function autoRecordsCacheDir(sourceUri: string): string {
   const { path } = parseRemote(sourceUri)
   const leaf = safeLocalPathSegment(posix.basename(path) || '소송기록', '소송기록')
   const hash = createHash('sha1').update(sourceUri.normalize('NFC')).digest('hex').slice(0, 10)
-  return join(app.getPath('downloads'), 'legal-terminal', '소송기록', `${leaf}-${hash}`)
+  return join(safeDownloadsPath((name) => app.getPath(name)), 'legal-terminal', '소송기록', `${leaf}-${hash}`)
 }
 
 function localPathForRemoteRecord(destRoot: string, sourceUri: string, fileUri: string): string {

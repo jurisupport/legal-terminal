@@ -472,8 +472,10 @@ body {
 .shell.general-chat > .pane-resizer-work { display: none; }
 .shell.general-chat-right > .work-right,
 .shell.general-chat-left > .work-left { grid-area: chat; border: 0; }
-.shell.compare-wide,
-.shell.compare-wide.explorer-hidden {
+.shell.mode-default.compare-wide,
+.shell.mode-viewer.compare-wide,
+.shell.mode-default.compare-wide.explorer-hidden,
+.shell.mode-viewer.compare-wide.explorer-hidden {
   grid-template-columns: 54px minmax(0, 1fr);
   grid-template-areas:
     'todoheader todoheader'
@@ -481,7 +483,8 @@ body {
     'status status';
 }
 @media (max-width: 980px) {
-  .shell.compare-wide:not(.explorer-hidden) {
+  .shell.mode-default.compare-wide:not(.explorer-hidden),
+  .shell.mode-viewer.compare-wide:not(.explorer-hidden) {
     grid-template-columns: 54px minmax(0, 1fr);
     grid-template-areas:
       'todoheader todoheader'
