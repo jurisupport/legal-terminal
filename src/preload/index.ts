@@ -11,6 +11,7 @@ import type { SendClaudeOptions } from '../shared/claudeAsk'
 import type { Project, ProjectFolderLink, ProjectInput } from '../shared/project'
 import type { DictationBackup, DictationBackupQuery } from '../shared/dictationRecovery'
 import type { ClaudeRemoteControlApi, RemoteControlConnection } from '../shared/claudeRemoteControl'
+import type { DeckActionCommand, DeckStateSnapshot } from '../shared/deckBridge'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { SetupStatus } from '../main/setupCheck'
 
@@ -1568,6 +1569,14 @@ const api = {
       const listener = (_e: unknown, p: { id: string; exitCode: number }): void => cb(p)
       ipcRenderer.on('pty:exit', listener)
       return () => ipcRenderer.removeListener('pty:exit', listener)
+    }
+  },
+  deck: {
+    publishState: (state: DeckStateSnapshot): void => ipcRenderer.send('deck:state', state),
+    onAction: (cb: (action: DeckActionCommand) => void): (() => void) => {
+      const listener = (_e: unknown, action: DeckActionCommand): void => cb(action)
+      ipcRenderer.on('deck:action', listener)
+      return () => ipcRenderer.removeListener('deck:action', listener)
     }
   }
 }

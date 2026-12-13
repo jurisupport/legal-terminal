@@ -1,4 +1,5 @@
 import { boardWorkLogCards, registerWorkBoards } from './workBoardIpc'
+import { startDeckBridge } from './deckBridge'
 import { setBoardWorkLogReader } from './workBoard'
 import { dateKeyLocal, departmentDayDigest } from './workLogData'
 import { applySharedUi, readSharedUi } from './sharedUi'
@@ -3205,8 +3206,10 @@ ipcMain.on('pty:detach', (e, { id }: { id: string }) => detachPty(id, e.sender))
 ipcMain.on('pty:kill', (_e, { id }: { id: string }) => killPty(id))
 
 let stopWorkBoards: (() => void) | undefined
+let stopDeckBridge: (() => void) | undefined
 app.on('before-quit', () => {
   flushDefaultSessionStorageNow()
+  stopDeckBridge?.()
   stopWorkBoards?.()
   disposeClaudeRemoteControls()
   void disposeProjectMcp()
@@ -3220,6 +3223,11 @@ app.on('before-quit', () => {
 app.whenReady().then(() => {
   registerPooledSshExecutor(execPooledSshCommand)
   stopWorkBoards = registerWorkBoards()
+  stopDeckBridge = startDeckBridge({
+    ipcMain,
+    getMainWindow: () => mainWindow,
+    appVersion: app.getVersion()
+  })
   setDictationOnlineCheck(() => net.isOnline())
   powerMonitor.on('suspend', () => {
     notifyDictationPowerSuspend()

@@ -1408,6 +1408,10 @@ export interface LtApi {
     onData: (cb: (p: { id: string; data: string }) => void) => () => void
     onExit: (cb: (p: { id: string; exitCode: number }) => void) => () => void
   }
+  deck?: {
+    publishState: (state: import('../../shared/deckBridge').DeckStateSnapshot) => void
+    onAction: (cb: (action: import('../../shared/deckBridge').DeckActionCommand) => void) => () => void
+  }
 }
 
 declare global {

@@ -1,5 +1,11 @@
 export type CompareAgentProvider = 'claude' | 'codex' | 'antigravity'
 
+export type CompareLayoutPreference = 'auto' | 'tabs' | 'columns'
+export type CompareResolvedLayout = 'tabs' | 'columns'
+
+export const COMPARE_MIN_COLUMN_WIDTH = 360
+export const COMPARE_LAYOUT_HYSTERESIS = 24
+
 export interface AgentCompareConfig {
   groupId: string
   provider: CompareAgentProvider
@@ -8,6 +14,40 @@ export interface AgentCompareConfig {
 }
 
 export const COMPARE_PROVIDER_ORDER: readonly CompareAgentProvider[] = ['claude', 'codex', 'antigravity']
+
+export function compareProviderRank(provider: CompareAgentProvider): number {
+  const index = COMPARE_PROVIDER_ORDER.indexOf(provider)
+  return index >= 0 ? index : COMPARE_PROVIDER_ORDER.length
+}
+
+export function resolveCompareLayout(opts: {
+  containerWidth: number
+  columnCount: number
+  preference: CompareLayoutPreference
+  previousResolved?: CompareResolvedLayout
+  minColumnWidth?: number
+  hysteresis?: number
+}): CompareResolvedLayout {
+  const {
+    containerWidth,
+    columnCount,
+    preference,
+    previousResolved,
+    minColumnWidth = COMPARE_MIN_COLUMN_WIDTH,
+    hysteresis = COMPARE_LAYOUT_HYSTERESIS
+  } = opts
+  if (columnCount < 2) return 'tabs'
+  if (preference === 'tabs') return 'tabs'
+  if (preference === 'columns') return 'columns'
+  const threshold = columnCount * minColumnWidth
+  if (previousResolved === 'columns') {
+    return containerWidth >= threshold - hysteresis ? 'columns' : 'tabs'
+  }
+  if (previousResolved === 'tabs') {
+    return containerWidth >= threshold + hysteresis ? 'columns' : 'tabs'
+  }
+  return containerWidth >= threshold ? 'columns' : 'tabs'
+}
 
 const COMPARE_PROVIDER_SET = new Set<string>(COMPARE_PROVIDER_ORDER)
 

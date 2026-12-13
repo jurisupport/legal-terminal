@@ -1,0 +1,202 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http'
+import type { BrowserWindow, IpcMain } from 'electron'
+import {
+  DECK_BRIDGE_DEFAULT_PORT,
+  type DeckActionCommand,
+  type DeckStateSnapshot
+} from '../shared/deckBridge'
+import {
+  answerAgentDialog,
+  approveAgentPermission,
+  interruptAgentSession
+} from './agent/agent-service'
+
+const MAX_BODY_BYTES = 256 * 1024
+
+export interface DeckBridgeOptions {
+  ipcMain: IpcMain
+  getMainWindow: () => BrowserWindow | null
+  appVersion: string
+  port?: number
+}
+
+function resolvePort(explicit?: number): number {
+  if (typeof explicit === 'number' && Number.isInteger(explicit) && explicit > 0 && explicit < 65536) {
+    return explicit
+  }
+  const raw = process.env.LT_DECK_BRIDGE_PORT
+  if (raw) {
+    const parsed = Number.parseInt(raw, 10)
+    if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) return parsed
+  }
+  return DECK_BRIDGE_DEFAULT_PORT
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body)
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store'
+  })
+  res.end(payload)
+}
+
+function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length
+      if (total > MAX_BODY_BYTES) {
+        reject(new Error('payload too large'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8').trim()
+        resolve(text ? JSON.parse(text) : {})
+      } catch (err) {
+        reject(err)
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function bringWindowToFront(win: BrowserWindow | null): void {
+  if (!win || win.isDestroyed()) return
+  if (win.isMinimized()) win.restore()
+  win.show()
+  win.focus()
+}
+
+export function startDeckBridge(opts: DeckBridgeOptions): () => void {
+  const port = resolvePort(opts.port)
+  let latestState: DeckStateSnapshot | null = null
+
+  const onState = (_event: unknown, snapshot: DeckStateSnapshot): void => {
+    if (!snapshot || typeof snapshot !== 'object') return
+    latestState = { ...snapshot, appVersion: opts.appVersion }
+  }
+  opts.ipcMain.on('deck:state', onState)
+
+  const dispatchAction = (action: DeckActionCommand): { ok: boolean; error?: string } => {
+    if (!action || typeof action !== 'object' || typeof action.type !== 'string') {
+      return { ok: false, error: 'invalid action' }
+    }
+
+    if (action.type === 'approve_permission') {
+      return approveAgentPermission({
+        sessionId: action.sessionId,
+        requestId: action.requestId,
+        decision: action.decision,
+        remember: action.remember
+      })
+    }
+
+    if (action.type === 'answer_dialog') {
+      return answerAgentDialog({
+        sessionId: action.sessionId,
+        dialogId: action.dialogId,
+        answers: action.answers,
+        response: action.response,
+        cancelled: action.cancelled
+      })
+    }
+
+    if (action.type === 'stop_session') {
+      const targetId = action.sessionId || latestState?.activeSessionId || ''
+      if (!targetId) return { ok: false, error: 'no active session' }
+      return interruptAgentSession(targetId)
+    }
+
+    const win = opts.getMainWindow()
+    if (!win || win.isDestroyed()) {
+      return { ok: false, error: 'main window unavailable' }
+    }
+
+    const shouldFocusWindow =
+      action.type === 'focus_window' ||
+      action.type === 'focus_case' ||
+      action.type === 'focus_session' ||
+      action.type === 'next_attention' ||
+      action.type === 'new_task' ||
+      action.type === 'general_chat' ||
+      action.type === 'open_board' ||
+      action.type === 'toggle_board'
+
+    if (shouldFocusWindow) {
+      bringWindowToFront(win)
+    }
+
+    if (action.type !== 'focus_window') {
+      win.webContents.send('deck:action', action)
+    }
+    return { ok: true }
+  }
+
+  let server: Server | null = createServer((req, res) => {
+    const method = req.method || 'GET'
+    const url = (req.url || '/').split('?')[0]
+
+    if (method === 'GET' && url === '/health') {
+      sendJson(res, 200, {
+        ok: true,
+        app: 'legal-terminal',
+        version: opts.appVersion,
+        port,
+        hasState: latestState !== null,
+        updatedAt: latestState?.updatedAt ?? null
+      })
+      return
+    }
+
+    if (method === 'GET' && url === '/state') {
+      if (!latestState) {
+        sendJson(res, 503, { ok: false, error: 'state not ready yet' })
+        return
+      }
+      sendJson(res, 200, { ok: true, state: latestState })
+      return
+    }
+
+    if (method === 'POST' && url === '/action') {
+      void readJsonBody(req)
+        .then((body) => {
+          const result = dispatchAction(body as DeckActionCommand)
+          sendJson(res, result.ok ? 200 : 400, result)
+        })
+        .catch((err) => {
+          sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) })
+        })
+      return
+    }
+
+    sendJson(res, 404, { ok: false, error: 'not found' })
+  })
+
+  server.on('error', (err) => {
+    console.warn(`[deck-bridge] loopback server disabled on 127.0.0.1:${port}:`, err.message)
+  })
+
+  try {
+    server.listen(port, '127.0.0.1')
+  } catch (err) {
+    console.warn('[deck-bridge] failed to start:', err)
+  }
+
+  return () => {
+    opts.ipcMain.removeListener('deck:state', onState)
+    if (server) {
+      try {
+        server.close()
+      } catch {
+        // ignore
+      }
+      server = null
+    }
+  }
+}

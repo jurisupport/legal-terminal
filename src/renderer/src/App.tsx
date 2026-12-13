@@ -21,12 +21,29 @@ import Terminal from './terminal/Terminal'
 import NotificationHistory from './NotificationHistory'
 import SessionBoard from './dashboard/SessionBoard'
 import {
+  buildSessionBoardItems,
   mergeLiveSessionSnapshots,
   mergeSessionBoardOverrides,
   sanitizeLiveSnapshotsList,
+  summarizeSessionBoard,
   type LiveSessionSnapshot,
+  type SessionBoardOverrides,
+  type SessionBoardQuickFilter,
   type SessionBoardView
 } from '../../shared/sessionBoard'
+import {
+  DECK_BOARD_CONTROL_EVENT,
+  DECK_BOARD_STATE_EVENT,
+  type DeckActionCommand,
+  type DeckBoardCard,
+  type DeckBoardControlDetail,
+  type DeckBoardSnapshot,
+  type DeckCaseItem,
+  type DeckPendingDialog,
+  type DeckPendingPermission,
+  type DeckStateSnapshot,
+  type DeckTaskItem
+} from '../../shared/deckBridge'
 import { portableCaseActivityKey, portableJsCaseActivityKey } from '../../shared/activitySync'
 import SettingsShell from './settings/SettingsShell'
 import HomeSessionMoves, { CASE_SESSIONS_MOVED_EVENT, type CaseSessionsMovedDetail } from './settings/HomeSessionMoves'
@@ -45,9 +62,14 @@ import AgentPanel, {
   type AgentInlineActions
 } from './agent/AgentPanel'
 import {
+  COMPARE_MIN_COLUMN_WIDTH,
   compareProviderLabel,
+  compareProviderRank,
   compareVersionSuffix,
-  type AgentCompareConfig
+  resolveCompareLayout,
+  type AgentCompareConfig,
+  type CompareLayoutPreference,
+  type CompareResolvedLayout
 } from '../../shared/compareMode'
 import InlineSelectionCommand from './agent/InlineSelectionCommand'
 import { preloadSessionTranscripts } from './agent/transcriptCache'
@@ -1773,8 +1795,58 @@ export default function App(): JSX.Element {
     })
   }, [])
   const [agentDraftClearNonce, setAgentDraftClearNonce] = useState<Record<string, number>>({})
-  const [compareSplitGroups, setCompareSplitGroups] = useState<Record<string, boolean>>({})
+  const [compareLayoutPrefs, setCompareLayoutPrefs] = useState<Record<string, CompareLayoutPreference>>({})
+  const [compareWideGroupId, setCompareWideGroupId] = useState<string | null>(null)
   const [compareBroadcastInputs, setCompareBroadcastInputs] = useState<Record<string, string>>({})
+  const [compareTargets, setCompareTargets] = useState<Record<string, 'all' | string>>({})
+  const [compareFileCounts, setCompareFileCounts] = useState<Record<string, number>>({})
+  const compareLastResolvedRef = useRef<Record<string, CompareResolvedLayout>>({})
+  const workPaneNodesRef = useRef<Record<DockSide, HTMLDivElement | null>>({ left: null, right: null })
+  const workPaneResizeObserverRef = useRef<ResizeObserver | null>(null)
+  const [workPaneWidths, setWorkPaneWidths] = useState<Record<DockSide, number>>({ left: 0, right: 0 })
+  const updateWorkPaneWidth = useCallback((side: DockSide, width: number): void => {
+    const rounded = Math.round(width)
+    if (rounded <= 0) return
+    setWorkPaneWidths((current) => (current[side] === rounded ? current : { ...current, [side]: rounded }))
+  }, [])
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const el = entry.target as HTMLElement
+        const side = el.dataset.workSide as DockSide | undefined
+        if (side !== 'left' && side !== 'right') continue
+        updateWorkPaneWidth(side, entry.contentRect.width)
+      }
+    })
+    workPaneResizeObserverRef.current = observer
+    for (const side of ['left', 'right'] as const) {
+      const node = workPaneNodesRef.current[side]
+      if (node) {
+        observer.observe(node)
+        updateWorkPaneWidth(side, node.getBoundingClientRect().width)
+      }
+    }
+    return () => {
+      observer.disconnect()
+      workPaneResizeObserverRef.current = null
+    }
+  }, [updateWorkPaneWidth])
+  const attachWorkPaneNode = useCallback(
+    (side: DockSide, node: HTMLDivElement | null): void => {
+      const prev = workPaneNodesRef.current[side]
+      if (prev === node) return
+      if (prev) workPaneResizeObserverRef.current?.unobserve(prev)
+      workPaneNodesRef.current[side] = node
+      if (node) {
+        workPaneResizeObserverRef.current?.observe(node)
+        updateWorkPaneWidth(side, node.getBoundingClientRect().width)
+      }
+    },
+    [updateWorkPaneWidth]
+  )
+  const leftWorkPaneRef = useCallback((node: HTMLDivElement | null) => attachWorkPaneNode('left', node), [attachWorkPaneNode])
+  const rightWorkPaneRef = useCallback((node: HTMLDivElement | null) => attachWorkPaneNode('right', node), [attachWorkPaneNode])
   const [termFocusNonce, setTermFocusNonce] = useState<Record<string, number>>({})
   const [termBracketedPasteMode, setTermBracketedPasteMode] = useState<Record<string, boolean>>({})
   const termBracketedPasteModeRef = useRef<Record<string, boolean>>({})
@@ -2342,6 +2414,7 @@ export default function App(): JSX.Element {
   const focusedDocId = (element = document.activeElement as HTMLElement | null): string | undefined =>
     closestHTMLElement(element, '[data-doc-id]')?.dataset.docId
   const activateDocTab = (id: string): void => {
+    setCompareWideGroupId(null)
     const tab = docTabs.find((t) => t.id === id)
     const caseTabIdValue = tab?.caseTabId ?? activeCaseTabId
     const sharedCase = sharedUiCase(caseTabIdValue)
@@ -2374,6 +2447,7 @@ export default function App(): JSX.Element {
         ]
       })
       setMode('explorer')
+      setCompareWideGroupId(null)
       setActiveDoc(id)
       setWorkActive('left', docKey(id))
       updateCaseTabActivity(caseTabIdValue, {
@@ -2412,7 +2486,11 @@ export default function App(): JSX.Element {
     setWorkActive(side, docKey(id))
   }
   const moveTermToSide = (id: string, side: DockSide): void => {
-    setTermTabs((tabs) => tabs.map((t) => (t.id === id ? { ...t, side } : t)))
+    const target = termTabsRef.current.find((t) => t.id === id)
+    const groupId = target?.compareGroupId
+    setTermTabs((tabs) =>
+      tabs.map((t) => (t.id === id || (groupId && t.compareGroupId === groupId) ? { ...t, side } : t))
+    )
     setActiveTerm(id)
     setWorkActive(side, termKeyOf(id))
   }
@@ -2770,6 +2848,41 @@ export default function App(): JSX.Element {
         cycleCaseTab(e.key === 'ArrowLeft' ? -1 : 1)
         return
       }
+      if (
+        e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.shiftKey &&
+        !e.isComposing &&
+        /^Digit[1-9]$/.test(e.code)
+      ) {
+        const index = Number(e.code.slice(5)) - 1
+        const candidateSides: DockSide[] = workSideForShortcut
+          ? [workSideForShortcut, otherSide(workSideForShortcut)]
+          : ['right', 'left']
+        for (const candidateSide of candidateSides) {
+          const activeKey = activeWorkKeyForSide(candidateSide)
+          const parsed = parseWorkKey(activeKey)
+          if (parsed?.kind !== 'terminal') continue
+          const activeT = visibleTermTabs.find((item) => item.id === parsed.id && termSide(item) === candidateSide)
+          const groupId = activeT && isAgentTab(activeT) ? activeT.compareGroupId : undefined
+          if (!groupId) continue
+          const peers = visibleTermTabs
+            .filter((t) => termSide(t) === candidateSide && isAgentTab(t) && t.compareGroupId === groupId)
+            .sort(
+              (a, b) =>
+                compareProviderRank(resolveAgentProvider(a.agentProvider, a)) -
+                compareProviderRank(resolveAgentProvider(b.agentProvider, b))
+            )
+          const chosen = peers[index]
+          if (peers.length >= 2 && chosen) {
+            e.preventDefault()
+            e.stopPropagation()
+            selectTerm(chosen.id)
+            return
+          }
+        }
+      }
       if (pageCycleShortcut) {
         e.preventDefault()
         e.stopPropagation()
@@ -2832,6 +2945,7 @@ export default function App(): JSX.Element {
     side: DockSide = 'left',
     caseTabIdOverride?: string
   ): string => {
+    setCompareWideGroupId(null)
     const caseTabIdValue = caseTabIdOverride ?? currentCaseTabIdForNewTab() ?? inferCaseTabIdForPath(path, caseTabs)
     const existing = docTabs.find((t) => t.path === path && caseIdForDoc(t) === caseTabIdValue)
     if (caseTabIdValue) {
@@ -4086,11 +4200,54 @@ export default function App(): JSX.Element {
     }
   }
 
-  const toggleCompareSplit = (groupId: string): void => {
-    setCompareSplitGroups((current) => ({
+  const setCompareLayoutPref = (groupId: string, pref: CompareLayoutPreference): void => {
+    setCompareLayoutPrefs((current) => ({
       ...current,
-      [groupId]: !current[groupId]
+      [groupId]: pref
     }))
+  }
+
+  const toggleCompareWide = (groupId: string): void => {
+    setCompareWideGroupId((current) => {
+      const opening = current !== groupId
+      if (opening) {
+        setCompareLayoutPrefs((prefs) => (prefs[groupId] === 'tabs' ? { ...prefs, [groupId]: 'auto' } : prefs))
+      }
+      return opening ? groupId : null
+    })
+  }
+
+  const closeCompareGroup = (groupId: string): void => {
+    const members = termTabsRef.current.filter((t) => t.compareGroupId === groupId)
+    if (members.length === 0) return
+    for (const tab of members) {
+      if (isAgentTab(tab)) {
+        const key = workspaceLocationKey(currentCaseFromTerm(tab))
+        pendingAgentClosesRef.current.set(key, [...(pendingAgentClosesRef.current.get(key) ?? []), tab])
+        window.lt.agent.close(tab.id)
+      } else {
+        window.lt.pty.kill(tab.id)
+      }
+    }
+    removeTermTabs(new Set(members.map((m) => m.id)), false, false)
+  }
+
+  const keepSoloCompareTab = (termId: string): void => {
+    const target = termTabsRef.current.find((t) => t.id === termId)
+    if (!target?.compareGroupId) return
+    const others = termTabsRef.current.filter((t) => t.compareGroupId === target.compareGroupId && t.id !== termId)
+    if (others.length === 0) return
+    for (const tab of others) {
+      if (isAgentTab(tab)) {
+        const key = workspaceLocationKey(currentCaseFromTerm(tab))
+        pendingAgentClosesRef.current.set(key, [...(pendingAgentClosesRef.current.get(key) ?? []), tab])
+        window.lt.agent.close(tab.id)
+      } else {
+        window.lt.pty.kill(tab.id)
+      }
+    }
+    removeTermTabs(new Set(others.map((m) => m.id)), false, false)
+    selectTerm(termId)
   }
 
   const sendCompareQuery = async (
@@ -4219,7 +4376,7 @@ export default function App(): JSX.Element {
     }
 
     appToast(
-      `${targetProviders.map(compareProviderLabel).join(' · ')}에 동시 질의를 시작했습니다. 상단 '나란히 비교'로 한 화면에서 비교할 수 있습니다.`,
+      `${targetProviders.map(compareProviderLabel).join(' · ')} 비교 질의를 시작했습니다. 창 폭에 따라 탭·컬럼으로 자동 전환됩니다.`,
       'info'
     )
 
@@ -4232,12 +4389,18 @@ export default function App(): JSX.Element {
     }
   }
 
-  const broadcastCompareGroup = async (groupId: string, groupTabs: TermTab[]): Promise<void> => {
+  const broadcastCompareGroup = async (
+    groupId: string,
+    groupTabs: TermTab[],
+    targetId: 'all' | string = 'all'
+  ): Promise<void> => {
     const text = (compareBroadcastInputs[groupId] ?? '').trim()
-    if (!text || groupTabs.length === 0) return
+    const targetTabs =
+      targetId === 'all' ? groupTabs : groupTabs.filter((tab) => tab.id === targetId)
+    if (!text || targetTabs.length === 0) return
     setCompareBroadcastInputs((current) => ({ ...current, [groupId]: '' }))
     const results = await Promise.all(
-      groupTabs.map(async (tab) => {
+      targetTabs.map(async (tab) => {
         const actions = inlineActionsRef.current.get(tab.id)
         if (!actions?.broadcast) return { ok: false, title: tab.title, error: '세션 준비 중' }
         const res = await actions.broadcast({
@@ -4419,8 +4582,70 @@ export default function App(): JSX.Element {
       closeTabs(visibleTerms, ids, active, (id) => { next = id }, visibleTerms)
       return next
     })
-    termTabsRef.current = termTabsRef.current.filter((term) => !ids.has(term.id))
-    setTermTabs((tabs) => tabs.filter((tab) => !ids.has(tab.id)))
+    const remainingRaw = termTabsRef.current.filter((term) => !ids.has(term.id))
+    const remainingGroupCounts = new Map<string, number>()
+    for (const term of remainingRaw) {
+      if (term.compareGroupId) {
+        remainingGroupCounts.set(term.compareGroupId, (remainingGroupCounts.get(term.compareGroupId) ?? 0) + 1)
+      }
+    }
+    const dissolvedGroups = new Set<string>()
+    for (const term of termTabsRef.current) {
+      if (term.compareGroupId && (remainingGroupCounts.get(term.compareGroupId) ?? 0) < 2) {
+        dissolvedGroups.add(term.compareGroupId)
+      }
+    }
+    const normalizeRemaining = (tabs: TermTab[]): TermTab[] =>
+      tabs
+        .filter((tab) => !ids.has(tab.id))
+        .map((tab) => {
+          if (!tab.compareGroupId) return tab
+          const count = remainingGroupCounts.get(tab.compareGroupId) ?? 0
+          if (count >= 2) {
+            const peers = remainingRaw
+              .filter((t) => t.compareGroupId === tab.compareGroupId && isAgentTab(t))
+              .map((t) => resolveAgentProvider(t.agentProvider, t))
+            return { ...tab, comparePeers: peers }
+          }
+          return {
+            ...tab,
+            title: stripCompareProviderSuffix(tab.title),
+            compareGroupId: undefined,
+            comparePeers: undefined
+          }
+        })
+    termTabsRef.current = normalizeRemaining(termTabsRef.current)
+    setTermTabs((tabs) => normalizeRemaining(tabs))
+    if (dissolvedGroups.size > 0) {
+      setCompareWideGroupId((current) => (current && dissolvedGroups.has(current) ? null : current))
+      setCompareLayoutPrefs((prefs) => {
+        const next = { ...prefs }
+        for (const gid of dissolvedGroups) delete next[gid]
+        return next
+      })
+      setCompareTargets((targets) => {
+        const next = { ...targets }
+        for (const gid of dissolvedGroups) delete next[gid]
+        return next
+      })
+      setCompareBroadcastInputs((inputs) => {
+        const next = { ...inputs }
+        for (const gid of dissolvedGroups) delete next[gid]
+        return next
+      })
+      for (const gid of dissolvedGroups) delete compareLastResolvedRef.current[gid]
+    }
+    setCompareFileCounts((counts) => {
+      let changed = false
+      const next = { ...counts }
+      for (const id of ids) {
+        if (id in next) {
+          delete next[id]
+          changed = true
+        }
+      }
+      return changed ? next : counts
+    })
     setDocumentAgentTabs((links) => Object.fromEntries(Object.entries(links).filter(([, agentId]) => !ids.has(agentId))))
     setTermBracketedPasteMode((m) => {
       const n = { ...m }
@@ -6584,6 +6809,11 @@ export default function App(): JSX.Element {
     return () => window.removeEventListener(CASE_SESSIONS_MOVED_EVENT, onMoved)
   }, [])
 
+  const [deckPendingPermissions, setDeckPendingPermissions] = useState<DeckPendingPermission[]>([])
+  const [deckPendingDialogs, setDeckPendingDialogs] = useState<DeckPendingDialog[]>([])
+  const [deckBoardDetail, setDeckBoardDetail] = useState<DeckBoardSnapshot | null>(null)
+  const [deckBoardQuickFilter, setDeckBoardQuickFilter] = useState<SessionBoardQuickFilter>('all')
+
   // A blank agent gets its resumable conversation ID only after its first request.
   // Persist that transition even when no tab is opened, selected or closed afterwards.
   useEffect(() => window.lt.agent.onEvent((event) => {
@@ -6593,9 +6823,70 @@ export default function App(): JSX.Element {
       return
     }
     if (event.type === 'permission:request') {
-      const req = event.request as { sessionId?: unknown } | undefined
+      const req = event.request as Partial<DeckPendingPermission> | undefined
       if (typeof req?.sessionId === 'string') recordTermActivityRef.current(req.sessionId, { updatedAt: Date.now() })
+      if (typeof req?.requestId === 'string' && typeof req?.sessionId === 'string') {
+        const nextReq: DeckPendingPermission = {
+          requestId: req.requestId,
+          sessionId: req.sessionId,
+          toolName: typeof req.toolName === 'string' ? req.toolName : 'tool',
+          title: typeof req.title === 'string' ? req.title : undefined,
+          displayName: typeof req.displayName === 'string' ? req.displayName : undefined,
+          description: typeof req.description === 'string' ? req.description : undefined,
+          inputPreview: typeof req.inputPreview === 'string' ? req.inputPreview : ''
+        }
+        setDeckPendingPermissions((prev) => [
+          ...prev.filter((item) => item.requestId !== nextReq.requestId),
+          nextReq
+        ])
+      }
       return
+    }
+    if (event.type === 'permission:resolved') {
+      const resolvedRequestId = typeof event.requestId === 'string' ? event.requestId : ''
+      if (resolvedRequestId) {
+        setDeckPendingPermissions((prev) => prev.filter((item) => item.requestId !== resolvedRequestId))
+      }
+      return
+    }
+    if (event.type === 'dialog:request') {
+      const dlg = event.dialog as Partial<DeckPendingDialog> | undefined
+      if (typeof dlg?.dialogId === 'string' && typeof dlg?.sessionId === 'string') {
+        const nextDlg: DeckPendingDialog = {
+          dialogId: dlg.dialogId,
+          sessionId: dlg.sessionId,
+          title: typeof dlg.title === 'string' && dlg.title ? dlg.title : '질문',
+          questions: Array.isArray(dlg.questions)
+            ? dlg.questions.map((q) => ({
+                id: q.id,
+                question: q.question,
+                header: q.header,
+                multiSelect: q.multiSelect,
+                options: Array.isArray(q.options)
+                  ? q.options.map((o) => ({ id: o.id, label: o.label, description: o.description }))
+                  : []
+              }))
+            : []
+        }
+        setDeckPendingDialogs((prev) => [
+          ...prev.filter((item) => item.dialogId !== nextDlg.dialogId),
+          nextDlg
+        ])
+      }
+    }
+    if (event.type === 'dialog:resolved') {
+      const resolvedDialogId = typeof event.dialogId === 'string' ? event.dialogId : ''
+      if (resolvedDialogId) {
+        setDeckPendingDialogs((prev) => prev.filter((item) => item.dialogId !== resolvedDialogId))
+      }
+      return
+    }
+    if (event.type === 'session:interrupted' || (event.type === 'status' && (event.status === 'done' || event.status === 'idle'))) {
+      const sid = typeof event.sessionId === 'string' ? event.sessionId : ''
+      if (sid) {
+        setDeckPendingPermissions((prev) => (prev.some((i) => i.sessionId === sid) ? prev.filter((i) => i.sessionId !== sid) : prev))
+        setDeckPendingDialogs((prev) => (prev.some((i) => i.sessionId === sid) ? prev.filter((i) => i.sessionId !== sid) : prev))
+      }
     }
     if (event.type === 'diff:proposed') {
       const proposal = event.proposal as { sessionId?: unknown } | undefined
@@ -10104,17 +10395,66 @@ export default function App(): JSX.Element {
     const docs = visibleDocTabs.filter((t) => docSide(t) === side)
     const terms = visibleTermTabs.filter((t) => termSide(t) === side)
     const mountedTerms = termTabs.filter((t) => termSide(t) === side && shouldMountTermPane(t))
-    const workTabs = [
-      ...docs.map((t) => ({
-        id: docKey(t.id),
-        title: t.title,
-        tooltip: t.path,
-        path: t.path,
-        dirty: dirtyDocs.has(t.id),
-        renamable: t.kind === 'mdview' || t.kind === 'markdown',
-        dragPayload: dirtyDocs.has(t.id) ? undefined : docTabDragPayload(t, side)
-      })),
-      ...terms.map((t) => ({
+    const activeKey = activeWorkKeyForSide(side)
+    const activeParsed = parseWorkKey(activeKey)
+    const compareGroupsOnSide = new Map<string, TermTab[]>()
+    for (const term of terms) {
+      if (!isAgentTab(term) || !term.compareGroupId) continue
+      const list = compareGroupsOnSide.get(term.compareGroupId) ?? []
+      list.push(term)
+      compareGroupsOnSide.set(term.compareGroupId, list)
+    }
+    for (const [gid, members] of compareGroupsOnSide.entries()) {
+      if (members.length < 2) {
+        compareGroupsOnSide.delete(gid)
+      } else {
+        members.sort(
+          (a, b) =>
+            compareProviderRank(resolveAgentProvider(a.agentProvider, a)) -
+            compareProviderRank(resolveAgentProvider(b.agentProvider, b))
+        )
+      }
+    }
+    const emittedCompareGroups = new Set<string>()
+    const termWorkTabs: TabBarProps['tabs'] = []
+    for (const t of terms) {
+      const groupMembers = t.compareGroupId ? compareGroupsOnSide.get(t.compareGroupId) : undefined
+      if (groupMembers && t.compareGroupId) {
+        if (emittedCompareGroups.has(t.compareGroupId)) continue
+        emittedCompareGroups.add(t.compareGroupId)
+        const activeMember = groupMembers.find((m) => termKeyOf(m.id) === activeKey) ?? groupMembers[0]
+        const baseTitle = stripCompareProviderSuffix(groupMembers[0].title)
+        const working = groupMembers.some((m) => termStatus.get(m.id) === 'working')
+        const question = groupMembers.some(
+          (m) => (termStatus.get(m.id) === 'question' || termStatus.get(m.id) === 'error') && termAttention.has(m.id)
+        )
+        const attention =
+          !working &&
+          !question &&
+          groupMembers.some((m) => termAttention.has(m.id) && termStatus.get(m.id) !== 'question' && termStatus.get(m.id) !== 'error')
+        const peerSummary = groupMembers
+          .map((m) => {
+            const st = termStatus.get(m.id)
+            const stLabel =
+              st === 'working' ? '작업 중' : st === 'question' ? '확인 필요' : st === 'error' ? '오류' : st === 'done' ? '완료' : '대기'
+            return `${compareProviderLabel(resolveAgentProvider(m.agentProvider, m))}: ${stLabel}`
+          })
+          .join(' · ')
+        termWorkTabs.push({
+          id: termKeyOf(activeMember.id),
+          title: `⊞ ${baseTitle} (${groupMembers.length})`,
+          attention,
+          working,
+          question,
+          renamable: true,
+          dragPayload: { kind: 'terminal', tab: { ...activeMember, side } } as TabPayload,
+          tooltip: [`${baseTitle} · 동시 비교 (${groupMembers.length})`, peerSummary, activeMember.cwd]
+            .filter(Boolean)
+            .join('\n')
+        })
+        continue
+      }
+      termWorkTabs.push({
         id: termKeyOf(t.id),
         title: t.renamed
           ? t.title
@@ -10139,10 +10479,20 @@ export default function App(): JSX.Element {
         ]
           .filter(Boolean)
           .join('\n')
-      }))
+      })
+    }
+    const workTabs = [
+      ...docs.map((t) => ({
+        id: docKey(t.id),
+        title: t.title,
+        tooltip: t.path,
+        path: t.path,
+        dirty: dirtyDocs.has(t.id),
+        renamable: t.kind === 'mdview' || t.kind === 'markdown',
+        dragPayload: dirtyDocs.has(t.id) ? undefined : docTabDragPayload(t, side)
+      })),
+      ...termWorkTabs
     ]
-    const activeKey = activeWorkKeyForSide(side)
-    const activeParsed = parseWorkKey(activeKey)
     const activeDocForPane =
       activeParsed?.kind === 'doc' ? docs.find((t) => t.id === activeParsed.id) : undefined
     const mountedDocs = [...docs, ...docTabs.filter((tab) =>
@@ -10160,17 +10510,55 @@ export default function App(): JSX.Element {
     const visibleTerm = visibleTermId ? mountedTerms.find((t) => t.id === visibleTermId) : undefined
     const activeCompareGroupId = visibleTerm && isAgentTab(visibleTerm) ? visibleTerm.compareGroupId : undefined
     const compareGroupTabs = activeCompareGroupId
-      ? mountedTerms.filter((t) => isAgentTab(t) && t.compareGroupId === activeCompareGroupId)
+      ? mountedTerms
+          .filter((t) => isAgentTab(t) && t.compareGroupId === activeCompareGroupId)
+          .sort(
+            (a, b) =>
+              compareProviderRank(resolveAgentProvider(a.agentProvider, a)) -
+              compareProviderRank(resolveAgentProvider(b.agentProvider, b))
+          )
       : []
-    const canCompareSplit = Boolean(activeCompareGroupId && compareGroupTabs.length >= 2)
-    const isCompareSplit = Boolean(canCompareSplit && activeCompareGroupId && compareSplitGroups[activeCompareGroupId])
+    const canCompareGroup = Boolean(activeCompareGroupId && compareGroupTabs.length >= 2)
+    const comparePref: CompareLayoutPreference = activeCompareGroupId
+      ? (compareLayoutPrefs[activeCompareGroupId] ?? 'auto')
+      : 'auto'
+    const paneWidth = workPaneWidths[side] || workPaneNodesRef.current[side]?.getBoundingClientRect().width || 0
+    const resolvedCompareLayout: CompareResolvedLayout =
+      canCompareGroup && activeCompareGroupId
+        ? resolveCompareLayout({
+            containerWidth: paneWidth,
+            columnCount: compareGroupTabs.length,
+            preference: comparePref,
+            previousResolved: compareLastResolvedRef.current[activeCompareGroupId]
+          })
+        : 'tabs'
+    if (canCompareGroup && activeCompareGroupId) {
+      compareLastResolvedRef.current[activeCompareGroupId] = resolvedCompareLayout
+    }
+    const isCompareSplit = Boolean(canCompareGroup && resolvedCompareLayout === 'columns')
+    const isCompareWide = Boolean(canCompareGroup && activeCompareGroupId && compareWideGroupId === activeCompareGroupId && !generalChatSide)
+    const rawCompareTarget = activeCompareGroupId ? (compareTargets[activeCompareGroupId] ?? 'all') : 'all'
+    const effectiveCompareTarget =
+      rawCompareTarget === 'all' || compareGroupTabs.some((t) => t.id === rawCompareTarget)
+        ? rawCompareTarget
+        : 'all'
+    const compareTargetTab =
+      effectiveCompareTarget === 'all'
+        ? undefined
+        : compareGroupTabs.find((t) => t.id === effectiveCompareTarget)
     const hasTerms = terms.length > 0
     const sessionListSide = termSide(activeTermTab)
     const canOpenSessionList = hasTerms || (side === sessionListSide && !!sessionCaseSource)
     const canMoveActiveTab = !!activeKey
 
     return (
-      <div className={`work-pane work-${side}`} key={side} data-work-side={side} tabIndex={-1}>
+      <div
+        className={`work-pane work-${side}${canCompareGroup ? ' has-compare-group' : ''}`}
+        key={side}
+        ref={side === 'left' ? leftWorkPaneRef : rightWorkPaneRef}
+        data-work-side={side}
+        tabIndex={-1}
+      >
         <TabBar
           tabs={workTabs}
           activeId={activeKey}
@@ -10182,8 +10570,16 @@ export default function App(): JSX.Element {
           onClose={(key) => {
             const parsed = parseWorkKey(key)
             if (!parsed) return
-            if (parsed.kind === 'doc') void closeDoc(parsed.id)
-            else closeTerm(parsed.id)
+            if (parsed.kind === 'doc') {
+              void closeDoc(parsed.id)
+              return
+            }
+            const target = terms.find((t) => t.id === parsed.id)
+            if (target?.compareGroupId && compareGroupsOnSide.has(target.compareGroupId)) {
+              closeCompareGroup(target.compareGroupId)
+              return
+            }
+            closeTerm(parsed.id)
           }}
           onAdd={() => (generalChatSide || side === 'right' ? addAgentSame(side) : addDoc(side))}
           addTitle={generalChatSide ? '새 대화' : side === 'right' ? '새 Agent' : '새 문서'}
@@ -10207,6 +10603,18 @@ export default function App(): JSX.Element {
             if (!parsed) return
             if (parsed.kind === 'doc') {
               renameDocTab(parsed.id, title)
+              return
+            }
+            const target = terms.find((t) => t.id === parsed.id)
+            if (target?.compareGroupId && compareGroupsOnSide.has(target.compareGroupId)) {
+              const cleaned = title.replace(/^⊞\s*/, '').replace(/\s*\(\d+\)\s*$/, '').trim() || stripCompareProviderSuffix(target.title)
+              setTermTabs((tabs) =>
+                tabs.map((t) =>
+                  t.compareGroupId === target.compareGroupId
+                    ? { ...t, title: `${cleaned} · ${compareProviderLabel(resolveAgentProvider(t.agentProvider, t))}`, renamed: true }
+                    : t
+                )
+              )
               return
             }
             setTermTabs((tabs) =>
@@ -10253,18 +10661,6 @@ export default function App(): JSX.Element {
                       }
                       setSessionListOpen((v) => !(v && side === sessionListSide))
                     }
-                  }
-                ]
-              : []),
-            ...(canCompareSplit && activeCompareGroupId
-              ? [
-                  {
-                    label: isCompareSplit ? '▣ 탭 보기' : '⊞ 나란히 비교',
-                    title: isCompareSplit
-                      ? '비교 보기를 닫고 탭별로 하나씩 보기'
-                      : `비교 중인 ${compareGroupTabs.length}개 에이전트를 나란히 비교`,
-                    active: isCompareSplit,
-                    onClick: () => toggleCompareSplit(activeCompareGroupId)
                   }
                 ]
               : [])
@@ -10332,64 +10728,132 @@ export default function App(): JSX.Element {
             onClose={() => setSessionListOpen(false)}
           />
         )}
-        {isCompareSplit && activeCompareGroupId && (
-          <div className="compare-split-toolbar" role="region" aria-label="동시 비교 보기 제어">
-            <div className="compare-split-meta">
-              <span className="compare-split-title">나란히 비교</span>
-              <span className="compare-split-peers">
-                {compareGroupTabs.map((tab) => {
-                  const status = termStatus.get(tab.id)
-                  const providerLabel = compareProviderLabel(resolveAgentProvider(tab.agentProvider, tab))
-                  return (
-                    <span
-                      key={tab.id}
-                      className={`compare-split-peer ${status === 'working' ? 'working' : status === 'done' ? 'done' : status === 'question' || status === 'error' ? 'attention' : ''}`}
-                    >
-                      <span className="compare-split-dot" aria-hidden="true" />
-                      {providerLabel}
-                    </span>
-                  )
-                })}
-              </span>
-            </div>
-            <form
-              className="compare-split-broadcast"
-              onSubmit={(e) => {
-                e.preventDefault()
-                void broadcastCompareGroup(activeCompareGroupId, compareGroupTabs)
-              }}
+        {canCompareGroup && activeCompareGroupId && (
+          <div className="compare-header" role="region" aria-label="다중 에이전트 비교 보기">
+            <div
+              className="compare-tabs"
+              role={isCompareSplit ? 'group' : 'tablist'}
+              aria-label="비교 에이전트 선택"
             >
-              <input
-                type="text"
-                className="compare-split-broadcast-input"
-                value={compareBroadcastInputs[activeCompareGroupId] ?? ''}
-                placeholder={`비교 중인 ${compareGroupTabs.length}개 에이전트에 동시 후속 질문…`}
-                onChange={(e) =>
-                  setCompareBroadcastInputs((current) => ({
-                    ...current,
-                    [activeCompareGroupId]: e.target.value
-                  }))
-                }
-              />
-              <button
-                type="submit"
-                className="compare-split-broadcast-btn"
-                disabled={!(compareBroadcastInputs[activeCompareGroupId] ?? '').trim()}
-              >
-                동시 전송
-              </button>
-              <button
-                type="button"
-                className="compare-split-close-btn"
-                onClick={() => toggleCompareSplit(activeCompareGroupId)}
-              >
-                탭 보기
-              </button>
-            </form>
+              {compareGroupTabs.map((tab, index) => {
+                const status = termStatus.get(tab.id)
+                const providerLabel = compareProviderLabel(resolveAgentProvider(tab.agentProvider, tab))
+                const isActivePeer = tab.id === visibleTermId
+                const unread = !isActivePeer && !isCompareSplit && termAttention.has(tab.id)
+                const fileCount = compareFileCounts[tab.id] ?? 0
+                const statusTone =
+                  status === 'working'
+                    ? 'working'
+                    : status === 'done'
+                      ? 'done'
+                      : status === 'question' || status === 'error'
+                        ? 'attention'
+                        : ''
+                return (
+                  <div
+                    key={tab.id}
+                    className={`compare-tab-item${isActivePeer ? ' active' : ''}${unread ? ' unread' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      role={isCompareSplit ? undefined : 'tab'}
+                      aria-selected={isCompareSplit ? undefined : isActivePeer}
+                      className={`compare-tab-btn ${statusTone}${isActivePeer ? ' active' : ''}`}
+                      title={`${providerLabel} (Alt+${index + 1})`}
+                      onClick={() => selectTerm(tab.id)}
+                    >
+                      <span className={`compare-split-dot ${statusTone}`} aria-hidden="true" />
+                      <span className="compare-tab-label">{providerLabel}</span>
+                      {fileCount > 0 && (
+                        <span className="compare-tab-files" title={`비교 버전 파일 ${fileCount}개`}>
+                          📄 {fileCount}
+                        </span>
+                      )}
+                      <kbd className="compare-tab-kbd" aria-hidden="true">
+                        {index + 1}
+                      </kbd>
+                    </button>
+                    <button
+                      type="button"
+                      className="compare-tab-close"
+                      title={`${providerLabel} 비교 탭 닫기`}
+                      aria-label={`${providerLabel} 비교 탭 닫기`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        closeTerm(tab.id)
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+            <div className="compare-header-controls">
+              <div className="compare-layout-switch" role="group" aria-label="비교 레이아웃 방식">
+                <button
+                  type="button"
+                  className={comparePref === 'auto' ? 'active' : ''}
+                  data-layout-option="auto"
+                  data-resolved={resolvedCompareLayout}
+                  aria-pressed={comparePref === 'auto'}
+                  title={`폭 기준 자동 전환 (최소 ${COMPARE_MIN_COLUMN_WIDTH}px/열 · 현재 ${isCompareSplit ? `${compareGroupTabs.length}열` : '탭'})`}
+                  onClick={() => setCompareLayoutPref(activeCompareGroupId, 'auto')}
+                >
+                  자동{comparePref === 'auto' ? ` · ${isCompareSplit ? `${compareGroupTabs.length}열` : '탭'}` : ''}
+                </button>
+                <button
+                  type="button"
+                  className={comparePref === 'tabs' ? 'active' : ''}
+                  data-layout-option="tabs"
+                  aria-pressed={comparePref === 'tabs'}
+                  title="항상 탭인탭으로 보기"
+                  onClick={() => setCompareLayoutPref(activeCompareGroupId, 'tabs')}
+                >
+                  탭
+                </button>
+                <button
+                  type="button"
+                  className={comparePref === 'columns' ? 'active' : ''}
+                  data-layout-option="columns"
+                  aria-pressed={comparePref === 'columns'}
+                  title="항상 나란히 컬럼으로 보기"
+                  onClick={() => setCompareLayoutPref(activeCompareGroupId, 'columns')}
+                >
+                  컬럼
+                </button>
+              </div>
+              {!generalChatSide && (
+                <button
+                  type="button"
+                  className={`compare-wide-btn${isCompareWide ? ' active' : ''}`}
+                  aria-pressed={isCompareWide}
+                  title={
+                    isCompareWide
+                      ? '사이드바와 반대쪽 패널을 원래 폭으로 복원합니다'
+                      : '사이드바와 반대쪽 패널을 임시로 접고 전체 폭으로 비교합니다'
+                  }
+                  onClick={() => toggleCompareWide(activeCompareGroupId)}
+                >
+                  {isCompareWide ? '⤡ 원래 폭' : '⤢ 넓게 비교'}
+                </button>
+              )}
+              {!isCompareSplit && visibleTerm && (
+                <button
+                  type="button"
+                  className="compare-solo-btn"
+                  title={`현재 선택한 ${compareProviderLabel(resolveAgentProvider(visibleTerm.agentProvider, visibleTerm))}만 일반 탭으로 남기고 나머지 비교 탭을 닫습니다`}
+                  onClick={() => keepSoloCompareTab(visibleTerm.id)}
+                >
+                  이 탭만 남기기
+                </button>
+              )}
+            </div>
           </div>
         )}
         <div
-          className={`work-content${isCompareSplit ? ' compare-split' : ''}`}
+          className={`work-content${isCompareSplit ? ' compare-split' : canCompareGroup ? ' compare-tabbed' : ''}`}
+          data-compare-layout={canCompareGroup ? resolvedCompareLayout : undefined}
           style={
             isCompareSplit
               ? ({ '--compare-cols': String(compareGroupTabs.length) } as CSSProperties)
@@ -10430,34 +10894,46 @@ export default function App(): JSX.Element {
                 const target = e.target as HTMLElement
                 if (shouldFocusDocContainer(target)) e.currentTarget.focus()
               }}
-              style={{ display: !isCompareSplit && doc.id === activeDocForPane?.id ? 'flex' : 'none' }}
+              style={{ display: !canCompareGroup && doc.id === activeDocForPane?.id ? 'flex' : 'none' }}
             >
               {renderDocContent(doc)}
             </div>
           ))}
           {mountedTerms.map((t) => {
-            const inCompareSplit = Boolean(
-              isCompareSplit && activeCompareGroupId && isAgentTab(t) && t.compareGroupId === activeCompareGroupId
+            const inCompareGroup = Boolean(
+              canCompareGroup && activeCompareGroupId && isAgentTab(t) && t.compareGroupId === activeCompareGroupId
             )
+            const inCompareSplit = inCompareGroup && isCompareSplit
+            const compareOrder = inCompareGroup ? compareGroupTabs.findIndex((item) => item.id === t.id) : -1
             const paneVisible = inCompareSplit || t.id === visibleTermId
             const colStatus = termStatus.get(t.id)
+            const colFiles = compareFileCounts[t.id] ?? 0
             return (
             <div
               key={t.id}
-              className={inCompareSplit ? 'term-pane compare-column' : 'term-pane'}
+              className={
+                inCompareSplit
+                  ? `term-pane compare-column${t.id === visibleTermId ? ' active' : ''}`
+                  : inCompareGroup
+                    ? 'term-pane compare-tab-pane'
+                    : 'term-pane'
+              }
               data-term-id={t.id}
               data-work-side={side}
               tabIndex={isAgentTab(t) ? -1 : undefined}
               onFocus={() => selectTerm(t.id, false)}
               onMouseDown={(e) => {
                 selectTerm(t.id)
-                if (!isAgentTab(t)) return
+                if (!isAgentTab(t) || inCompareGroup) return
                 const target = e.target as HTMLElement
                 if (shouldFocusAgentPrompt(target)) {
                   setTermFocusNonce((current) => bumpFocusNonce(current, t.id))
                 }
               }}
-              style={{ display: inCompareSplit ? 'flex' : t.id === visibleTermId ? 'block' : 'none' }}
+              style={{
+                display: inCompareSplit ? 'flex' : t.id === visibleTermId ? (inCompareGroup ? 'flex' : 'block') : 'none',
+                ...(inCompareSplit && compareOrder >= 0 ? { order: compareOrder } : {})
+              }}
             >
               {inCompareSplit && (
                 <div className="compare-col-header">
@@ -10478,20 +10954,35 @@ export default function App(): JSX.Element {
                               ? '완료'
                               : '대기'}
                     </span>
+                    {colFiles > 0 && (
+                      <span className="compare-tab-files" title={`비교 버전 파일 ${colFiles}개`}>
+                        📄 {colFiles}
+                      </span>
+                    )}
                   </span>
                   <span className="compare-col-actions">
                     <button
                       type="button"
-                      title="이 에이전트만 단독으로 보기"
+                      title="이 에이전트를 탭 보기로 집중"
                       onClick={(e) => {
                         e.stopPropagation()
                         selectTerm(t.id)
                         if (activeCompareGroupId) {
-                          setCompareSplitGroups((current) => ({ ...current, [activeCompareGroupId]: false }))
+                          setCompareLayoutPref(activeCompareGroupId, 'tabs')
                         }
                       }}
                     >
-                      단독 보기
+                      탭
+                    </button>
+                    <button
+                      type="button"
+                      title="이 에이전트만 일반 탭으로 남기고 나머지 비교 탭을 닫습니다"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        keepSoloCompareTab(t.id)
+                      }}
+                    >
+                      이 탭만 남기기
                     </button>
                     <button
                       type="button"
@@ -10515,6 +11006,10 @@ export default function App(): JSX.Element {
                   documentLink={documentLinkForAgent(t)}
                   provider={resolveAgentProvider(t.agentProvider)}
                   compareMode={compareConfigForTerm(t)}
+                  compareEmbedded={inCompareGroup}
+                  onCompareFilesChange={(count) =>
+                    setCompareFileCounts((current) => (current[t.id] === count ? current : { ...current, [t.id]: count }))
+                  }
                   resumeSessionId={t.resumeSessionId}
                   forkFromSessionId={t.forkFromSessionId}
                   initialHandoff={t.handoffContext}
@@ -10576,6 +11071,95 @@ export default function App(): JSX.Element {
             )
           })}
         </div>
+        {canCompareGroup && activeCompareGroupId && (
+          <div className="compare-composer" role="region" aria-label="비교 통합 입력창">
+            <div className="compare-composer-targets" role="group" aria-label="전송 대상 에이전트">
+              <span className="compare-composer-targets-label">대상</span>
+              <button
+                type="button"
+                className={`compare-target-chip${effectiveCompareTarget === 'all' ? ' active' : ''}`}
+                data-compare-target="all"
+                aria-pressed={effectiveCompareTarget === 'all'}
+                onClick={() =>
+                  setCompareTargets((current) => ({ ...current, [activeCompareGroupId]: 'all' }))
+                }
+              >
+                전체 ({compareGroupTabs.length})
+              </button>
+              {compareGroupTabs.map((tab) => {
+                const st = termStatus.get(tab.id)
+                const tone =
+                  st === 'working'
+                    ? 'working'
+                    : st === 'done'
+                      ? 'done'
+                      : st === 'question' || st === 'error'
+                        ? 'attention'
+                        : ''
+                const label = compareProviderLabel(resolveAgentProvider(tab.agentProvider, tab))
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    className={`compare-target-chip${effectiveCompareTarget === tab.id ? ' active' : ''}`}
+                    data-compare-target={tab.id}
+                    aria-pressed={effectiveCompareTarget === tab.id}
+                    onClick={() => {
+                      setCompareTargets((current) => ({ ...current, [activeCompareGroupId]: tab.id }))
+                      selectTerm(tab.id)
+                    }}
+                  >
+                    <span className={`compare-split-dot ${tone}`} aria-hidden="true" />
+                    {label}
+                  </button>
+                )
+              })}
+              <span className="compare-composer-hint">
+                Enter 전송 · Shift+Enter 줄바꿈 · Alt+1~{compareGroupTabs.length} 전환
+              </span>
+            </div>
+            <form
+              className="compare-composer-form"
+              onSubmit={(e) => {
+                e.preventDefault()
+                void broadcastCompareGroup(activeCompareGroupId, compareGroupTabs, effectiveCompareTarget)
+              }}
+            >
+              <textarea
+                className="compare-composer-input"
+                rows={2}
+                value={compareBroadcastInputs[activeCompareGroupId] ?? ''}
+                placeholder={
+                  compareTargetTab
+                    ? `${compareProviderLabel(resolveAgentProvider(compareTargetTab.agentProvider, compareTargetTab))}에게만 개별 후속 질문…`
+                    : `비교 중인 ${compareGroupTabs.length}개 에이전트에 동시 후속 질문…`
+                }
+                onChange={(e) =>
+                  setCompareBroadcastInputs((current) => ({
+                    ...current,
+                    [activeCompareGroupId]: e.target.value
+                  }))
+                }
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    void broadcastCompareGroup(activeCompareGroupId, compareGroupTabs, effectiveCompareTarget)
+                  }
+                }}
+              />
+              <button
+                type="submit"
+                className="compare-composer-send"
+                disabled={!(compareBroadcastInputs[activeCompareGroupId] ?? '').trim()}
+              >
+                {compareTargetTab
+                  ? `${compareProviderLabel(resolveAgentProvider(compareTargetTab.agentProvider, compareTargetTab))}에 전송`
+                  : `동시 전송 (${compareGroupTabs.length})`}
+              </button>
+            </form>
+          </div>
+        )}
       </div>
     )
   }
@@ -11087,6 +11671,306 @@ export default function App(): JSX.Element {
     }
   }, [liveBoardSessions])
 
+  // ── Ulanzi D200 Deck Bridge: 실시간 상태 발행 및 원격 제어 수신 ──
+  useEffect(() => {
+    const onBoardState = (event: Event): void => {
+      const detail = (event as CustomEvent<DeckBoardSnapshot>).detail
+      if (!detail) return
+      setDeckBoardDetail(detail)
+      setDeckBoardQuickFilter(detail.quickFilter)
+    }
+    window.addEventListener(DECK_BOARD_STATE_EVENT, onBoardState)
+    return () => window.removeEventListener(DECK_BOARD_STATE_EVENT, onBoardState)
+  }, [])
+
+  const deckPublishRef = useRef<() => void>(() => {})
+  deckPublishRef.current = () => {
+    if (docOnly || termOnly || !window.lt?.deck?.publishState) return
+    let localOverrides: SessionBoardOverrides = {}
+    try {
+      const raw = window.localStorage.getItem('lt:session-board:overrides:v1')
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (parsed && typeof parsed === 'object') localOverrides = parsed as SessionBoardOverrides
+      }
+    } catch {
+      // ignore
+    }
+
+    const casesPayload: DeckCaseItem[] = sidebarCases.slice(0, 32).map((c) => {
+      const tab = sidebarCaseTabs.find((item) => item.id === c.id)
+      const tabTerms = tab ? termsForCaseTab(tab) : []
+      const termById = new Map(tabTerms.map((t) => [t.id, t]))
+      return {
+        id: c.id,
+        title: c.title,
+        caseNumber: tab?.meta?.caseNumber ?? undefined,
+        caseName: tab?.meta?.caseName ?? undefined,
+        participants: c.participants,
+        court: c.court,
+        subtitle: c.subtitle,
+        open: c.open,
+        active: c.active,
+        status: c.status,
+        noticeCount: c.noticeCount,
+        updatedAt: c.updatedAt,
+        tasks: c.tasks.slice(0, 16).map((task): DeckTaskItem => {
+          const t = termById.get(task.id)
+          const rawStatus = t ? termStatus.get(t.id) : undefined
+          return {
+            id: task.id,
+            caseId: c.id,
+            caseTitle: c.title,
+            title: task.title,
+            sessionId: task.sessionId,
+            provider: t ? (t.agentProvider ?? t.autoAgent ?? (isAgentTab(t) ? 'claude' : 'terminal')) : undefined,
+            status: rawStatus,
+            statusLabel: task.status,
+            active: task.active,
+            attention: t ? termAttention.has(t.id) || rawStatus === 'question' || rawStatus === 'error' : false,
+            originDevice: task.originDevice,
+            updatedAt: task.updatedAt ?? task.mtime
+          }
+        })
+      }
+    })
+
+    const activeCase = casesPayload.find((c) => c.active) ?? casesPayload.find((c) => c.open) ?? null
+    const allLiveSessions: DeckTaskItem[] = combinedBoardLiveSessions.slice(0, 24).map((s) => ({
+      id: s.tabId,
+      title: s.sessionTitle || s.title,
+      caseTitle: [s.caseNumber, s.caseName].filter(Boolean).join(' ') || s.folderName || '',
+      sessionId: s.sessionId,
+      provider: s.provider ?? s.kind,
+      status: s.status,
+      active: s.tabId === activeTerm,
+      attention: s.attention,
+      originDevice: s.originDevice,
+      updatedAt: s.updatedAt ?? s.createdAt
+    }))
+
+    const activeCaseSessions = activeCase?.tasks?.length ? activeCase.tasks : allLiveSessions
+    const liveActiveTerm = termTabs.find((t) => t.id === activeTerm)
+
+    let boardSnapshot: DeckBoardSnapshot
+    if (boardOpen && deckBoardDetail) {
+      boardSnapshot = { ...deckBoardDetail, open: true }
+    } else {
+      const liveItems = buildSessionBoardItems(combinedBoardLiveSessions, [], 'week', Date.now(), [], localOverrides)
+      const summary = summarizeSessionBoard(liveItems)
+      const cards: DeckBoardCard[] = liveItems.slice(0, 40).map((item) => ({
+        key: item.key,
+        overrideKey: item.overrideKey,
+        lane: item.lane,
+        isLive: item.isLive,
+        isRemoteLive: item.isRemoteLive,
+        tabId: item.tabId,
+        sessionId: item.sessionId,
+        title: item.title,
+        caseLabel: item.caseLabel,
+        cwd: item.cwd,
+        profileId: item.profileId,
+        provider: item.provider,
+        originDevice: item.originDevice,
+        statusBadge: item.statusBadge,
+        statusTone: item.statusTone,
+        attention: item.attention,
+        manuallyCompleted: item.manuallyCompleted,
+        lastTs: item.lastTs
+      }))
+      boardSnapshot = {
+        open: boardOpen,
+        view: sessionBoardView ?? deckBoardDetail?.view ?? 'kanban',
+        quickFilter: deckBoardQuickFilter,
+        counts: {
+          running: summary.runningCount,
+          review: summary.reviewCount,
+          done: summary.doneCount,
+          total: summary.total
+        },
+        items: cards
+      }
+    }
+
+    const snapshot: DeckStateSnapshot = {
+      version: 1,
+      updatedAt: Date.now(),
+      mode,
+      sidebarView,
+      activeCaseId: activeCase?.id ?? null,
+      activeCaseTitle: activeCase?.title ?? '일반 작업',
+      activeSessionId: activeTerm || null,
+      activeSessionTitle: liveActiveTerm ? (liveActiveTerm.sessionTitle || liveActiveTerm.title) : '',
+      activeSessionStatus: activeTerm ? (termStatus.get(activeTerm) ?? 'idle') : null,
+      totalNoticeCount: totalCaseNoticeCount,
+      board: boardSnapshot,
+      cases: casesPayload,
+      sessions: activeCaseSessions,
+      allLiveSessions,
+      pendingPermissions: deckPendingPermissions,
+      pendingDialogs: deckPendingDialogs
+    }
+    window.lt.deck.publishState(snapshot)
+  }
+
+  useEffect(() => {
+    if (docOnly || termOnly || !window.lt?.deck?.publishState) return
+    const timer = window.setTimeout(() => deckPublishRef.current(), 120)
+    return () => window.clearTimeout(timer)
+  }, [
+    docOnly,
+    termOnly,
+    mode,
+    sidebarView,
+    activeCaseTabId,
+    activeTerm,
+    totalCaseNoticeCount,
+    boardOpen,
+    sessionBoardView,
+    deckBoardDetail,
+    deckBoardQuickFilter,
+    sidebarCases,
+    combinedBoardLiveSessions,
+    termStatus,
+    termAttention,
+    deckPendingPermissions,
+    deckPendingDialogs
+  ])
+
+  const deckActionHandlerRef = useRef<(action: DeckActionCommand) => void>(() => {})
+  deckActionHandlerRef.current = (action: DeckActionCommand) => {
+    if (docOnly || termOnly) return
+    switch (action.type) {
+      case 'focus_case': {
+        setSessionBoardView(null)
+        const tab = sidebarCaseTabs.find((item) => item.id === action.caseId)
+        if (!tab) return
+        if (caseTabs.some((item) => item.id === action.caseId)) openCaseTab(tab)
+        else if (tab.profileId && !tab.ssh) void openRecent(tab)
+        else {
+          openCaseContext(currentCaseFromCaseTab(tab))
+          setMode('explorer')
+        }
+        return
+      }
+      case 'next_attention': {
+        setSessionBoardView(null)
+        openNextCaseAttention()
+        return
+      }
+      case 'acknowledge_all_attention': {
+        acknowledgeAllCaseAttention()
+        return
+      }
+      case 'focus_session': {
+        setSessionBoardView(null)
+        if (action.tabId && termTabsRef.current.some((t) => t.id === action.tabId)) {
+          focusSessionFromBoard(action.tabId)
+          return
+        }
+        if (action.caseId && (action.tabId || action.sessionId)) {
+          const hitCase = sidebarCases.find((c) => c.id === action.caseId)
+          const hitTask = hitCase?.tasks.find((t) => t.id === action.tabId || (action.sessionId && t.sessionId === action.sessionId))
+          if (hitTask) {
+            openSidebarTask(action.caseId, hitTask)
+            return
+          }
+        }
+        if (action.sessionId && action.cwd) {
+          const provider =
+            action.provider === 'antigravity' || action.provider === 'codex' || action.provider === 'claude'
+              ? action.provider
+              : undefined
+          void resumePathSession(
+            action.sessionId,
+            action.cwd,
+            action.title || '세션',
+            action.profileId,
+            false,
+            action.originDevice,
+            provider
+          )
+        }
+        return
+      }
+      case 'new_task': {
+        setSessionBoardView(null)
+        const targetCaseId = action.caseId || activeCaseTabId || caseTabs[0]?.id
+        if (targetCaseId) newSidebarTask(targetCaseId)
+        else openGeneralChat()
+        return
+      }
+      case 'general_chat': {
+        setSessionBoardView(null)
+        openGeneralChat()
+        return
+      }
+      case 'open_board': {
+        const nextView = action.view ?? sessionBoardView ?? 'kanban'
+        openSessionBoard(nextView)
+        if (action.quickFilter) setDeckBoardQuickFilter(action.quickFilter)
+        window.setTimeout(() => {
+          window.dispatchEvent(
+            new CustomEvent<DeckBoardControlDetail>(DECK_BOARD_CONTROL_EVENT, {
+              detail: { view: nextView, ...(action.quickFilter ? { quickFilter: action.quickFilter } : {}) }
+            })
+          )
+        }, 40)
+        return
+      }
+      case 'close_board': {
+        setSessionBoardView(null)
+        return
+      }
+      case 'toggle_board': {
+        if (boardOpen) {
+          setSessionBoardView(null)
+        } else {
+          openSessionBoard(action.view ?? 'kanban')
+        }
+        return
+      }
+      case 'board_set_filter': {
+        setDeckBoardQuickFilter(action.quickFilter)
+        window.dispatchEvent(
+          new CustomEvent<DeckBoardControlDetail>(DECK_BOARD_CONTROL_EVENT, {
+            detail: { quickFilter: action.quickFilter }
+          })
+        )
+        return
+      }
+      case 'board_toggle_done': {
+        if (boardOpen) {
+          window.dispatchEvent(
+            new CustomEvent<DeckBoardControlDetail>(DECK_BOARD_CONTROL_EVENT, {
+              detail: { toggleDone: { overrideKey: action.overrideKey, done: action.done } }
+            })
+          )
+        } else {
+          try {
+            const raw = window.localStorage.getItem('lt:session-board:overrides:v1')
+            const cur = raw ? (JSON.parse(raw) as SessionBoardOverrides) : {}
+            const next: SessionBoardOverrides = {
+              ...cur,
+              [action.overrideKey]: { state: action.done ? 'done' : 'review', at: Date.now() }
+            }
+            window.localStorage.setItem('lt:session-board:overrides:v1', JSON.stringify(next))
+            void window.lt?.sessions?.saveBoardState?.({ overrides: next }).catch(() => {})
+          } catch {
+            // ignore
+          }
+          window.setTimeout(() => deckPublishRef.current(), 60)
+        }
+        return
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (docOnly || termOnly || !window.lt?.deck?.onAction) return
+    return window.lt.deck.onAction((action) => deckActionHandlerRef.current(action))
+  }, [docOnly, termOnly])
+
   // 메인 작업공간 상단 헤더 진입점: 모든 세션을 총괄하는 '세션 보드'
   const workspaceBoardLinks = (
     <nav className="work-board-links" aria-label="세션 보드">
@@ -11215,6 +12099,21 @@ export default function App(): JSX.Element {
     )
   }
 
+  const compareWideSide: DockSide | null = (() => {
+    if (!compareWideGroupId || generalChatSide) return null
+    for (const side of ['left', 'right'] as const) {
+      const parsed = parseWorkKey(activeWorkKeyForSide(side))
+      if (parsed?.kind !== 'terminal') continue
+      const term = visibleTermTabs.find((t) => t.id === parsed.id && termSide(t) === side)
+      if (!term || !isAgentTab(term) || term.compareGroupId !== compareWideGroupId) continue
+      const peers = visibleTermTabs.filter(
+        (t) => termSide(t) === side && isAgentTab(t) && t.compareGroupId === compareWideGroupId
+      )
+      if (peers.length >= 2) return side
+    }
+    return null
+  })()
+
   return (
     <div
       ref={shellRef}
@@ -11226,7 +12125,7 @@ export default function App(): JSX.Element {
         const side = focusedWorkSide(event.target as HTMLElement)
         if (side) lastWorkSideRef.current = side
       }}
-      className={`shell ${isViewer ? 'mode-viewer' : 'mode-default'} ${explorerVisible ? '' : 'explorer-hidden'} ${generalChatSide ? `general-chat general-chat-${generalChatSide}` : ''}`}
+      className={`shell ${isViewer ? 'mode-viewer' : 'mode-default'} ${explorerVisible ? '' : 'explorer-hidden'} ${generalChatSide ? `general-chat general-chat-${generalChatSide}` : ''} ${compareWideSide ? `compare-wide compare-wide-${compareWideSide}` : ''}`}
       style={shellStyle}
       {...shellDragProps}
     >

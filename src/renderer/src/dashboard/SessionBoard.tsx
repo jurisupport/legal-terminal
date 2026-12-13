@@ -31,6 +31,13 @@ import type {
 import { partyNames as formatJsParties } from './caseUtils'
 import { BoardMarkdown } from './BoardMarkdown'
 import WorkLogView from './WorkLogView'
+import {
+  DECK_BOARD_CONTROL_EVENT,
+  DECK_BOARD_STATE_EVENT,
+  type DeckBoardCard,
+  type DeckBoardControlDetail,
+  type DeckBoardSnapshot
+} from '../../../shared/deckBridge'
 import './SessionBoard.css'
 
 export interface SessionBoardProps {
@@ -1186,6 +1193,65 @@ export default function SessionBoard({
     }
     setSelectedKey(item.key)
   }
+
+  // Ulanzi D200 Deck Bridge 연동: 보드 현황 브로드캐스트 + 원격 뷰/필터/완료 토글 수신
+  const deckSetItemStateRef = useRef(setItemState)
+  deckSetItemStateRef.current = setItemState
+  const deckAllItemsRef = useRef(allItems)
+  deckAllItemsRef.current = allItems
+
+  useEffect(() => {
+    const cards: DeckBoardCard[] = allItems.slice(0, 40).map((item) => ({
+      key: item.key,
+      overrideKey: item.overrideKey,
+      lane: item.lane,
+      isLive: item.isLive,
+      isRemoteLive: item.isRemoteLive,
+      tabId: item.tabId,
+      sessionId: item.sessionId,
+      title: item.title,
+      caseLabel: item.caseLabel,
+      cwd: item.cwd,
+      profileId: item.profileId,
+      provider: item.provider,
+      originDevice: item.originDevice,
+      statusBadge: item.statusBadge,
+      statusTone: item.statusTone,
+      attention: item.attention,
+      manuallyCompleted: item.manuallyCompleted,
+      lastTs: item.lastTs
+    }))
+    const detail: DeckBoardSnapshot = {
+      open: true,
+      view,
+      quickFilter,
+      counts: {
+        running: summary.runningCount,
+        review: summary.reviewCount,
+        done: summary.doneCount,
+        total: summary.total
+      },
+      items: cards
+    }
+    window.dispatchEvent(new CustomEvent<DeckBoardSnapshot>(DECK_BOARD_STATE_EVENT, { detail }))
+  }, [allItems, view, quickFilter, summary])
+
+  useEffect(() => {
+    const onControl = (event: Event): void => {
+      const detail = (event as CustomEvent<DeckBoardControlDetail>).detail
+      if (!detail) return
+      if (detail.view) setView(detail.view)
+      if (detail.quickFilter) setQuickFilter(detail.quickFilter)
+      if (detail.toggleDone) {
+        const hit = deckAllItemsRef.current.find((i) => i.overrideKey === detail.toggleDone!.overrideKey)
+        if (hit) {
+          deckSetItemStateRef.current(hit, detail.toggleDone.done ? 'done' : 'review')
+        }
+      }
+    }
+    window.addEventListener(DECK_BOARD_CONTROL_EVENT, onControl)
+    return () => window.removeEventListener(DECK_BOARD_CONTROL_EVENT, onControl)
+  }, [])
 
   return (
     <section className="session-board" aria-label="세션 보드">

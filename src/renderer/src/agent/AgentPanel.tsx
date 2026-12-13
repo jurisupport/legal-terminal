@@ -162,6 +162,8 @@ interface AgentPanelProps {
   title: string
   provider: AgentProvider
   compareMode?: AgentCompareConfig
+  compareEmbedded?: boolean
+  onCompareFilesChange?: (count: number) => void
   resumeSessionId?: string
   forkFromSessionId?: string
   initialHandoff?: AgentProviderHandoff
@@ -2100,6 +2102,8 @@ export default function AgentPanel({
   documentLink,
   provider,
   compareMode,
+  compareEmbedded = false,
+  onCompareFilesChange,
   resumeSessionId,
   forkFromSessionId,
   initialHandoff,
@@ -2144,6 +2148,19 @@ export default function AgentPanel({
   onStatusRef.current = onStatus
   const onOpenFileRef = useRef(onOpenFile)
   onOpenFileRef.current = onOpenFile
+  const onCompareFilesChangeRef = useRef(onCompareFilesChange)
+  onCompareFilesChangeRef.current = onCompareFilesChange
+  const compareFileCount = useMemo(() => {
+    const paths = new Set<string>()
+    for (const item of items) {
+      const rawPath = item.filePath ?? item.diff?.filePath
+      if (rawPath && parseCompareVersionPath(rawPath)) paths.add(rawPath)
+    }
+    return paths.size
+  }, [items])
+  useEffect(() => {
+    onCompareFilesChangeRef.current?.(compareFileCount)
+  }, [compareFileCount])
   const hasOpenFile = Boolean(onOpenFile)
   const stableOnOpenFile = useMemo(
     () => (hasOpenFile ? (path: string, title?: string) => onOpenFileRef.current?.(path, title) : undefined),
@@ -4314,7 +4331,7 @@ export default function AgentPanel({
 
   return (
     <div
-      className={`agent-panel ${attachmentDropOver ? 'file-drop-target' : ''}`}
+      className={`agent-panel ${attachmentDropOver ? 'file-drop-target' : ''}${compareEmbedded ? ' compare-embedded' : ''}`}
       data-visible={visible ? 'true' : 'false'}
       style={panelStyle}
       onDragEnter={onAttachmentDrag}
@@ -4332,6 +4349,7 @@ export default function AgentPanel({
           <span>전송 전에 입력창 아래에서 확인할 수 있습니다</span>
         </div>
       )}
+      {!compareEmbedded && (
       <header className="agent-head">
         <div className="agent-title">
           <span className="agent-title-main">{title}</span>
@@ -4415,6 +4433,7 @@ export default function AgentPanel({
           )}
         </div>
       </header>
+      )}
 
       {documentLink && (
         <label
@@ -5325,9 +5344,21 @@ export default function AgentPanel({
                 card?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true })
               }}>선택지 보기 ↑</button>
             )}
-            <span className="agent-status-hint">
-              {escInterruptArmed ? 'Esc 한 번 더 누르면 중지' : 'Esc 두 번으로 중지'}
-            </span>
+            {compareEmbedded ? (
+              <button
+                type="button"
+                className="agent-compare-stop-btn"
+                title={stopButtonTitle}
+                aria-label={`${agentLabel} 작업 중지`}
+                onClick={() => void interrupt()}
+              >
+                <IconStop size={12} /> 중지
+              </button>
+            ) : (
+              <span className="agent-status-hint">
+                {escInterruptArmed ? 'Esc 한 번 더 누르면 중지' : 'Esc 두 번으로 중지'}
+              </span>
+            )}
           </div>
         )}
         {pendingHandoff && (
@@ -5389,6 +5420,22 @@ export default function AgentPanel({
             ))}
           </div>
         )}
+        {compareEmbedded ? (
+          usesAgentAuth && !authActive && authStatus !== 'authenticated' && (
+            <div className="agent-compare-auth-bar">
+              <span>{agentLabel} 인증이 필요합니다</span>
+              <button
+                type="button"
+                className="agent-auth-btn"
+                disabled={authButtonDisabled}
+                title={authButtonTitle}
+                onClick={() => void startAuthLogin()}
+              >
+                {authButtonLabel}
+              </button>
+            </div>
+          )
+        ) : (
         <div className="agent-composer">
           {quotedMessage && (
             <QuoteReference
@@ -5714,6 +5761,7 @@ export default function AgentPanel({
           </div>
         </div>
         </div>
+        )}
         <details
           className="agent-usage-details"
           title={usageTitle(usage, provider)}

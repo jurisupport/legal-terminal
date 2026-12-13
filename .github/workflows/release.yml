@@ -10,6 +10,10 @@ on:
         description: 'Verify and package Windows without publishing a release'
         type: boolean
         default: false
+      fast_release:
+        description: 'Skip full verify shards and run fast smoke + packaging only'
+        type: boolean
+        default: false
 
 permissions:
   contents: write # Release 생성/업로드 권한
@@ -18,31 +22,54 @@ jobs:
   create-release:
     name: Create GitHub release
     runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.meta.outputs.publish }}
+      fast_release: ${{ steps.meta.outputs.fast_release }}
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Verify installer scripts
         run: node scripts/verify-windows-installer.mjs
 
+      - name: Resolve release mode
+        id: meta
+        run: |
+          publish="false"
+          tag=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* && "${{ inputs.windows_preflight }}" != "true" ]]; then
+            publish="true"
+            tag="${GITHUB_REF_NAME}"
+          fi
+          commit_msg="$(git log -1 --pretty=%B)"
+          fast="false"
+          if [[ "${{ inputs.fast_release }}" == "true" || "$commit_msg" == *"[fast-release]"* ]]; then
+            fast="true"
+          fi
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+          echo "fast_release=${fast}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Release mode: publish=${publish}, fast_release=${fast}, tag=${tag}"
+
       - name: Ensure release exists
-        if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.windows_preflight }}
+        if: ${{ steps.meta.outputs.publish == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         # prerelease로 먼저 만든다 — 빌드가 끝나기 전에 /releases/latest가
         # 자산 없는 새 릴리스를 가리켜 설치 스크립트가 404 나는 것을 막는다.
-        # 빌드 완료 후 finalize-release가 정식 릴리스로 전환한다.
+        # 패키징·검증 완료 후 finalize-release가 정식 릴리스로 전환한다.
         run: |
-          tag="${GITHUB_REF_NAME}"
+          tag="${{ steps.meta.outputs.tag }}"
           title="${tag#v}"
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --title "$title" --notes "Automated release $tag" --prerelease
           fi
           gh release upload "$tag" install-mac.sh install.ps1 install-windows.ps1 --clobber
 
-  build-macos:
+  package-macos:
     if: ${{ !inputs.windows_preflight }}
-    name: macOS (${{ matrix.arch }})
+    name: Package macOS (${{ matrix.arch }})
     needs: create-release
     runs-on: ${{ matrix.os }}
     strategy:
@@ -64,111 +91,99 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Cache Electron & electron-builder
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: macos-${{ matrix.arch }}-electron-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            macos-${{ matrix.arch }}-electron-
+
       - name: Install dependencies
         run: npm ci --include=optional
 
-      - name: Verify SSH work board authentication and tool approvals
-        if: matrix.arch == 'arm64'
-        run: npm run verify:work-board-remote-runner && npm run verify:work-board-management
-
-      - name: Verify durable segmented transcription
-        run: npm run verify:transcription-safety
-
-      - name: Verify desktop and case-management runtime
-        run: npm run verify:desktop
-
-      - name: Verify general questions and phone-compatible conversations
-        run: npm run verify:general-chat && npm run verify:general-chat-ui
-
-      - name: Verify completion acknowledgement and badges
-        run: npm run verify:completion-badge
-
-      - name: Verify detached conversation windows
-        run: npm run verify:detached-window
-
-      - name: Verify shared case tabs across devices
-        run: npm run verify:shared-case-tabs
-
-      - name: Verify shared screen state
-        run: npm run verify:shared-ui
-
-      - name: Verify closed agent tabs stay closed
-        run: npm run verify:agent-tab-close
-
-      - name: Verify hearing access, bulk closing, and detached quotes
-        run: npm run verify:release-current
-
-      - name: Verify projects and unreleased desktop additions
-        run: npm run verify:release-additions
-
-      - name: Verify browser removal, navigation, inline media, and workspace additions
-        run: npm run verify:release-new-ui
-
-      - name: Verify cross-computer handover
+      - name: Smoke check and build
         run: |
-          npm run verify:workspace-sessions
-          npm run verify:agent-handover
-          npm run verify:agent-execution-lock
-          npm run verify:agent-antigravity
-
-      - name: Verify durable remote Agent recovery
-        run: |
-          npm run verify:remote-agent-transport
-          npm run verify:agent-remote-recovery
-          npm run verify:agent-missing-session
-          npm run verify:agent-restored-history
-          npm run verify:agent-live-history
-          npm run verify:agent-response-text
-          npm run verify:agent-progress
-          npm run verify:agent-auth-queue
-
-      - name: Verify HTML selection and quoting
-        run: npm run verify:html-quote
-
-      - name: Verify document-linked instructions and scroll position
-        run: npm run verify:agent-quote && npm run verify:document-agent-memory-ui && npm run verify:inline-selection-ui
-
-      - name: Verify native media review
-        run: npm run verify:media && npm run verify:media-viewer && npm run verify:media-ui
-        env:
-          LT_MEDIA_UI_OUTPUT: .omx/screenshots/media-review
-
-      - name: Upload runtime evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-runtime-macos-${{ matrix.arch }}
-          path: |
-            .omx/screenshots/**
-            .omx/state/general-chat-preview/**
-            output/playwright/html-quote/**
-            output/playwright/document-agent-memory/**
-            output/playwright/inline-selection/**
-            output/playwright/agent-media/**
-            output/playwright/agent-panel-width/**
-            output/playwright/agent-interaction/**
-            output/playwright/agent-queue/**
-            output/playwright/claude-remote-control/**
-          if-no-files-found: warn
+          npm run verify:node-pty
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            npm run typecheck
+          fi
+          npm run build
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            npm run verify:compare-mode
+          fi
 
       - name: Package macOS
         run: npx electron-builder --mac ${{ matrix.mac_targets }} --${{ matrix.arch }} --publish never
 
       - name: Upload macOS
-        if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.windows_preflight }}
+        if: ${{ needs.create-release.outputs.publish == 'true' }}
         run: |
-          gh release upload "$GITHUB_REF_NAME" dist/legal-terminal-mac-${{ matrix.arch }}.* --clobber
+          tag="${{ needs.create-release.outputs.tag }}"
+          gh release upload "$tag" dist/legal-terminal-mac-${{ matrix.arch }}.* --clobber
           if [[ "${{ matrix.arch }}" == "arm64" ]]; then
-            gh release upload "$GITHUB_REF_NAME" dist/latest-mac.yml --clobber
+            gh release upload "$tag" dist/latest-mac.yml --clobber
           fi
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
 
-  build-windows:
-    name: Windows (x64)
+  package-windows:
+    name: Package Windows (x64)
     needs: create-release
     runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Cache Electron & electron-builder
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: windows-x64-electron-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            windows-x64-electron-
+
+      - name: Install dependencies
+        run: npm ci --include=optional
+
+      - name: Verify document selection before Windows preflight
+        if: ${{ inputs.windows_preflight }}
+        run: npm run verify:editor-refresh && npm run build && npm run verify:inline-selection-ui
+
+      - name: Smoke check and build
+        run: npm run verify:node-pty:win && npm run build
+
+      - name: Package Windows
+        run: npx electron-builder --win --publish never
+
+      - name: Verify installed Windows application
+        run: npm run verify:installed-windows
+
+      - name: Upload Windows
+        if: ${{ needs.create-release.outputs.publish == 'true' }}
+        run: gh release upload "${{ needs.create-release.outputs.tag }}" dist/legal-terminal-Setup.exe dist/legal-terminal-Setup.exe.blockmap dist/legal-terminal-portable.exe dist/latest.yml --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
+  verify-macos:
+    if: ${{ !inputs.windows_preflight && needs.create-release.outputs.fast_release != 'true' }}
+    name: Verify macOS (arm64 · shard ${{ matrix.shard }}/2)
+    needs: create-release
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
 
@@ -180,74 +195,55 @@ jobs:
       - name: Install dependencies
         run: npm ci --include=optional
 
-      - name: Verify document selection before Windows preflight
-        if: ${{ inputs.windows_preflight }}
-        run: npm run verify:editor-refresh && npm run build && npm run verify:inline-selection-ui
+      - name: Run verification shard 1
+        if: matrix.shard == 1
+        run: |
+          npm run verify:desktop
+          npm run verify:work-board-remote-runner
+          npm run verify:work-board-management
+          npm run verify:transcription-safety
+          npm run verify:general-chat
+          npm run verify:general-chat-ui
+          npm run verify:completion-badge
+          npm run verify:detached-window
+          npm run verify:shared-case-tabs
+          npm run verify:shared-ui
+          npm run verify:agent-tab-close
+          npm run verify:release-current
 
-      - name: Verify board management across devices
-        run: npm run verify:work-board-management
-
-      - name: Verify durable segmented transcription
-        run: npm run verify:transcription-safety
-
-      - name: Verify desktop and case-management runtime
-        run: npm run verify:desktop
-
-      - name: Verify general questions and phone-compatible conversations
-        run: npm run verify:general-chat && npm run verify:general-chat-ui
-
-      - name: Verify completion acknowledgement and badges
-        run: npm run verify:completion-badge
-
-      - name: Verify detached conversation windows
-        run: npm run verify:detached-window
-
-      - name: Verify shared case tabs across devices
-        run: npm run verify:shared-case-tabs
-
-      - name: Verify shared screen state
-        run: npm run verify:shared-ui
-
-      - name: Verify closed agent tabs stay closed
-        run: npm run verify:agent-tab-close
-
-      - name: Verify hearing access, bulk closing, and detached quotes
-        run: npm run verify:release-current
-
-      - name: Verify projects and unreleased desktop additions
-        run: npm run verify:release-additions
-
-      - name: Verify browser removal, navigation, inline media, and workspace additions
-        run: npm run verify:release-new-ui
-
-      - name: Verify restored Agent history
-        run: npm run verify:agent-restored-history && npm run verify:agent-response-text && npm run verify:agent-live-history
-
-      - name: Verify fresh remote Claude session recovery
-        run: npm run verify:agent-missing-session
-
-      - name: Verify HTML selection and quoting
-        run: npm run verify:html-quote
-
-      - name: Verify document-linked instructions and scroll position
-        run: npm run verify:agent-quote && npm run verify:document-agent-memory-ui && npm run verify:inline-selection-ui
-
-      - name: Verify native media review
-        run: npm run verify:media && npm run verify:media-viewer && npm run verify:media-ui
+      - name: Run verification shard 2
+        if: matrix.shard == 2
         env:
           LT_MEDIA_UI_OUTPUT: .omx/screenshots/media-review
-
-      - name: Package Windows
-        run: npx electron-builder --win --publish never
-
-      - name: Verify installed Windows application
-        run: npm run verify:installed-windows
+        run: |
+          npm run build
+          npm run verify:release-additions
+          npm run verify:release-new-ui
+          npm run verify:workspace-sessions
+          npm run verify:agent-handover
+          npm run verify:agent-execution-lock
+          npm run verify:agent-antigravity
+          npm run verify:remote-agent-transport
+          npm run verify:agent-remote-recovery
+          npm run verify:agent-missing-session
+          npm run verify:agent-restored-history
+          npm run verify:agent-live-history
+          npm run verify:agent-response-text
+          npm run verify:agent-progress
+          npm run verify:agent-auth-queue
+          npm run verify:html-quote
+          npm run verify:agent-quote
+          npm run verify:document-agent-memory-ui
+          npm run verify:inline-selection-ui
+          npm run verify:media
+          npm run verify:media-viewer
+          npm run verify:media-ui
 
       - name: Upload runtime evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: release-runtime-windows-x64
+          name: release-runtime-macos-arm64-shard-${{ matrix.shard }}
           path: |
             .omx/screenshots/**
             .omx/state/general-chat-preview/**
@@ -261,17 +257,94 @@ jobs:
             output/playwright/claude-remote-control/**
           if-no-files-found: warn
 
-      - name: Upload Windows
-        if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.windows_preflight }}
-        run: gh release upload $env:GITHUB_REF_NAME dist/legal-terminal-Setup.exe dist/legal-terminal-Setup.exe.blockmap dist/legal-terminal-portable.exe dist/latest.yml --clobber
+  verify-windows:
+    if: ${{ needs.create-release.outputs.fast_release != 'true' }}
+    name: Verify Windows (x64 · shard ${{ matrix.shard }}/2)
+    needs: create-release
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --include=optional
+
+      - name: Run verification shard 1
+        if: matrix.shard == 1
+        shell: bash
+        run: |
+          npm run verify:desktop
+          npm run verify:work-board-management
+          npm run verify:transcription-safety
+          npm run verify:compare-mode
+          npm run verify:general-chat
+          npm run verify:general-chat-ui
+          npm run verify:completion-badge
+          npm run verify:detached-window
+          npm run verify:shared-case-tabs
+          npm run verify:shared-ui
+          npm run verify:agent-tab-close
+          npm run verify:release-current
+
+      - name: Run verification shard 2
+        if: matrix.shard == 2
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          LT_MEDIA_UI_OUTPUT: .omx/screenshots/media-review
+        run: |
+          npm run build
+          npm run verify:release-additions
+          npm run verify:release-new-ui
+          npm run verify:agent-restored-history
+          npm run verify:agent-response-text
+          npm run verify:agent-live-history
+          npm run verify:agent-missing-session
+          npm run verify:html-quote
+          npm run verify:agent-quote
+          npm run verify:document-agent-memory-ui
+          npm run verify:inline-selection-ui
+          npm run verify:media
+          npm run verify:media-viewer
+          npm run verify:media-ui
+
+      - name: Upload runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-runtime-windows-x64-shard-${{ matrix.shard }}
+          path: |
+            .omx/screenshots/**
+            .omx/state/general-chat-preview/**
+            output/playwright/html-quote/**
+            output/playwright/document-agent-memory/**
+            output/playwright/inline-selection/**
+            output/playwright/agent-media/**
+            output/playwright/agent-panel-width/**
+            output/playwright/agent-interaction/**
+            output/playwright/agent-queue/**
+            output/playwright/claude-remote-control/**
+          if-no-files-found: warn
 
   finalize-release:
-    if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.windows_preflight }}
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.create-release.outputs.publish == 'true' &&
+      needs.create-release.result == 'success' &&
+      needs.package-macos.result == 'success' &&
+      needs.package-windows.result == 'success' &&
+      (needs.verify-macos.result == 'success' || needs.verify-macos.result == 'skipped') &&
+      (needs.verify-windows.result == 'success' || needs.verify-windows.result == 'skipped')
     name: Publish release
-    needs: [build-macos, build-windows]
+    needs: [create-release, package-macos, package-windows, verify-macos, verify-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Mark release as latest
@@ -279,5 +352,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          tag="${GITHUB_REF_NAME}"
+          tag="${{ needs.create-release.outputs.tag }}"
           gh release edit "$tag" --prerelease=false --latest

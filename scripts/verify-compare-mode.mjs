@@ -7,12 +7,15 @@ import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import {
+  COMPARE_LAYOUT_HYSTERESIS,
+  COMPARE_MIN_COLUMN_WIDTH,
   buildCompareModePromptContext,
   compareVersionPath,
   defaultCompareProviders,
   isCompareVersionPath,
   normalizeCompareProviders,
   parseCompareVersionPath,
+  resolveCompareLayout,
   shouldRedirectCompareWritePath
 } from '../src/shared/compareMode.ts'
 
@@ -56,6 +59,52 @@ import {
   assert.match(promptContext, /Claude/)
   assert.match(promptContext, /Codex, Antigravity/)
   assert.match(promptContext, /준비서면_claude\.md/)
+
+  // Responsive layout resolution with min column width & hysteresis
+  assert.equal(COMPARE_MIN_COLUMN_WIDTH, 360)
+  assert.equal(COMPARE_LAYOUT_HYSTERESIS, 24)
+  assert.equal(
+    resolveCompareLayout({ containerWidth: 719, columnCount: 2, preference: 'auto' }),
+    'tabs'
+  )
+  assert.equal(
+    resolveCompareLayout({ containerWidth: 720, columnCount: 2, preference: 'auto' }),
+    'columns'
+  )
+  assert.equal(
+    resolveCompareLayout({ containerWidth: 1079, columnCount: 3, preference: 'auto' }),
+    'tabs'
+  )
+  assert.equal(
+    resolveCompareLayout({ containerWidth: 1080, columnCount: 3, preference: 'auto' }),
+    'columns'
+  )
+  // Hysteresis keeps previous state inside ±24px buffer
+  assert.equal(
+    resolveCompareLayout({ containerWidth: 1060, columnCount: 3, preference: 'auto', previousResolved: 'columns' }),
+    'columns'
+  )
+  assert.equal(
+    resolveCompareLayout({ containerWidth: 1055, columnCount: 3, preference: 'auto', previousResolved: 'columns' }),
+    'tabs'
+  )
+  assert.equal(
+    resolveCompareLayout({ containerWidth: 1100, columnCount: 3, preference: 'auto', previousResolved: 'tabs' }),
+    'tabs'
+  )
+  assert.equal(
+    resolveCompareLayout({ containerWidth: 1104, columnCount: 3, preference: 'auto', previousResolved: 'tabs' }),
+    'columns'
+  )
+  // Manual overrides ignore container width
+  assert.equal(
+    resolveCompareLayout({ containerWidth: 1400, columnCount: 3, preference: 'tabs' }),
+    'tabs'
+  )
+  assert.equal(
+    resolveCompareLayout({ containerWidth: 500, columnCount: 3, preference: 'columns' }),
+    'columns'
+  )
 }
 
 // 2. Real Electron renderer integration test
@@ -251,26 +300,53 @@ async function runElectronCheck({ root, temp, channels }) {
       throw Error('Expected shared compareGroupId across all 3 sends: ' + JSON.stringify(groupIds))
     }
 
-    // Default should remain tab view (1 visible column) and offer "나란히 비교"
-    const visibleBeforeSplit = await run("return document.querySelectorAll('.work-right .agent-panel[data-visible=true]').length")
-    if (visibleBeforeSplit !== 1) throw Error('Expected tab view initially, visible=' + visibleBeforeSplit)
-    await wait("!![...document.querySelectorAll('.work-right button')].find(b => b.textContent.includes('나란히 비교'))")
+    // 1) Top-level TabBar consolidates all 3 peers into a single compare group tab
+    await wait("!!document.querySelector('.work-right .compare-header')")
+    const topTabs = await run("return [...document.querySelectorAll('.work-right .tabs .tab .tab-title')].map(el => el.textContent.trim())")
+    if (topTabs.length !== 1 || !topTabs[0].includes('(3)')) {
+      throw Error('Expected 1 consolidated compare group tab, got: ' + JSON.stringify(topTabs))
+    }
 
-    // Toggle Side-by-Side Split View
-    await run("[...document.querySelectorAll('.work-right button')].find(b => b.textContent.includes('나란히 비교')).click()")
-    await wait("!!document.querySelector('.work-right .work-content.compare-split')")
-    const visibleInSplit = await run("return document.querySelectorAll('.work-right .term-pane.compare-column').length")
-    if (visibleInSplit !== 3) throw Error('Expected 3 compare columns in split view, got ' + visibleInSplit)
+    // 2) In 2-pane split width (< 1080px for 3 cols), auto mode resolves to tab-in-tab (1 visible agent panel)
+    await wait("document.querySelector('.work-right .work-content')?.dataset.compareLayout === 'tabs'")
+    const visibleInTabbed = await run("return document.querySelectorAll('.work-right .agent-panel[data-visible=true]').length")
+    if (visibleInTabbed !== 1) throw Error('Expected tab-in-tab view initially, visible=' + visibleInTabbed)
 
-    // Broadcast a follow-up from the shared toolbar
+    // Individual embedded composer should be hidden; unified bottom compare composer should be visible
+    const embeddedComposers = await run("return document.querySelectorAll('.work-right .agent-panel.compare-embedded .agent-composer').length")
+    if (embeddedComposers !== 0) throw Error('Expected individual agent composers to be hidden in compare mode, got ' + embeddedComposers)
+    await wait("!!document.querySelector('.work-right .compare-composer .compare-composer-input')")
+
+    // 3) Sub-tab switching via click & Alt+2 shortcut
     await run(`
-      const input = document.querySelector('.compare-split-broadcast-input');
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(input, '관련 대법원 판례도 추가해 주세요');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const tabs = [...document.querySelectorAll('.work-right .compare-tab-btn')];
+      const codexTab = tabs.find(b => b.textContent.includes('Codex'));
+      if (!codexTab) throw Error('Codex sub-tab missing');
+      codexTab.click();
     `)
-    await wait("!document.querySelector('.compare-split-broadcast-btn').disabled")
-    await run("document.querySelector('.compare-split-broadcast-btn').click()")
+    await wait("document.querySelector('.work-right .compare-tab-btn.active')?.textContent.includes('Codex')")
+
+    await run(`
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, bubbles: true }));
+    `)
+    await wait("document.querySelector('.work-right .compare-tab-btn.active')?.textContent.includes('Claude')")
+
+    // 4) Clicking "넓게 비교" expands full width and auto-switches to 3 side-by-side columns
+    await run("document.querySelector('.work-right .compare-wide-btn').click()")
+    await wait("document.querySelector('.shell')?.classList.contains('compare-wide-right')")
+    await wait("document.querySelector('.work-right .work-content')?.dataset.compareLayout === 'columns'")
+    const visibleInSplit = await run("return document.querySelectorAll('.work-right .term-pane.compare-column').length")
+    if (visibleInSplit !== 3) throw Error('Expected 3 compare columns in wide auto mode, got ' + visibleInSplit)
+
+    // 5) Broadcast a follow-up to ALL 3 peers from the unified bottom composer
+    await run(`
+      const textarea = document.querySelector('.work-right .compare-composer-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(textarea, '관련 대법원 판례도 추가해 주세요');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    `)
+    await wait("!document.querySelector('.work-right .compare-composer-send').disabled")
+    await run("document.querySelector('.work-right .compare-composer-send').click()")
     for (let i = 0; i < 120; i++) {
       if (sentMessages.length >= 6) break
       await pause()
@@ -279,7 +355,31 @@ async function runElectronCheck({ root, temp, channels }) {
       throw Error('Expected 6 total sends after broadcast follow-up, got ' + sentMessages.length)
     }
 
-    // Emit a compare-version diff on the Claude session and test "원본에 채택"
+    // 6) Target a SINGLE peer (Codex) from the unified bottom composer -> sends only 1 message
+    await run(`
+      const chip = [...document.querySelectorAll('.work-right .compare-target-chip')].find(b => b.textContent.includes('Codex'));
+      if (!chip) throw Error('Codex target chip missing');
+      chip.click();
+    `)
+    await wait("document.querySelector('.work-right .compare-composer-send').textContent.includes('Codex에 전송')")
+    await run(`
+      const textarea = document.querySelector('.work-right .compare-composer-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(textarea, '소멸시효 부분만 보완해 주세요');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    `)
+    await wait("!document.querySelector('.work-right .compare-composer-send').disabled")
+    await run("document.querySelector('.work-right .compare-composer-send').click()")
+    for (let i = 0; i < 120; i++) {
+      if (sentMessages.length >= 7) break
+      await pause()
+    }
+    await pause()
+    if (sentMessages.length !== 7 || sentMessages[6].input.compareMode?.provider !== 'codex') {
+      throw Error('Expected 1 targeted Codex send (total 7), got ' + sentMessages.length + ' last=' + sentMessages[6]?.input.compareMode?.provider)
+    }
+
+    // 7) Emit a compare-version diff on the Claude session -> verify file count badge & "원본에 채택"
     w.webContents.send('agent:event', {
       type: 'diff:applied',
       sessionId: 'compare-src',
@@ -289,6 +389,7 @@ async function runElectronCheck({ root, temp, channels }) {
       oldString: '원문',
       newString: '수정본'
     })
+    await wait("!!document.querySelector('.work-right .compare-tab-files')")
     await wait("!!document.querySelector('[data-term-id=\"compare-src\"] .agent-tool-flag.compare')")
     await run("document.querySelector('[data-term-id=\"compare-src\"] .agent-tool-line').click()")
     await wait("!!document.querySelector('[data-term-id=\"compare-src\"] .agent-compare-adopt-btn')")
@@ -302,9 +403,20 @@ async function runElectronCheck({ root, temp, channels }) {
       throw Error('Unexpected adopt payload: ' + JSON.stringify(adoptedFiles[0]))
     }
 
-    // Switch back to tab view
-    await run("document.querySelector('.compare-split-close-btn').click()")
-    await wait("!document.querySelector('.work-right .work-content.compare-split')")
+    // 8) Exit wide mode -> auto-folds back to tab-in-tab; manual "컬럼" override forces columns even when narrow
+    await run("document.querySelector('.work-right .compare-wide-btn').click()")
+    await wait("!document.querySelector('.shell')?.classList.contains('compare-wide-right')")
+    await wait("document.querySelector('.work-right .work-content')?.dataset.compareLayout === 'tabs'")
+
+    await run("document.querySelector('.work-right .compare-layout-switch button[data-layout-option=\"columns\"]').click()")
+    await wait("document.querySelector('.work-right .work-content')?.dataset.compareLayout === 'columns'")
+    await run("document.querySelector('.work-right .compare-layout-switch button[data-layout-option=\"tabs\"]').click()")
+    await wait("document.querySelector('.work-right .work-content')?.dataset.compareLayout === 'tabs'")
+
+    // 9) Keep solo tab -> exits compare mode cleanly back to a normal Agent tab with its composer
+    await run("document.querySelector('.work-right .compare-solo-btn').click()")
+    await wait("!document.querySelector('.work-right .compare-header')")
+    await wait("!!document.querySelector('.work-right .agent-panel[data-visible=true] .agent-composer')")
 
     console.log(JSON.stringify({ ok: true, createdCount: createdSessions.length, sentCount: sentMessages.length, adopted: adoptedFiles[0], errors }))
     if (errors.length > 0) throw Error('Console errors: ' + errors.join(' | '))
