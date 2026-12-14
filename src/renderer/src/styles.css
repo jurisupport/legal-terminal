@@ -3427,9 +3427,6 @@ body {
     inset 0 0 0 2px var(--accent),
     inset 0 0 46px color-mix(in srgb, var(--accent) 16%, transparent);
 }
-.agent-panel:has(> .agent-document-link) {
-  grid-template-rows: auto auto minmax(0, 1fr) auto auto;
-}
 .agent-drop-guide {
   left: 50%;
   top: 50%;
@@ -9036,6 +9033,7 @@ fieldset.todo-card { margin: 0; min-width: 0; max-width: 100%; box-sizing: borde
 .work-content.compare-split {
   display: grid;
   grid-template-columns: repeat(var(--compare-cols, 2), minmax(280px, 1fr));
+  grid-template-rows: minmax(0, 1fr);
   gap: 1px;
   background: var(--border);
   overflow-x: auto;
@@ -9202,6 +9200,15 @@ fieldset.todo-card { margin: 0; min-width: 0; max-width: 100%; box-sizing: borde
   filter: brightness(1.06);
 }
 
+.agent-panel.compare-embedded {
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.agent-panel.compare-embedded:has(> .agent-document-link) {
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.shell.general-chat .work-content.compare-split .agent-timeline {
+  padding: 10px;
+}
 .agent-panel.compare-embedded .agent-prompt {
   padding: 4px 10px 6px;
   gap: 4px;

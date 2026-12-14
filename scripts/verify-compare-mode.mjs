@@ -320,6 +320,19 @@ async function runElectronCheck({ root, temp, channels }) {
     const visibleInTabbed = await run("return document.querySelectorAll('.work-right .agent-panel[data-visible=true]').length")
     if (visibleInTabbed !== 1) throw Error('Expected tab-in-tab view initially, visible=' + visibleInTabbed)
 
+    // Embedded compare timeline must claim the main vertical space (not collapse to row 1 auto height)
+    const tabbedMetrics = await run(`
+      const p = document.querySelector('.work-right .agent-panel.compare-embedded[data-visible=true]');
+      return {
+        panelH: p?.getBoundingClientRect().height ?? 0,
+        timelineH: p?.querySelector('.agent-timeline')?.getBoundingClientRect().height ?? 0,
+        promptH: p?.querySelector('.agent-prompt')?.getBoundingClientRect().height ?? 0
+      };
+    `)
+    if (tabbedMetrics.timelineH < tabbedMetrics.panelH * 0.7 || tabbedMetrics.timelineH <= tabbedMetrics.promptH) {
+      throw Error('Expected compare-tabbed timeline to fill panel height, got ' + JSON.stringify(tabbedMetrics))
+    }
+
     // Individual embedded composer should be hidden; unified bottom compare composer should be visible
     const embeddedComposers = await run("return document.querySelectorAll('.work-right .agent-panel.compare-embedded .agent-composer').length")
     if (embeddedComposers !== 0) throw Error('Expected individual agent composers to be hidden in compare mode, got ' + embeddedComposers)
@@ -345,6 +358,18 @@ async function runElectronCheck({ root, temp, channels }) {
     await wait("document.querySelector('.work-right .work-content')?.dataset.compareLayout === 'columns'")
     const visibleInSplit = await run("return document.querySelectorAll('.work-right .term-pane.compare-column').length")
     if (visibleInSplit !== 3) throw Error('Expected 3 compare columns in wide auto mode, got ' + visibleInSplit)
+    const splitMetrics = await run(`
+      return [...document.querySelectorAll('.work-right .term-pane.compare-column .agent-panel.compare-embedded')].map(p => ({
+        panelH: p.getBoundingClientRect().height,
+        timelineH: p.querySelector('.agent-timeline')?.getBoundingClientRect().height ?? 0,
+        promptH: p.querySelector('.agent-prompt')?.getBoundingClientRect().height ?? 0
+      }));
+    `)
+    for (const metric of splitMetrics) {
+      if (metric.timelineH < metric.panelH * 0.7 || metric.timelineH <= metric.promptH) {
+        throw Error('Expected compare-split column timeline to fill panel height, got ' + JSON.stringify(splitMetrics))
+      }
+    }
 
     // 5) Broadcast a follow-up to ALL 3 peers from the unified bottom composer
     await run(`
