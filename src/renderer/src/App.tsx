@@ -43,7 +43,9 @@ import {
   type DeckPendingDialog,
   type DeckPendingPermission,
   type DeckStateSnapshot,
-  type DeckTaskItem
+  type DeckTaskItem,
+  type DeckTodoItem,
+  type DeckTodoSnapshot
 } from '../../shared/deckBridge'
 import { portableCaseActivityKey, portableJsCaseActivityKey } from '../../shared/activitySync'
 import SettingsShell from './settings/SettingsShell'
@@ -134,12 +136,14 @@ import TodosDashboard, { type PersistedTodoViewState } from './dashboard/TodosDa
 import TodayTodos from './dashboard/TodayTodos'
 import TodoSummary, { TodoHeaderBadge } from './dashboard/TodoSummary'
 import TodoSidebar from './dashboard/TodoSidebar'
-import { ManualNextTodoDialog } from './dashboard/TodoDetails'
+import { ManualNextTodoDialog, TodoResolution } from './dashboard/TodoDetails'
+import { applyTodoStatusChange, hasKnownOpenChildren } from './dashboard/TodoStatusButtons'
+import { buildCaseManagement, emptyCaseManagementUi, taskReasons } from '../../shared/caseManagement'
 import { todoAgentPrompt } from '../../shared/agentTodo'
 import { useTodoSnapshot, type TodoSnapshot } from './dashboard/useTodoSnapshot'
 import { useCaseManagementUi } from './dashboard/useCaseManagementUi'
 import NextActionProposal, { type NextActionRequest } from './NextActionProposal'
-import { kstDateKey, type TodoFilter } from '../../shared/todoSummary'
+import { formatNextTaskNotice, kstDateKey, type TodoFilter } from '../../shared/todoSummary'
 import type { JsTodo, JsUpcomingHearing } from './env'
 import { buildAgentWorkspaceContext, resolveAgentContextKind, type AgentContextKind, type AgentWorkspaceContext } from '../../shared/agentWorkspaceContext'
 import HearingRecordPanel, {
@@ -8042,6 +8046,8 @@ export default function App(): JSX.Element {
     return () => { cancelled = true }
   }, [jsNonce, todoSnapshot.hasToken, todoSnapshot.fetchedAt])
   const [manualNextTodo, setManualNextTodo] = useState<JsTodo | null>(null)
+  const [deckCompletingTodo, setDeckCompletingTodo] = useState<JsTodo | null>(null)
+  const deckTodoOpSeqRef = useRef(0)
   const [todoSummaryOpen, setTodoSummaryOpen] = useState(false)
   const [activeTodoFilter, setActiveTodoFilter] = useState<TodoFilter>('open')
   const todoWorkPaneRef = useRef<HTMLDivElement | null>(null)
@@ -11817,6 +11823,76 @@ export default function App(): JSX.Element {
       }
     }
 
+    const todoModel = buildCaseManagement([], todoSnapshot.todos ?? [], caseUi.state?.ui ?? emptyCaseManagementUi())
+    const attentionIdSet = new Set(todoModel.attentionTasks.map((t) => t.id))
+    const focusIdSet = new Set(todoModel.focusTasks.map((t) => t.id))
+    const todayKey = todoModel.today
+    let priorityTodoCount = 0
+    let overdueTodoCount = 0
+    let todayTodoCount = 0
+    let inProgressTodoCount = 0
+    let currentCaseTodoCount = 0
+    const todoItems: DeckTodoItem[] = todoModel.openTasks.slice(0, 120).map((todo) => {
+      const dueKey = kstDateKey(todo.dueDate)
+      const reviewKey = kstDateKey(todo.reviewAt)
+      const isOverdue = Boolean(dueKey && dueKey < todayKey)
+      const isToday = dueKey === todayKey
+      const isReviewDue = Boolean(reviewKey && reviewKey <= todayKey)
+      const isFocus = focusIdSet.has(todo.id)
+      const isAttention = attentionIdSet.has(todo.id)
+      const normStatus: 'pending' | 'in_progress' | 'completed' =
+        todo.status === 'in_progress' ? 'in_progress' : todo.status === 'completed' || todo.status === 'done' ? 'completed' : 'pending'
+      const linkedFolder = todoFolderLinks[todo.id]
+      const isCurrentCase = Boolean(
+        (currentCase?.meta?.jsId && todo.caseId === currentCase.meta.jsId) ||
+          (!todo.caseId && currentCase?.drafts && linkedFolder?.path && sameTodoFolderPath(linkedFolder.path, currentCase.drafts))
+      )
+      const caseLabel =
+        [todo.caseNumber, todo.caseName].filter(Boolean).join(' · ') ||
+        (linkedFolder ? todoFolderDisplayName(linkedFolder) : '')
+      if (isOverdue) overdueTodoCount += 1
+      if (isToday) todayTodoCount += 1
+      if (normStatus === 'in_progress') inProgressTodoCount += 1
+      if (isCurrentCase) currentCaseTodoCount += 1
+      if (isAttention || isFocus || normStatus === 'in_progress') priorityTodoCount += 1
+      return {
+        id: todo.id,
+        title: todo.title,
+        status: normStatus,
+        caseId: todo.caseId ?? undefined,
+        caseLabel,
+        folderPath: linkedFolder?.path,
+        dueDate: dueKey ?? undefined,
+        reviewAt: reviewKey ?? undefined,
+        waitingFor: todo.waitingFor ?? undefined,
+        reasons: taskReasons(todo),
+        isOverdue,
+        isToday,
+        isReviewDue,
+        isFocus,
+        isAttention,
+        isCurrentCase,
+        isSelectedWorkspaceTask: selectedWorkspaceTask?.id === todo.id,
+        hasOpenChildren: hasKnownOpenChildren(todo, todoSnapshot.todos)
+      }
+    })
+    const todosSnapshot: DeckTodoSnapshot = {
+      hasToken: todoSnapshot.hasToken !== false,
+      loading: todoSnapshot.loading,
+      error: todoSnapshot.error || undefined,
+      counts: {
+        priority: priorityTodoCount,
+        attention: todoModel.attentionTasks.length,
+        overdue: overdueTodoCount,
+        today: todayTodoCount,
+        inProgress: inProgressTodoCount,
+        currentCase: currentCaseTodoCount,
+        total: todoModel.openTasks.length
+      },
+      selectedTodoId: selectedWorkspaceTask?.id ?? null,
+      items: todoItems
+    }
+
     const snapshot: DeckStateSnapshot = {
       version: 1,
       updatedAt: Date.now(),
@@ -11829,6 +11905,7 @@ export default function App(): JSX.Element {
       activeSessionStatus: activeTerm ? (termStatus.get(activeTerm) ?? 'idle') : null,
       totalNoticeCount: totalCaseNoticeCount,
       board: boardSnapshot,
+      todos: todosSnapshot,
       cases: casesPayload,
       sessions: activeCaseSessions,
       allLiveSessions,
@@ -11859,7 +11936,16 @@ export default function App(): JSX.Element {
     termStatus,
     termAttention,
     deckPendingPermissions,
-    deckPendingDialogs
+    deckPendingDialogs,
+    todoSnapshot.todos,
+    todoSnapshot.loading,
+    todoSnapshot.hasToken,
+    todoSnapshot.error,
+    caseUi.state,
+    todoFolderLinks,
+    selectedWorkspaceTask?.id,
+    currentCase?.meta?.jsId,
+    currentCase?.drafts
   ])
 
   const deckActionHandlerRef = useRef<(action: DeckActionCommand) => void>(() => {})
@@ -12001,6 +12087,79 @@ export default function App(): JSX.Element {
           window.lt.app.dismissNotify(doneTabId)
         }
         window.setTimeout(() => deckPublishRef.current(), 60)
+        return
+      }
+      case 'todo_start': {
+        setSessionBoardView(null)
+        const target = todoSnapshot.todos?.find((item) => item.id === action.todoId)
+        if (!target) {
+          openTodoSummary('open')
+          return
+        }
+        const linkedFolder = todoFolderLinksRef.current[target.id]
+        if (target.caseId || linkedFolder) {
+          void startCaseTask(target).catch((err) => {
+            appToast(err instanceof Error ? err.message : String(err), 'error')
+          })
+        } else {
+          openTodoSummary('open')
+        }
+        return
+      }
+      case 'todo_set_status': {
+        const target = todoSnapshot.todos?.find((item) => item.id === action.todoId)
+        if (!target) return
+        const opId = ++deckTodoOpSeqRef.current
+        todoSnapshot.setOptimisticStatus?.(target.id, action.status, opId)
+        window.setTimeout(() => deckPublishRef.current(), 30)
+        void (async () => {
+          try {
+            const result = await applyTodoStatusChange(target, action.status, () => {
+              setSessionBoardView(null)
+              setDeckCompletingTodo(target)
+            })
+            if (!result.changed) {
+              todoSnapshot.revertOptimisticStatus?.(target.id, opId)
+              window.setTimeout(() => deckPublishRef.current(), 30)
+              return
+            }
+            const nextTask = result.nextTask ?? result.todo?.nextTask ?? null
+            todoSnapshot.commitOptimisticStatus?.(target.id, opId, result.todo ?? { ...target, status: action.status }, nextTask)
+            todoSnapshot.refresh()
+            setTodoNonce((value) => value + 1)
+            if (nextTask) {
+              appToast(formatNextTaskNotice(nextTask), 'success')
+            } else if (action.status === 'completed') {
+              appToast(`완료 처리: ${target.title}`, 'success')
+            } else if (action.status === 'in_progress') {
+              appToast(`진행중으로 변경: ${target.title}`, 'info')
+            }
+          } catch (err) {
+            todoSnapshot.revertOptimisticStatus?.(target.id, opId)
+            appToast(err instanceof Error ? err.message : String(err), 'error')
+          } finally {
+            window.setTimeout(() => deckPublishRef.current(), 60)
+          }
+        })()
+        return
+      }
+      case 'todo_manual_next': {
+        setSessionBoardView(null)
+        const target = todoSnapshot.todos?.find((item) => item.id === action.todoId)
+        if (!target) return
+        setManualNextTodo(target)
+        return
+      }
+      case 'todo_start_ai': {
+        setSessionBoardView(null)
+        const target = todoSnapshot.todos?.find((item) => item.id === action.todoId)
+        if (!target) return
+        sendTodoToWorkBoard(target)
+        return
+      }
+      case 'open_todos': {
+        setSessionBoardView(null)
+        openTodoSummary(action.filter ?? 'open')
         return
       }
     }
@@ -12202,6 +12361,21 @@ export default function App(): JSX.Element {
               }
               setManualNextTodo(null)
               setTodoNonce((value) => value + 1)
+            }}
+          />
+        )}
+        {deckCompletingTodo && (
+          <TodoResolution
+            todo={deckCompletingTodo}
+            action="complete"
+            onClose={() => setDeckCompletingTodo(null)}
+            onSaved={(_saved, nextTask) => {
+              const done = deckCompletingTodo
+              setDeckCompletingTodo(null)
+              todoSnapshot.refresh()
+              setTodoNonce((value) => value + 1)
+              if (nextTask) appToast(formatNextTaskNotice(nextTask), 'success')
+              else appToast(`완료 처리: ${done.title}`, 'success')
             }}
           />
         )}

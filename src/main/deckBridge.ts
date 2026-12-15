@@ -126,7 +126,11 @@ export function startDeckBridge(opts: DeckBridgeOptions): () => void {
       action.type === 'new_task' ||
       action.type === 'general_chat' ||
       action.type === 'open_board' ||
-      action.type === 'toggle_board'
+      action.type === 'toggle_board' ||
+      action.type === 'todo_start' ||
+      action.type === 'todo_manual_next' ||
+      action.type === 'todo_start_ai' ||
+      action.type === 'open_todos'
 
     if (shouldFocusWindow) {
       bringWindowToFront(win)

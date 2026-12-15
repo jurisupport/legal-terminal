@@ -1,4 +1,5 @@
 import type { SessionBoardLane, SessionBoardQuickFilter, SessionBoardView } from './sessionBoard'
+import type { TodoFilter } from './todoSummary'
 
 export const DECK_BRIDGE_DEFAULT_PORT = 17420
 
@@ -98,6 +99,44 @@ export interface DeckBoardSnapshot {
   items: DeckBoardCard[]
 }
 
+export interface DeckTodoItem {
+  id: string
+  title: string
+  status: 'pending' | 'in_progress' | 'completed'
+  caseId?: string
+  caseLabel: string
+  folderPath?: string
+  dueDate?: string
+  reviewAt?: string
+  waitingFor?: string
+  reasons: string[]
+  isOverdue: boolean
+  isToday: boolean
+  isReviewDue: boolean
+  isFocus: boolean
+  isAttention: boolean
+  isCurrentCase: boolean
+  isSelectedWorkspaceTask: boolean
+  hasOpenChildren: boolean
+}
+
+export interface DeckTodoSnapshot {
+  hasToken: boolean
+  loading: boolean
+  error?: string
+  counts: {
+    priority: number
+    attention: number
+    overdue: number
+    today: number
+    inProgress: number
+    currentCase: number
+    total: number
+  }
+  selectedTodoId: string | null
+  items: DeckTodoItem[]
+}
+
 export interface DeckStateSnapshot {
   version: 1
   updatedAt: number
@@ -111,6 +150,7 @@ export interface DeckStateSnapshot {
   activeSessionStatus: string | null
   totalNoticeCount: number
   board: DeckBoardSnapshot
+  todos?: DeckTodoSnapshot
   cases: DeckCaseItem[]
   sessions: DeckTaskItem[]
   allLiveSessions: DeckTaskItem[]
@@ -168,6 +208,11 @@ export type DeckActionCommand =
       tabId?: string
       lastTs?: number
     }
+  | { type: 'todo_start'; todoId: string }
+  | { type: 'todo_set_status'; todoId: string; status: 'pending' | 'in_progress' | 'completed' }
+  | { type: 'todo_manual_next'; todoId: string }
+  | { type: 'todo_start_ai'; todoId: string }
+  | { type: 'open_todos'; filter?: TodoFilter }
 
 export const DECK_BOARD_CONTROL_EVENT = 'lt:deck-board-control'
 export const DECK_BOARD_STATE_EVENT = 'lt:deck-board-state'
