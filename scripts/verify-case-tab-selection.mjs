@@ -686,7 +686,7 @@ for (const side of ['left', 'right']) {
 let hearingProps
 const hearingContext = {
   React: { Fragment: 'fragment', createElement(type, props) { if (type === 'hearing-panel') hearingProps = props } },
-  HearingRecordPanel: 'hearing-panel', summarizeHearingReportWithClaude() {},
+  HearingRecordPanel: 'hearing-panel', dictationProvider: 'openai', summarizeHearingReportWithClaude() {},
   caseTabs: [{ id: 'original', drafts: '/original', name: '원래 사건', meta: { caseNumber: '2026가단1' } }],
   currentCase: { drafts: '/other', name: '다른 사건', meta: { caseNumber: '2026가단2' } },
   activeDraftsFolder: '/other', activeCaseTabId: 'other', activeDoc: 'hearing-right',
@@ -697,6 +697,7 @@ const hearingRender = loadHandlers([
   'currentCaseFromCaseTab', 'hearingCaseFromCurrent', 'renderDocContent'
 ], hearingContext).renderDocContent
 hearingRender(hearingTabs[1])
+assert.equal(hearingProps.dictationProvider, 'openai', 'the hearing panel receives the selected dictation service')
 assert.equal(hearingProps.draftsDir, '/original', 'a tab awaiting folder loading must not save in the newly active case')
 assert.equal(hearingProps.initialCase.caseNumber, '2026가단1', 'background case context belongs to its owner')
 assert.equal(hearingProps.visible, false, 'stale activeDoc cannot enable the hidden hearing shortcut')
