@@ -113,16 +113,18 @@ for (const kind of ['doc', 'term']) {
   }
 }
 
-for (const name of ['deleteJsToken', 'deleteDictationKey']) {
+for (const [name, label] of [['deleteJsToken', 'JuriSupport'], ['deleteDictationKey', 'Gemini'], ['deleteDictationKey', 'OpenAI']]) {
   for (const answer of [false, true]) {
-    let release
+    let release, prompt
     const deleted = []
     const actual = vm.runInNewContext(code, {
-      window: { lt: { dialog: { confirm: () => new Promise((resolve) => { release = resolve }) } } },
+      label,
+      window: { lt: { dialog: { confirm: (message) => new Promise((resolve) => { prompt = message; release = resolve }) } } },
       applyJsToken: (value) => { deleted.push(value) },
       applyDictationKey: (value) => { deleted.push(value) }
     })
     const pending = actual[name]()
+    assert.ok(prompt?.startsWith(label + ' '), `${name}: confirmation identifies ${label}`)
     assert.deepEqual(deleted, [], `${name}: do not delete while confirmation is unresolved`)
     release(answer)
     await pending
