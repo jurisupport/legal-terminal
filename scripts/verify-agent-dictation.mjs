@@ -27,7 +27,7 @@ function harness(options = {}) {
   const slots = [], effects = [], requests = [], recorders = [], contexts = [], texts = [], busy = []
   const timers = new Map()
   let cursor = 0, dirty = true, mounted = true, tree, mediaCalls = 0, timerId = 0
-  let props = { active: true, onText: (text) => texts.push(text), onBusyChange: (value) => busy.push(value) }
+  let props = { active: true, provider: 'gemini', onText: (text) => texts.push(text), onBusyChange: (value) => busy.push(value) }
   const same = (left, right) => left && right && left.length === right.length && left.every((value, i) => Object.is(value, right[i]))
   const hooks = {
     useRef(value) { const index = cursor++; return slots[index] ??= { current: value } },
@@ -140,7 +140,7 @@ function harness(options = {}) {
 await test('A missing API key is explained before requesting microphone permission', async () => {
   const h = harness({ keyStatus: 'missing' })
   h.click(); await h.settle()
-  assert.match(h.text, /OpenAI API 키/)
+  assert.match(h.text, /Gemini API 키/)
   assert.equal(h.mediaCalls, 0)
   assert.equal(h.requests.length, 0)
   assert.equal(h.busy.at(-1), false)
@@ -193,8 +193,10 @@ await test('Failed transcription retains the exact audio for retry and blocks re
   assert.match(h.text, /연결 실패.*다시 시도/)
   assert.equal(h.buttons[0].props.disabled, true)
   assert.deepEqual(h.texts, [])
+  h.update({ provider: 'openai' })
   h.click(1); await h.settle()
   assert.equal(h.requests.length, 2)
+  assert.deepEqual(h.requests.map(({ payload }) => payload.provider), ['gemini', 'gemini'])
   assert.equal(h.requests[1].payload.audio, h.requests[0].payload.audio)
   h.requests[1].resolve({ ok: true, text: '복구된 질문' }); await h.settle()
   assert.deepEqual(h.texts, ['복구된 질문'])

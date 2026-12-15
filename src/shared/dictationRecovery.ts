@@ -1,4 +1,4 @@
-import type { DictationTranscribeInput } from '../main/dictation'
+import type { DictationTranscribeInput } from './dictation'
 
 export interface DictationBackup {
   id: string

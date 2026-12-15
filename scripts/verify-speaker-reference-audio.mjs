@@ -66,6 +66,11 @@ result = await extract([
 ])
 assert.deepEqual(result.map((reference) => reference.speaker), ['E', 'D', 'C', 'B'])
 assert.deepEqual(result.map((reference) => reference.segmentIndex), [5, 3, 2, 1])
+const distinct = Array.from('ABCDEF', (name, index) => segment(name, index * 3, index * 3 + 3))
+assert.equal((await extractSpeakerReferences(source, distinct, 6)).length, 6)
+assert.equal((await extractSpeakerReferences(source, distinct, 2)).length, 2)
+assert.deepEqual(await extract([segment('unknown', 0, 5), segment('A', 4, 8)]), [],
+  'Unresolved voices cannot seed a reference or overlap a clean sample')
 
 result = await extract([segment('A', 0, 2), segment('B', 2, 4)])
 assert.deepEqual(result.map(({ start, end }) => [start, end]), [[0, 2], [2, 4]],

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import * as dictationTypes from '../src/shared/dictation.ts'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import * as crypto from 'node:crypto'
@@ -19,6 +20,7 @@ function load() {
   runInNewContext(compiled, {
     exports: api, Buffer, Uint8Array, Error, AbortController,
     require: (name) => {
+      if (name === '../shared/dictation') return dictationTypes
       if (name === 'electron') return { app: { getPath: (key) => { assert.equal(key, 'userData'); return userData } } }
       if (name === 'crypto') return crypto
       if (name === 'fs/promises') return fs
@@ -69,12 +71,13 @@ try {
     ...original.input, backupId: original.id, audio: new Uint8Array([99]), mimeType: 'bad/new-type',
     context: { caseNumber: '2026가단123', participants: [{ id: 'judge', label: '재판부' }] },
     knownSpeakers: [{ name: 'speaker_0', audio: new Uint8Array([10, 11]), participantId: 'judge' }],
-    openaiApiKey: 'never-store-this-secret'
+    geminiApiKey: 'never-store-this-secret', openaiApiKey: 'never-store-this-secret'
   }
   response = async () => ({ ok: false, error: 'network unavailable' })
   assert.equal((await api.transcribeWithBackup(updated)).ok, false)
   assert.deepEqual([...calls.at(-1).audio], [1, 2, 3, 4])
   assert.equal(calls.at(-1).mimeType, 'audio/webm')
+  assert.equal(calls.at(-1).provider, 'openai', 'Legacy recordings keep the original service')
   api = load()
   listed = await api.listDictationBackups({ caseKey: 'case-one' })
   assert.deepEqual(plain(listed[0].input.context), plain(updated.context))
@@ -130,6 +133,29 @@ try {
   assert.equal(calls.length, fallbackCalls, 'Cached fallback retains its provenance without another API call')
   await api.removeDictationBackup('entry-fallback')
 
+  for (const speakerLimit of [0, 1.5, '2', 13]) {
+    await assert.rejects(api.saveDictationBackup(backup('entry-invalid', {
+      input: { ...original.input, provider: 'gemini', speakerLimit }
+    })), /올바르지/)
+  }
+  const geminiBackup = backup('entry-gemini', { caseKey: 'gemini-case',
+    input: { ...original.input, provider: 'gemini', speakerLimit: 2 } })
+  await api.saveDictationBackup(geminiBackup)
+  const geminiRetry = { ...updated, provider: 'openai', speakerLimit: 3, backupId: geminiBackup.id,
+    knownSpeakers: [{ ...updated.knownSpeakers[0], entryId: 'previous-segment-2' }] }
+  response = async () => ({ ok: true, text: '화자 없는 대화', corrected: false, fallback: 'gemini-4-hydrogen' })
+  const geminiResult = await api.transcribeWithBackup(geminiRetry)
+  assert.equal(calls.at(-1).provider, 'gemini', 'Retry must not redirect saved audio')
+  assert.equal(calls.at(-1).speakerLimit, 2, 'A retry retains the original speaker cap')
+  api = load()
+  const [persisted] = await api.listDictationBackups({ caseKey: 'gemini-case' })
+  assert.equal(persisted.input.knownSpeakers[0].entryId, 'previous-segment-2')
+  assert.equal(persisted.input.speakerLimit, 2)
+  const beforeRecovery = calls.length
+  assert.deepEqual(plain(await api.transcribeWithBackup(geminiRetry)), plain(geminiResult))
+  assert.equal(calls.length, beforeRecovery)
+  await api.removeDictationBackup(geminiBackup.id)
+
   for (const id of ['', '../escape', '/tmp/escape', 'entry.json', 'entry\\escape', 'a'.repeat(129)]) {
     await assert.rejects(api.saveDictationBackup(backup(id)), /올바르지/)
     await assert.rejects(api.removeDictationBackup(id), /올바르지/)
@@ -138,6 +164,7 @@ try {
   for (const patch of [
     { recordJson: 'broken json' }, { recordId: 'different-record' }, { caseKey: '' }, { startedAt: -1 },
     { selection: { ...original.selection, end: 999 } },
+    { input: { ...original.input, provider: 'unknown' } },
     { input: { ...original.input, audio: new Uint8Array() } },
     { input: { ...original.input, audio: new Uint8Array(25 * 1024 * 1024 + 1) } },
     { recordJson: 'x'.repeat(8 * 1024 * 1024 + 1) }

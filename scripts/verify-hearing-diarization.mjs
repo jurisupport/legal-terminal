@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict'
+import * as dictationTypes from '../src/shared/dictation.ts'
+import { applySpeakerChecks, SpeakerReview } from '../src/renderer/src/hearing/speakerReview.ts'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
+import * as geminiDictation from '../src/main/geminiDictation.ts'
 import { shouldUseDictationCorrection } from '../src/main/dictationGuard.ts'
 import { shouldKeepPendingRecord } from '../src/renderer/src/hearing/loadPolicy.ts'
 
 // Exercise the real transcription path without Electron, stored secrets, or network access.
 const source = readFileSync(new URL('../src/main/dictation.ts', import.meta.url), 'utf8')
 const api = {}
+const settings = { dictationProvider: 'openai', openaiApiKeyEnc: 'v1:dGVzdC1rZXk=' }
 let responses = []
 let requests = []
 let timer
@@ -18,8 +22,10 @@ runInNewContext(ts.transpileModule(source, {
 }).outputText, {
   exports: api,
   require: (name) => {
-    if (name === 'electron') return { safeStorage: { isEncryptionAvailable: () => true, decryptString: () => 'test-key' } }
-    if (name === './settings') return { getSettings: async () => ({ openaiApiKeyEnc: 'v1:dGVzdA==' }) }
+    if (name === '../shared/dictation') return dictationTypes
+    if (name === 'electron') return { safeStorage: { isEncryptionAvailable: () => true, encryptString: (value) => Buffer.from(value), decryptString: (value) => value.toString() } }
+    if (name === './settings') return { getSettings: async () => settings, setSettings: async (patch) => Object.assign(settings, patch) }
+    if (name === './geminiDictation') return geminiDictation
     if (name === './dictationGuard') return { shouldUseDictationCorrection }
     throw new Error(`Unexpected import: ${name}`)
   },
@@ -576,3 +582,223 @@ assert.match(result.error, /네트워크 연결이 복구되지 않아/)
 assert.ok(requests.every((req) => req.body.get('model') === 'gpt-4o-transcribe-diarize'))
 online = true
 console.log('suspend/resume transcription recovery, offline retryability, and cancellation verified')
+
+// New recordings default to Gemini, even on an installation that only has an old OpenAI key.
+delete settings.dictationProvider
+requests = []
+assert.equal(await api.keyStatus('gemini'), 'missing')
+assert.match((await api.transcribe(input)).error, /Gemini API 키/)
+assert.equal(requests.length, 0)
+await assert.rejects(api.setKey('sk-wrong-provider', 'gemini'), /서비스/)
+await api.setKey('mock-google-key', 'gemini')
+assert.equal(await api.keyStatus('gemini'), 'ok')
+assert.equal(settings.openaiApiKeyEnc, 'v1:dGVzdC1rZXk=')
+assert.ok(settings.geminiApiKeyEnc.startsWith('v1:'))
+
+function geminiReply(value, finishReason = 'STOP') {
+  const text = JSON.stringify(value)
+  return { candidates: [{ finishReason, content: { parts: [
+    { thought: true, text: 'Never include hidden parts' }, { text: text.slice(0, 5) }, { text: text.slice(5) }
+  ] } }] }
+}
+const geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent'
+const legalText = '아니요, 3천만 원을 받은 적 없습니다.'
+const geminiPlain = await transcribe(geminiReply({ text: legalText }), { diarize: false, mimeType: 'audio/webm;codecs=opus' })
+assert.deepEqual(plain(geminiPlain), { ok: true, text: legalText, corrected: false })
+assert.equal(requests.length, 1)
+assert.equal(requests[0].url, geminiUrl)
+assert.equal(requests[0].headers['x-goog-api-key'], 'mock-google-key')
+assert.equal(requests[0].headers.Authorization, undefined)
+const questionBody = JSON.parse(requests[0].body)
+assert.doesNotMatch(requests[0].body, /mock-google-key|법정|기일기록/)
+assert.deepEqual(questionBody.contents[0].parts.at(-1).inlineData, { mimeType: 'audio/webm', data: 'AQID' })
+assert.equal(questionBody.generationConfig.responseMimeType, 'application/json')
+assert.deepEqual(questionBody.generationConfig.responseJsonSchema.required, ['text'])
+
+const firstReply = await transcribe(geminiReply({ segments }), { context: {} })
+assert.deepEqual(plain(firstReply.segments), segments)
+const first = panel.applyDiarizedTranscript({ ...base, entries: [placeholder] }, 'recording', 0, firstReply.segments, [], 'gemini')
+const audioByEntry = new Map([['recording', referenceAudio], ['recording-segment-1', referenceAudio]])
+const refs = panel.selectSpeakerReferences(first, audioByEntry, false, 'gemini')
+assert.equal(refs.length, 2)
+assert.equal(panel.selectSpeakerReferences(first, audioByEntry, false, 'openai').length, 0)
+const nextTurns = [
+  { speaker: 'speaker_1', text: '네.', start: 0.1, end: 0.7 },
+  { speaker: 'speaker_0', text: legalText, start: 0.75, end: 3 }
+]
+const dialogue = { audio: referenceAudio, mimeType: 'audio/wav', knownSpeakers: refs,
+  context: { participants: roster, speaker: '민감한 화자', client: '민감한 이름', caseNumber: '테스트사건번호' } }
+const geminiDialogue = await transcribe(geminiReply({ segments: nextTurns }), dialogue)
+assert.deepEqual(plain(geminiDialogue.segments), nextTurns)
+assert.equal(requests.length, 1)
+assert.equal(requests[0].url, geminiUrl)
+assert.doesNotMatch(requests[0].body, /민감한|테스트사건번호|홍길동|recording-segment|mock-google-key/)
+const body = JSON.parse(requests[0].body)
+assert.match(body.systemInstruction.parts[0].text, /법정/)
+assert.deepEqual(body.generationConfig.responseJsonSchema.required, ['segments'])
+const parts = body.contents[0].parts
+assert.equal(parts.length, 6)
+assert.match(parts[0].text, /speaker_0/)
+assert.match(parts[2].text, /speaker_1/)
+assert.match(parts[4].text, /전사 대상.*3\.000초/)
+assert.ok([1, 3, 5].every(i => parts[i].inlineData.mimeType === 'audio/wav' &&
+  parts[i].inlineData.data === referenceAudio.toString('base64')))
+const continued = panel.applyDiarizedTranscript({ ...first, entries: [...first.entries, { id: 'chunk2' }] },
+  'chunk2', 120_000, geminiDialogue.segments, refs, 'gemini')
+assert.equal(continued.speakers.length, 2, 'A reversal in speaking order must not create speakers C and D')
+assert.equal(continued.entries.at(-2).speakerId, first.entries[1].speakerId)
+assert.equal(continued.entries.at(-1).speakerId, first.entries[0].speakerId)
+
+const labelsSent = () => JSON.parse(requests[0].body).generationConfig.responseJsonSchema
+  .properties.segments.items.properties.speaker.enum
+for (const speakerLimit of [0, -1, 1.1, 13, NaN, '2', null]) {
+  assert.equal((await transcribe(geminiReply({ segments }), { speakerLimit })).ok, false)
+  assert.equal(requests.length, 0)
+}
+const four = [...overSplit, { speaker: 'D', text: '네, 맞습니다.', start: 10, end: 11 }]
+const two = await transcribe(geminiReply({ segments: four }), { speakerLimit: 2 })
+assert.deepEqual(labelsSent(), ['A', 'B', 'unknown'])
+assert.deepEqual(plain(two.segments.map(turn => turn.speaker)), ['A', 'B', 'A', 'unknown', 'unknown'])
+assert.deepEqual(plain(two.segments.map(turn => turn.text)), four.map(turn => turn.text))
+const capped = panel.applyDiarizedTranscript({ ...base, entries: [placeholder] }, 'recording', 0, four, [], 'gemini', 2)
+assert.equal(capped.speakers.length, 2, 'A raw C/D response must not create extra groups')
+assert.ok(capped.entries.slice(3).every(entry => entry.speakerReview === 'uncertain' && !entry.speakerId && !entry.recording.speakerKey))
+const reloaded = panel.sanitizeRecord(plain(capped))
+assert.equal(reloaded.speakers.length, 2)
+assert.match(panel.buildReport(reloaded), /화자 확인 필요.*같은 사람의 다른 발언/)
+const noRef = panel.applyDiarizedTranscript({ ...reloaded, entries: [...reloaded.entries, { id: 'noRef' }] },
+  'noRef', 120000, segments, [], 'gemini', 2)
+assert.equal(noRef.speakers.length, 2)
+assert.ok(noRef.entries.slice(-3).every(turn => !turn.speakerId && turn.speakerReview === 'uncertain'),
+  'Do not guess identities from the order of unanchored voices in the next chunk')
+const anchors = panel.selectSpeakerReferences(capped, new Map([...audioByEntry, ['recording-segment-2', referenceAudio]]),
+  false, 'gemini', 2)
+assert.deepEqual(plain(anchors.map(ref => ref.entryId)), ['recording', 'recording-segment-1'])
+assert.equal((await transcribe(geminiReply({ segments: nextTurns }), { ...dialogue, speakerLimit: 2 })).ok, true)
+assert.deepEqual(labelsSent(), ['speaker_0', 'speaker_1', 'unknown'])
+await transcribe(geminiReply({ segments: nextTurns }), { ...dialogue, speakerLimit: 3 })
+assert.deepEqual(labelsSent(), ['speaker_0', 'speaker_1', 'A', 'unknown'])
+await transcribe(geminiReply({ segments }), { speakerLimit: 6 })
+assert.deepEqual(labelsSent(), ['A', 'B', 'C', 'D', 'E', 'F', 'unknown'])
+assert.equal((await transcribe(geminiReply({ segments }), { ...dialogue, speakerLimit: 1 })).ok, false)
+assert.equal(requests.length, 0)
+console.log('Two-speaker cap, stable reference order, custom limits, unresolved turns and report/reload verified')
+
+// Exercise the renderer clip collection and the main-process review validator together.
+const wav = Buffer.from(referenceAudio)
+wav.fill(1, 44)
+const review = new SpeakerReview()
+review.collect('recording', wav, [{ start: 0, end: 3 }])
+review.collect('another', wav, [{ start: 0, end: 0.8 }, { start: 1, end: 2 }, { start: 2.1, end: 2.2 }])
+const turnsToCheck = [...capped.entries, ...['another', 'another-segment-1', 'another-segment-2'].map(id => ({
+  id, speakerId: speakerA, text: legalText, createdAt: 'original-time'
+}))]
+requests = []
+responses = [{ body: JSON.stringify(geminiReply({ matches: [
+  { index: 2, reference: -1 }, { index: 0, reference: 0 }, { index: 1, reference: 1 }
+] })) }]
+let reviewInput
+const comparison = await review.finish(anchors, () => turnsToCheck, input => {
+  reviewInput = input
+  return api.reviewSpeakers(input)
+})
+assert.equal(comparison.error, '')
+assert.equal(comparison.compared, 3)
+assert.deepEqual(reviewInput.clips.map(audio => audio.length), [64044, 25644, 32044])
+assert.equal(requests.length, 1)
+assert.equal(requests[0].url, geminiUrl)
+assert.equal(requests[0].timeout, 120000)
+assert.doesNotMatch(requests[0].body, /mock-google-key|recording-segment|3천만|another|original-time/)
+assert.equal(JSON.parse(requests[0].body).contents[0].parts.length, 10)
+const checkedTurns = applySpeakerChecks(turnsToCheck, comparison.checks)
+assert.equal(checkedTurns[0], turnsToCheck[0])
+assert.equal(checkedTurns.at(-3).speakerReview, 'conflict')
+assert.equal(checkedTurns.at(-3).suggestedSpeakerId, speakerB)
+assert.equal(checkedTurns.at(-2).speakerReview, 'uncertain')
+assert.equal(checkedTurns.at(-1).speakerReview, 'uncertain')
+for (const key of ['text', 'createdAt', 'speakerId']) {
+  assert.deepEqual(checkedTurns.map(turn => turn[key]), turnsToCheck.map(turn => turn[key]))
+}
+for (const modified of [
+  turnsToCheck.filter(turn => turn.id !== 'recording-segment-1'),
+  turnsToCheck.map(turn => turn.id === 'another' ? { ...turn, speakerConfirmed: true } : turn)
+]) assert.equal(applySpeakerChecks(modified, comparison.checks).at(-3).speakerReview, undefined)
+for (const matches of [[], [0, 0, 2].map(index => ({ index, reference: 0 })),
+  [0, 1, 2].map(index => ({ index, reference: 2 }))]) {
+  requests = []
+  responses = [{ body: JSON.stringify(geminiReply({ matches })) }]
+  assert.equal((await api.reviewSpeakers(reviewInput)).ok, false)
+  assert.equal(requests.length, 1)
+}
+requests = []
+for (const clips of [[], [referenceAudio], [new Uint8Array(8044)], Array(49).fill(reviewInput.clips[0])]) {
+  assert.equal((await api.reviewSpeakers({ ...reviewInput, clips })).ok, false)
+  assert.equal(requests.length, 0)
+}
+const longReview = new SpeakerReview()
+const longEntries = [...capped.entries]
+for (let i = 0; i < 52; i++) {
+  const id = 'turn-' + i
+  longReview.collect(id, wav, [{ start: 1, end: 2 }])
+  if (i !== 2) longEntries.push({ id, speakerId: speakerB, speakerConfirmed: i === 0 })
+}
+const sizes = []
+const partial = await longReview.finish(anchors, () => longEntries, async ({ clips }) => {
+  sizes.push(clips.length)
+  return sizes.length === 1 ? { ok: true, matches: clips.map(() => 0) } : { ok: false, error: 'offline' }
+})
+assert.deepEqual(sizes, [46, 4])
+assert.equal(partial.compared, 46)
+assert.equal(partial.error, 'offline')
+assert.equal(partial.checks.has('turn-0'), false)
+assert.equal(partial.checks.has('turn-2'), false)
+const cancelledReview = new SpeakerReview()
+cancelledReview.collect('recording', wav, [{ start: 0, end: 1 }])
+cancelledReview.cancel()
+assert.equal((await cancelledReview.finish(anchors, () => longEntries, api.reviewSpeakers)).cancelled, true)
+assert.equal(requests.length, 0)
+console.log('Speaker review across chunks, batched audio, manual corrections, cancellation and failure isolation verified')
+
+for (const patch of [{ end: 20 }, { start: 0 }, { start: -1 }, { speaker: 'speaker_3' }, { end: '2' }]) {
+  const turns = [nextTurns[0], { ...nextTurns[1], ...patch }]
+  const restoredText = await transcribe(geminiReply({ segments: turns }), dialogue)
+  assert.equal(restoredText.text, '네.\n' + legalText)
+  assert.equal(restoredText.fallback, 'gemini-4-hydrogen')
+  assert.equal(restoredText.segments, undefined)
+  assert.equal(requests.length, 1)
+}
+for (const invalid of [geminiReply({ text: '' }), geminiReply({ segments: [] }),
+  geminiReply({ segments: [nextTurns[0], null] }), geminiReply({ segments: nextTurns }, 'MAX_TOKENS'),
+  { promptFeedback: { blockReason: 'SAFETY' } }, { candidates: [] }]) {
+  assert.equal((await transcribe(invalid, dialogue)).ok, false)
+  assert.equal(requests.length, 1)
+}
+for (const status of [400, 401, 403, 404, 429, 503]) {
+  const error = { body: JSON.stringify({ error: { message: 'sensitive-input' } }), status }
+  requests = []
+  responses = [error, error]
+  const failure = await api.transcribe(input)
+  assert.equal(failure.ok, false)
+  assert.doesNotMatch(failure.error, /sensitive-input/)
+  assert.equal(requests.length, status === 429 || status >= 500 ? 2 : 1)
+  assert.ok(requests.every(({ url }) => url === geminiUrl))
+}
+requests = []
+responses = [{ body: '{}', status: 429, headers: { 'Retry-After': '90' } }]
+assert.match((await api.transcribe(input)).error, /90초/)
+assert.equal(requests.length, 1)
+requests = []
+responses = [{ body: '{"error":{"details":[{"retryDelay":"42.1s"}]}}', status: 429 }]
+assert.match((await api.transcribe(input)).error, /43초/)
+assert.equal(requests.length, 1)
+requests = []
+responses = [{ body: '{"error":{"message":"quota per day"}}', status: 429 }]
+assert.match((await api.transcribe(input)).error, /결제/)
+assert.equal(requests.length, 1)
+settings.dictationProvider = 'openai'
+assert.equal((await transcribe(geminiReply({ segments: nextTurns }), { ...dialogue, provider: 'gemini' })).ok, true)
+assert.equal(requests[0].url, geminiUrl, 'The recording retains its chosen service')
+await api.setKey('', 'gemini')
+assert.equal(await api.keyStatus('gemini'), 'missing')
+assert.equal(await api.keyStatus('openai'), 'ok')
+console.log('Gemini 4 Hydrogen request, key isolation, speaker continuity, malformed output and retry boundaries verified')

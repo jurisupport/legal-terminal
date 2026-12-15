@@ -9,6 +9,7 @@ import type { MediaApi, MediaSelection, MediaViewState } from '../shared/media'
 import type { AgentWorkspaceContext } from '../shared/agentWorkspaceContext'
 import type { SendClaudeOptions } from '../shared/claudeAsk'
 import type { Project, ProjectFolderLink, ProjectInput } from '../shared/project'
+import type { SpeakerReviewInput, SpeakerReviewResult, DictationKeyStatus, DictationProvider, DictationTranscribeInput, DictationTranscribeResult } from '../shared/dictation'
 import type { DictationBackup, DictationBackupQuery } from '../shared/dictationRecovery'
 import type { ClaudeRemoteControlApi, RemoteControlConnection } from '../shared/claudeRemoteControl'
 import type { DeckActionCommand, DeckStateSnapshot } from '../shared/deckBridge'
@@ -282,46 +283,6 @@ interface WorkspaceLoadResult {
   canceled?: boolean
 }
 
-interface DictationContext {
-  court?: string
-  caseNumber?: string
-  caseName?: string
-  client?: string
-  opponent?: string
-  partyNames?: string
-  speaker?: string
-  participants?: { id: string; label: string }[]
-  recentDialogue?: { speakerId: string; text: string }[]
-}
-
-interface DictationTranscribeInput {
-  backupId?: string
-  audio: Uint8Array
-  mimeType: string
-  context?: DictationContext
-  diarize?: boolean
-  knownSpeakers?: { name: string; audio: Uint8Array; participantId?: string }[]
-}
-
-interface DictationSegment {
-  speaker: string
-  text: string
-  start: number
-  end: number
-  participantId?: string
-  participantSource?: 'voice' | 'context'
-}
-
-interface DictationTranscribeResult {
-  ok: boolean
-  text?: string
-  corrected?: boolean
-  segments?: DictationSegment[]
-  error?: string
-  fallback?: 'whisper-1'
-  retryable?: boolean
-}
-
 interface WorkspaceListResult {
   ok: boolean
   entries?: WorkspaceEntry[]
@@ -488,6 +449,7 @@ interface OfficeProfileSettings {
 }
 
 interface AppSettings {
+  dictationProvider?: DictationProvider
   claudeRemoteConnections?: RemoteControlConnection[]
   officeProfile?: OfficeProfileSettings
   draftsRoot?: string
@@ -1031,9 +993,11 @@ const api = {
       ipcRenderer.invoke('settings:set', patch)
   },
   dictation: {
-    keyStatus: (): Promise<'ok' | 'missing' | 'locked' | 'unavailable'> =>
-      ipcRenderer.invoke('dictation:keyStatus'),
-    setKey: (key: string): Promise<void> => ipcRenderer.invoke('dictation:setKey', key),
+    keyStatus: (provider: DictationProvider): Promise<DictationKeyStatus> =>
+      ipcRenderer.invoke('dictation:keyStatus', provider),
+    setKey: (key: string, provider: DictationProvider): Promise<void> => ipcRenderer.invoke('dictation:setKey', key, provider),
+    reviewSpeakers: (input: SpeakerReviewInput): Promise<SpeakerReviewResult> =>
+      ipcRenderer.invoke('dictation:reviewSpeakers', input),
     transcribe: (input: DictationTranscribeInput): Promise<DictationTranscribeResult> =>
       ipcRenderer.invoke('dictation:transcribe', input),
     backup: (input: DictationBackup): Promise<void> => ipcRenderer.invoke('dictation:backup', input),

@@ -5,19 +5,25 @@ import { test } from 'node:test'
 import ts from 'typescript'
 import { insertDictationText } from '../src/renderer/src/hearing/dictationText.ts'
 import { shouldKeepPendingRecord } from '../src/renderer/src/hearing/loadPolicy.ts'
+import { applySpeakerChecks } from '../src/renderer/src/hearing/speakerReview.ts'
 
 // Run the actual callbacks with React state updates deliberately held until a render.
 const source = ts.createSourceFile('HearingRecordPanel.tsx', readFileSync(
   new URL('../src/renderer/src/hearing/HearingRecordPanel.tsx', import.meta.url), 'utf8'
 ), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
 const component = source.statements.find((node) => node.name?.text === 'HearingRecordPanel')
-const names = ['touch', 'transcribeDictation', 'saveRecord', 'recoverDictation', 'removeEntry', 'startNewRecord', 'loadFromPath']
+const names = ['touch', 'transcribeDictation', 'saveRecord', 'recoverDictation', 'removeEntry', 'startNewRecord', 'loadFromPath',
+  'runReview', 'finishRecordingReview']
 const callbacks = component.body.statements.filter((node) =>
   node.declarationList?.declarations.some((declaration) => names.includes(declaration.name?.text))
 ).map((node) => node.getText(source)).join('\n')
-assert.equal(callbacks.match(/const (touch|transcribeDictation|saveRecord|recoverDictation|removeEntry|startNewRecord|loadFromPath) =/g)?.length, names.length)
+for (const name of names) assert.ok(callbacks.includes('const ' + name + ' ='))
 const caseKeySource = source.statements.find((node) => node.name?.text === 'dictationBackupCaseKey').getText(source)
-const compiled = ts.transpileModule(`${caseKeySource}\n${callbacks}`, {
+const voiceHelpers = source.statements.filter((node) =>
+  ['alphabeticSpeakerLabel', 'normalizeRecordedSpeakers', 'applyDiarizedTranscript'].includes(node.name?.text) ||
+  node.declarationList?.declarations.some((item) => item.name?.text === 'withSequentialShortcuts')
+).map((node) => node.getText(source)).join('\n')
+const compiled = ts.transpileModule(`${caseKeySource}\n${voiceHelpers}\n${callbacks}`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022 }
 }).outputText
 
@@ -52,6 +58,7 @@ function harness() {
     pendingDictationsRef: ref(new Set()), retryDictationsRef: ref(new Map()),
     deletedEntryIdsRef: ref(new Set()), diarizationQueueRef: ref(Promise.resolve()),
     speakerReferencesRef: ref(new Map()),
+    reviewsRef: ref(new Set()), finishReviewRef: ref(null), applySpeakerChecks, setReviewMessage() {},
     removedSpeakerIdsRef: ref(new Set()), renamedSpeakerLabelsRef: ref(new Map()),
     loadedPathRef: ref('/records/old.hearing.json'), lastSavedSourceStampRef: ref(''), onSavedPathRef: ref(null),
     draftsDir: undefined, initialCase: undefined, initialHearing: undefined, initialPath: undefined,
@@ -60,6 +67,7 @@ function harness() {
     sanitizeRecord: (value) => value, setDictationBackups() {}, dictationBusy: false,
     recordHasContent: (value) => value.entries.length > 0,
     createInitialRecord: () => ({ ...record, entries: [], case: { caseNumber: 'new-case' } }),
+    extractSpeakerReferences: async () => [],
     shouldKeepPendingRecord, selectSpeakerReferences: () => { referenceSelections.push(true); return [] },
     flushAutoSave: async () => true,
     setRecordPath() {}, updateLoadState() {}, setSaveStatus() {}, setSaveMessage() {},
@@ -86,9 +94,9 @@ function harness() {
       for (const update of updates.splice(0)) record = typeof update === 'function' ? update(record) : update
       context.latestRecordRef.current = record
     },
-    start(draft = '', diarize = false) {
+    start(draft = '', diarize = false, speakerLimit, review) {
       return api.transcribeDictation({ audio: new TextEncoder().encode('synthetic audio'), mimeType: 'audio/webm',
-        diarize, startedAt: Date.now(),
+        provider: 'gemini', diarize, speakerLimit, review, startedAt: Date.now(),
         selection: { value: draft, start: draft.length, end: draft.length, message: '전사 중...' } })
     }
   }
@@ -228,6 +236,7 @@ await test('Audio is durable before waiting for another diarization request', as
   h.flush()
   assert.equal(h.requests.length, 0)
   const backup = [...h.backups.values()][0]
+  assert.equal(backup.input.provider, 'gemini')
   assert.equal(new TextDecoder().decode(backup.input.audio), 'synthetic audio')
   assert.equal(JSON.parse(backup.recordJson).entries[0].recoveryId, backup.id)
   h.removeEntry(backup.id)
@@ -236,6 +245,46 @@ await test('Audio is durable before waiting for another diarization request', as
   h.flush()
   assert.equal(h.backups.size, 0, 'deleting queued audio removes its durable recovery too')
   assert.equal(h.requests.length, 0)
+})
+
+await test('Stopping reviews all emitted chunks exactly once after the last queued transcript', async () => {
+  const h = harness()
+  h.deferred = false
+  const collected = []
+  let finishCount = 0
+  let reviewDone
+  const review = {
+    collect: id => collected.push(id),
+    async finish(_references, getCurrent) {
+      finishCount++
+      const last = getCurrent().at(-1)
+      return { checks: new Map([[last.id, { original: last.speakerId }]]), compared: 2 }
+    },
+    cancel() {}
+  }
+  h.context.reviewsRef.current.add(review)
+  h.context.finishReviewRef.current = () => { reviewDone = h.runReview(review, h.record.id, 2) }
+  const first = h.start('', true, 2, review)
+  const second = h.start('', true, 2, review)
+  h.finishRecordingReview()
+  h.finishRecordingReview()
+  await setImmediate()
+  assert.equal(h.backups.size, 2)
+  assert.ok([...h.backups.values()].every(item => item.input.speakerLimit === 2))
+  assert.equal(h.requests.length, 1)
+  const result = { ok: true, segments: [{ speaker: 'A', text: '발언', start: 0, end: 2 }] }
+  h.requests[0].resolve(result)
+  await first
+  await setImmediate()
+  assert.equal(finishCount, 0)
+  assert.equal(h.requests[1].payload.speakerLimit, 2)
+  h.requests[1].resolve(result)
+  await Promise.all([second, reviewDone])
+  assert.deepEqual(collected, ['entry-1', 'entry-2'])
+  assert.equal(finishCount, 1)
+  assert.equal(h.context.reviewsRef.current.size, 0)
+  assert.equal(h.record.entries[1].speakerReview, 'uncertain')
+  assert.equal(h.record.entries[1].text, '발언')
 })
 
 await test('A failed backup prevents HTTP and leaves an in-memory retry', async () => {
@@ -367,3 +416,28 @@ for (const diarize of [false, true]) {
     assert.equal(h.backups.size, 1, 'Keep audio until the fallback text has been saved')
   })
 }
+
+await test('Recovered Gemini references follow the saved entry and respect a manual speaker correction', async () => {
+  const h = harness()
+  h.deferred = false
+  const snapshot = { ...h.record, speakers: [...h.record.speakers, { id: 'lawyer', label: '대리인' }], entries: [
+    { id: 'old', speakerId: 'court', text: '지난 발언', recording: { id: 'old', provider: 'gemini' } },
+    { id: 'waiting', recoveryId: 'waiting', text: '', dictation: { status: 'error' } }
+  ] }
+  const backup = { id: 'waiting', recordId: snapshot.id, recordJson: JSON.stringify(snapshot),
+    selection: { value: '', start: 0, end: 0, message: '전사 중...' }, startedAt: 120_000,
+    input: { audio: new Uint8Array([1]), mimeType: 'audio/wav', provider: 'gemini', diarize: true,
+      knownSpeakers: [{ entryId: 'old', name: 'speaker_0', audio: new Uint8Array([2]) }] } }
+  h.context.setRecord({ ...snapshot, entries: [{ ...snapshot.entries[0], speakerId: 'lawyer' }, snapshot.entries[1]] })
+  h.flush()
+  const pending = h.recoverDictation(backup)
+  await setImmediate()
+  assert.equal(h.requests[0].payload.provider, 'gemini')
+  assert.equal(h.requests[0].payload.knownSpeakers, undefined)
+  h.requests[0].resolve({ ok: true, segments: [{ speaker: 'speaker_0', text: '이어진 발언', start: 0.2, end: 3 }] })
+  await pending
+  assert.equal(h.record.speakers.length, 2)
+  assert.equal(h.record.entries[1].speakerId, 'lawyer')
+  assert.equal(h.record.entries[1].recording.provider, 'gemini')
+  assert.equal(h.record.entries[1].text, '이어진 발언')
+})

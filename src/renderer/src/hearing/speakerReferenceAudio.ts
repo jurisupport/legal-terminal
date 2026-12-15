@@ -20,7 +20,8 @@ const EDGE_MARGIN = 0.05
 
 export async function extractSpeakerReferences(
   audio: Uint8Array,
-  segments: ReferenceSegment[]
+  segments: ReferenceSegment[],
+  capacity = 4
 ): Promise<SpeakerReferenceAudio[]> {
   if (!audio?.byteLength || !Array.isArray(segments)) return []
   const ordered = segments.flatMap((segment, segmentIndex) => {
@@ -50,7 +51,7 @@ export async function extractSpeakerReferences(
     if (segment.speaker !== ordered[index + 1].speaker) nextOther = ordered[index + 1]
     if (nextOther && nextOther.start < segment.end) segment.overlaps = true
   }
-  const candidates = ordered.filter((segment) => !segment.overlaps &&
+  const candidates = ordered.filter((segment) => !segment.overlaps && segment.speaker !== 'unknown' &&
     typeof segment.text === 'string' && segment.text.trim() && segment.end - segment.start >= MIN_SECONDS
   ).sort((a, b) => (b.end - b.start) - (a.end - a.start))
   if (!candidates.length) return []
@@ -103,7 +104,7 @@ export async function extractSpeakerReferences(
       references.push({ speaker: segment.speaker, segmentIndex: segment.segmentIndex,
         start: first / SAMPLE_RATE, end: last / SAMPLE_RATE, audio: wav })
       speakers.add(segment.speaker)
-      if (references.length === 4) break
+      if (references.length === capacity) break
     }
     return references
   } catch {

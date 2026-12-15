@@ -1,5 +1,7 @@
 /// <reference types="vite/client" />
 import type { SharedUiOperation, SharedUiResult } from '../../shared/sharedUiState'
+import type { SpeakerReviewInput, SpeakerReviewResult, DictationKeyStatus, DictationProvider, DictationTranscribeInput, DictationTranscribeResult } from '../../shared/dictation'
+export type { DictationContext, DictationSegment, DictationTranscribeInput, DictationTranscribeResult } from '../../shared/dictation'
 import type { DictationBackup, DictationBackupQuery } from '../../shared/dictationRecovery'
 import type { ClaudeRemoteControlApi, RemoteControlConnection } from '../../shared/claudeRemoteControl'
 import type { CaseManagementState, CaseManagementPatch } from '../../shared/caseManagement'
@@ -339,46 +341,6 @@ export interface AutomaticWorkspaceLoadResult {
   error?: string
 }
 
-export interface DictationContext {
-  court?: string
-  caseNumber?: string
-  caseName?: string
-  client?: string
-  opponent?: string
-  partyNames?: string
-  speaker?: string
-  participants?: { id: string; label: string }[]
-  recentDialogue?: { speakerId: string; text: string }[]
-}
-
-export interface DictationTranscribeInput {
-  backupId?: string
-  audio: Uint8Array
-  mimeType: string
-  context?: DictationContext
-  diarize?: boolean
-  knownSpeakers?: { name: string; audio: Uint8Array; participantId?: string }[]
-}
-
-export interface DictationSegment {
-  speaker: string
-  text: string
-  start: number
-  end: number
-  participantId?: string
-  participantSource?: 'voice' | 'context'
-}
-
-export interface DictationTranscribeResult {
-  ok: boolean
-  text?: string
-  corrected?: boolean
-  segments?: DictationSegment[]
-  error?: string
-  fallback?: 'whisper-1'
-  retryable?: boolean
-}
-
 export interface SessionSearchContext {
   projectId?: string
   query?: string
@@ -581,6 +543,7 @@ export interface OfficeProfileSettings {
 export type AppTheme = 'dark' | 'light' | 'sepia' | 'system'
 
 export interface AppSettings {
+  dictationProvider?: DictationProvider
   theme?: AppTheme
   claudeRemoteConnections?: RemoteControlConnection[]
   officeProfile?: OfficeProfileSettings
@@ -1095,8 +1058,9 @@ export interface LtApi {
     set: (patch: Partial<AppSettings>) => Promise<AppSettings>
   }
   dictation: {
-    keyStatus: () => Promise<'ok' | 'missing' | 'locked' | 'unavailable'>
-    setKey: (key: string) => Promise<void>
+    keyStatus: (provider: DictationProvider) => Promise<DictationKeyStatus>
+    setKey: (key: string, provider: DictationProvider) => Promise<void>
+    reviewSpeakers: (input: SpeakerReviewInput) => Promise<SpeakerReviewResult>
     transcribe: (input: DictationTranscribeInput) => Promise<DictationTranscribeResult>
     backup: (input: DictationBackup) => Promise<void>
     backups: (query: DictationBackupQuery) => Promise<DictationBackup[]>

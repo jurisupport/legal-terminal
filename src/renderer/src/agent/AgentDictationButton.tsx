@@ -1,10 +1,12 @@
+import type { DictationProvider } from '../../../shared/dictation'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createSegmentedRecorder, type SegmentedRecorder } from '../hearing/segmentedRecorder'
 
 type Phase = 'idle' | 'starting' | 'recording' | 'stopping' | 'transcribing' | 'error'
 type Clip = { audio: Uint8Array; text?: string }
 
-export function AgentDictationButton({ active, onText, onBusyChange }: {
+export function AgentDictationButton({ active, provider, onText, onBusyChange }: {
+  provider: DictationProvider
   active: boolean
   onText: (text: string) => void
   onBusyChange: (busy: boolean) => void
@@ -21,6 +23,9 @@ export function AgentDictationButton({ active, onText, onBusyChange }: {
   const contextRef = useRef<AudioContext | null>(null)
   const timerRef = useRef<number | null>(null)
   const clipsRef = useRef<Clip[]>([])
+  const recordingProvider = useRef(provider)
+  const service = (phase === 'idle' || (phase === 'error' && !clipsRef.current.length) ? provider : recordingProvider.current) === 'gemini'
+    ? 'Google Gemini' : 'OpenAI'
 
   const changePhase = useCallback((next: Phase): void => {
     phaseRef.current = next
@@ -49,7 +54,7 @@ export function AgentDictationButton({ active, onText, onBusyChange }: {
       if (!clipsRef.current.length) throw new Error('녹음된 음성이 없습니다. 마이크를 확인한 뒤 다시 녹음하세요.')
       for (const clip of clipsRef.current) {
         if (clip.text !== undefined) continue
-        const result = await window.lt.dictation.transcribe({ audio: clip.audio, mimeType: 'audio/wav' })
+        const result = await window.lt.dictation.transcribe({ provider: recordingProvider.current, audio: clip.audio, mimeType: 'audio/wav' })
         if (generation !== generationRef.current) return
         if (!result.ok) throw new Error(result.error || '음성 변환에 실패했습니다.')
         if (!result.text?.trim()) throw new Error('인식된 말이 없습니다. 다시 시도하거나 새로 녹음하세요.')
@@ -99,17 +104,18 @@ export function AgentDictationButton({ active, onText, onBusyChange }: {
   const start = useCallback(async (): Promise<void> => {
     if (!active || (phaseRef.current !== 'idle' && phaseRef.current !== 'error') || clipsRef.current.length) return
     const generation = ++generationRef.current
+    recordingProvider.current = provider
     changePhase('starting')
     setMessage('마이크 권한 확인 중…')
     try {
-      const keyStatus = await window.lt.dictation.keyStatus()
+      const keyStatus = await window.lt.dictation.keyStatus(provider)
       if (generation !== generationRef.current) return
       if (keyStatus !== 'ok') {
         throw new Error(keyStatus === 'missing'
-          ? '설정에서 OpenAI API 키를 먼저 저장하세요.'
+          ? `설정 → 연동 · 음성에서 ${provider === 'gemini' ? 'Gemini' : 'OpenAI'} API 키를 먼저 저장하세요.`
           : keyStatus === 'unavailable'
             ? '이 환경에서는 API 키를 안전하게 저장할 수 없습니다.'
-            : '저장된 OpenAI API 키를 불러올 수 없습니다. 설정에서 다시 저장하세요.')
+            : '저장된 음성인식 API 키를 불러올 수 없습니다. 설정에서 다시 저장하세요.')
       }
       if (!navigator.mediaDevices?.getUserMedia || typeof AudioWorkletNode === 'undefined') {
         throw new Error('이 환경에서는 마이크 녹음을 지원하지 않습니다.')
@@ -173,7 +179,7 @@ export function AgentDictationButton({ active, onText, onBusyChange }: {
           : error instanceof Error ? error.message : String(error))
       changePhase('error')
     }
-  }, [active, changePhase, releaseMedia, stop])
+  }, [active, changePhase, provider, releaseMedia, stop])
 
   useEffect(() => {
     if (active) return
@@ -204,7 +210,7 @@ export function AgentDictationButton({ active, onText, onBusyChange }: {
         disabled={!active || busy || hasRetry}
         aria-label={label}
         aria-pressed={recording}
-        title={`${label} (최대 2분) · 음성은 OpenAI로 전송되며 API 사용료가 발생합니다.`}
+        title={`${label} (최대 2분) · 음성을 ${service} API로 전송하며 사용료가 발생할 수 있습니다.`}
         onMouseDown={(event) => event.preventDefault()}
         onClick={() => { void (recording ? stop() : start()) }}
       >
@@ -214,9 +220,9 @@ export function AgentDictationButton({ active, onText, onBusyChange }: {
       </button>
       {message && <span className="agent-dictation-status" role="status">
         {recording ? `${message} ${seconds}초 / 120초` : message}
-        {(recording || phase === 'starting') && <span>음성은 OpenAI로 전송되며 API 사용료가 발생합니다.</span>}
+        {(recording || phase === 'starting') && <span>음성을 {service} API로 전송하며 사용료가 발생할 수 있습니다.</span>}
         {hasRetry && <span className="agent-dictation-actions">
-          <span>녹음은 이 대화가 열려 있는 동안만 보관됩니다.</span>
+          <span>녹음은 이 대화가 열려 있는 동안만 보관됩니다. 재시도 시 {service} API로 전송합니다.</span>
           <button type="button" disabled={!active} onClick={() => { void transcribe() }}>다시 시도</button>
           <button type="button" onClick={() => {
             clipsRef.current = []

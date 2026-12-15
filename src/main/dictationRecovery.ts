@@ -2,7 +2,9 @@ import { app, powerSaveBlocker } from 'electron'
 import { randomUUID } from 'crypto'
 import { chmod, lstat, mkdir, open, readdir, readFile, rename, unlink } from 'fs/promises'
 import { join } from 'path'
-import { transcribe, type DictationContext, type DictationTranscribeInput, type DictationTranscribeResult } from './dictation'
+import { transcribe } from './dictation'
+import { validSpeakerLimit } from '../shared/dictation'
+import type { DictationContext, DictationTranscribeInput, DictationTranscribeResult } from '../shared/dictation'
 import type { DictationBackup, DictationBackupQuery } from '../shared/dictationRecovery'
 
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024
@@ -78,15 +80,20 @@ function cleanContext(value: DictationContext | undefined): DictationContext | u
 function cleanInput(input: DictationTranscribeInput): DictationTranscribeInput {
   requireValid(input && input.audio instanceof Uint8Array && input.audio.byteLength > 0 && input.audio.byteLength <= MAX_AUDIO_BYTES)
   requireValid(input.diarize === undefined || typeof input.diarize === 'boolean')
+  requireValid(input.provider === undefined || input.provider === 'gemini' || input.provider === 'openai')
+  requireValid(input.speakerLimit === undefined || (input.diarize === true && validSpeakerLimit(input.speakerLimit)))
   const result: DictationTranscribeInput = {
+    provider: input.provider, speakerLimit: input.speakerLimit,
     audio: new Uint8Array(input.audio), mimeType: text(input.mimeType, 256, true),
     context: cleanContext(input.context), diarize: input.diarize
   }
   if (input.knownSpeakers !== undefined) {
-    requireValid(Array.isArray(input.knownSpeakers) && input.knownSpeakers.length <= 4)
+    const maxReferences = input.provider === 'gemini' ? input.speakerLimit ?? 4 : Math.min(4, input.speakerLimit ?? 4)
+    requireValid(Array.isArray(input.knownSpeakers) && input.knownSpeakers.length <= maxReferences)
     result.knownSpeakers = input.knownSpeakers.map((item) => {
       requireValid(item && item.audio instanceof Uint8Array && item.audio.byteLength > 0 && item.audio.byteLength <= 320_044)
       return { name: text(item.name, 128), audio: new Uint8Array(item.audio),
+        ...(item.entryId === undefined ? {} : { entryId: validId(item.entryId) }),
         ...(item.participantId === undefined ? {} : { participantId: text(item.participantId, 512) }) }
     })
   }
@@ -116,7 +123,7 @@ function cleanResult(result: DictationTranscribeResult): DictationTranscribeResu
   requireValid(result && result.ok === true && (result.corrected === undefined || typeof result.corrected === 'boolean'))
   const clean: DictationTranscribeResult = { ok: true, text: text(result.text, MAX_TEXT_BYTES), corrected: result.corrected }
   if (result.fallback !== undefined) {
-    requireValid(result.fallback === 'whisper-1')
+    requireValid(result.fallback === 'whisper-1' || result.fallback === 'gemini-4-hydrogen')
     clean.fallback = result.fallback
   }
   if (result.segments !== undefined) {
@@ -217,7 +224,7 @@ export async function removeDictationBackup(id: string): Promise<void> {
   })
 }
 
-export async function transcribeWithBackup(input: DictationTranscribeInput & { backupId?: string }): Promise<DictationTranscribeResult> {
+export async function transcribeWithBackup(input: DictationTranscribeInput): Promise<DictationTranscribeResult> {
   if (input.backupId === undefined) return transcribe(input)
   const id = validId(input.backupId)
   const running = transcriptions.get(id)
@@ -236,7 +243,8 @@ export async function transcribeWithBackup(input: DictationTranscribeInput & { b
       return current
     })
     if (stored.result) return stored.result
-    const result = await transcribe(stored.backup.input, controller.signal)
+    // Backups made before provider selection was introduced belong to OpenAI.
+    const result = await transcribe({ ...stored.backup.input, provider: stored.backup.input.provider ?? 'openai' }, controller.signal)
     if (result.ok) await serialize(id, async () => {
       // A user can discard a recording while its request is still running.
       if (await read(id)) await write({ backup: stored.backup, result: cleanResult(result) })

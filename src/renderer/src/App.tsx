@@ -1,3 +1,4 @@
+import type { DictationProvider, DictationKeyStatus } from '../../shared/dictation'
 import DOMPurify from 'dompurify'
 import { mediaMimeType, mediaSelectionKey, formatMediaTime, normalizeMediaSelection, type MediaAskRequest, type MediaSelection, type MediaViewState } from '../../shared/media'
 import MediaViewer from './viewer/MediaViewer'
@@ -2093,6 +2094,7 @@ export default function App(): JSX.Element {
   const [draftsRoot, setDraftsRoot] = useState<string | undefined>()
   const [recordsRoot, setRecordsRoot] = useState<string | undefined>()
   const [caseOpenTarget, setCaseOpenTarget] = useState<string>(CASE_OPEN_LOCAL)
+  const [dictationProvider, setDictationProvider] = useState<DictationProvider>('gemini')
   const [agentDefaultProvider, setAgentDefaultProvider] = useState<AgentProvider>(DEFAULT_AGENT_PROVIDER)
   const [notificationSound, setNotificationSound] =
     useState<NotificationSound>(DEFAULT_NOTIFICATION_SOUND)
@@ -2198,6 +2200,7 @@ export default function App(): JSX.Element {
       setWorkspaceSettingsReady(true)
       setCaseOpenTarget(resolveCaseOpenTarget(s.caseOpenTarget, profiles))
       setAgentDefaultProvider(resolveAgentProvider(s.agentDefaultProvider))
+      setDictationProvider(s.dictationProvider ?? 'gemini')
       setNotificationSound(resolveNotificationSound(s.notificationSound))
       setNotificationVolume(clampNotificationVolume(s.notificationVolume))
       setNotifyDone(s.notifyDone !== false)
@@ -9919,6 +9922,7 @@ export default function App(): JSX.Element {
         const owner = caseTabs.find((item) => item.id === caseIdForDoc(tab))
         return (
           <HearingRecordPanel
+            dictationProvider={dictationProvider}
             key={tab.id}
             draftsDir={tab.hearingDrafts ?? owner?.drafts}
             initialCase={tab.hearingCase ?? (owner ? hearingCaseFromCurrent(currentCaseFromCaseTab(owner)) : undefined)}
@@ -15863,6 +15867,84 @@ type UpdateUiState =
   | { status: 'available'; latestVersion: string }
   | { status: 'error'; message: string }
 
+function DictationKeySetting({ provider }: { provider: DictationProvider }): JSX.Element {
+  const label = provider === 'gemini' ? 'Gemini' : 'OpenAI'
+  const [dictationKeyStatus, setDictationKeyStatus] = useState<DictationKeyStatus | null>(null)
+  const [dictationKeyInput, setDictationKeyInput] = useState('')
+  const [dictationKeyMsg, setDictationKeyMsg] = useState('')
+
+  useEffect(() => {
+    window.lt.dictation.keyStatus(provider).then(setDictationKeyStatus)
+      .catch(() => setDictationKeyMsg('키 상태를 확인하지 못했습니다.'))
+  }, [provider])
+
+  const applyDictationKey = async (key: string, message: string): Promise<void> => {
+    try {
+      await window.lt.dictation.setKey(key, provider)
+      setDictationKeyInput('')
+      setDictationKeyMsg(message)
+      setDictationKeyStatus(await window.lt.dictation.keyStatus(provider))
+    } catch (error) {
+      setDictationKeyMsg(`실패: ${String(error instanceof Error ? error.message : error)}`)
+    }
+  }
+
+  const saveDictationKey = (): void => {
+    const key = dictationKeyInput.trim()
+    if (key) void applyDictationKey(key, `${label} API 키를 안전하게 저장했습니다.`)
+  }
+
+  const deleteDictationKey = async (): Promise<void> => {
+    if (!(await window.lt.dialog.confirm(`${label} API 키를 삭제할까요? 이 서비스로 녹음한 음성의 재시도에도 키가 필요합니다.`))) return
+    await applyDictationKey('', `${label} API 키를 삭제했습니다.`)
+  }
+
+  return (
+    <section className="setting-row">
+      <div className="setting-label">
+        {label} API 키
+      </div>
+      <div className="setting-value">
+        <code>
+          {dictationKeyStatus === 'ok' && '키 저장됨 (암호화) · API 연결·잔액 미확인'}
+          {dictationKeyStatus === 'missing' && '미설정'}
+          {dictationKeyStatus === 'locked' && '불러오기 실패 — 다시 붙여넣기 필요'}
+          {dictationKeyStatus === 'unavailable' && '암호 저장소를 사용할 수 없음'}
+          {dictationKeyStatus === null && '확인 중…'}
+        </code>
+        <input
+          type="password"
+          className="setting-input"
+          autoComplete="off"
+          placeholder={`${label} API 키 붙여넣기`}
+          value={dictationKeyInput}
+          disabled={dictationKeyStatus === 'unavailable'}
+          onChange={(event) => setDictationKeyInput(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') saveDictationKey()
+          }}
+        />
+        <button
+          className="empty-action"
+          onClick={saveDictationKey}
+          disabled={!dictationKeyInput.trim() || dictationKeyStatus === 'unavailable'}
+        >
+          저장
+        </button>
+        {dictationKeyStatus !== 'missing' && dictationKeyStatus !== null && (
+          <button className="empty-action" onClick={deleteDictationKey}>
+            삭제
+          </button>
+        )}
+      </div>
+      {dictationKeyStatus === 'unavailable' && (
+        <p className="muted small">운영체제 암호 저장소를 사용할 수 없어 API 키를 저장하지 않습니다.</p>
+      )}
+      {dictationKeyMsg && <p className="muted small">{dictationKeyMsg}</p>}
+    </section>
+  )
+}
+
 function SettingsView(): JSX.Element {
   const [s, setS] = useState<AppSettings>({})
   const [loaded, setLoaded] = useState(false)
@@ -15876,11 +15958,7 @@ function SettingsView(): JSX.Element {
   const [jsTokenStatus, setJsTokenStatus] = useState<'ok' | 'missing' | 'locked' | null>(null)
   const [jsTokenInput, setJsTokenInput] = useState('')
   const [jsTokenMsg, setJsTokenMsg] = useState('')
-  const [dictationKeyStatus, setDictationKeyStatus] = useState<
-    'ok' | 'missing' | 'locked' | 'unavailable' | null
-  >(null)
-  const [dictationKeyInput, setDictationKeyInput] = useState('')
-  const [dictationKeyMsg, setDictationKeyMsg] = useState('')
+  const dictationProvider = s.dictationProvider ?? 'gemini'
   const [office, setOffice] = useState<OfficeProfileSettings>({})
   const [officeMsg, setOfficeMsg] = useState('')
 
@@ -15901,7 +15979,6 @@ function SettingsView(): JSX.Element {
       })
       .catch(() => setAppVersion('알 수 없음'))
     window.lt.js.tokenStatus().then(setJsTokenStatus).catch(() => setJsTokenStatus(null))
-    window.lt.dictation.keyStatus().then(setDictationKeyStatus).catch(() => setDictationKeyStatus(null))
     const onSettingsUpdated = (e: Event): void => applySettings((e as CustomEvent<AppSettings>).detail)
     window.addEventListener(SETTINGS_UPDATED_EVENT, onSettingsUpdated)
     return () => window.removeEventListener(SETTINGS_UPDATED_EVENT, onSettingsUpdated)
@@ -15941,27 +16018,6 @@ function SettingsView(): JSX.Element {
   const deleteJsToken = async (): Promise<void> => {
     if (!(await window.lt.dialog.confirm('JuriSupport 토큰을 삭제할까요? 사건 대시보드 연결이 해제됩니다.'))) return
     await applyJsToken('', '토큰을 삭제했습니다.')
-  }
-
-  const applyDictationKey = async (key: string, message: string): Promise<void> => {
-    try {
-      await window.lt.dictation.setKey(key)
-      setDictationKeyInput('')
-      setDictationKeyMsg(message)
-      setDictationKeyStatus(await window.lt.dictation.keyStatus())
-    } catch (error) {
-      setDictationKeyMsg(`실패: ${String(error instanceof Error ? error.message : error)}`)
-    }
-  }
-
-  const saveDictationKey = (): void => {
-    const key = dictationKeyInput.trim()
-    if (key) void applyDictationKey(key, 'OpenAI API 키를 안전하게 저장했습니다.')
-  }
-
-  const deleteDictationKey = async (): Promise<void> => {
-    if (!(await window.lt.dialog.confirm('OpenAI API 키를 삭제할까요? 음성 받아쓰기를 사용할 수 없게 됩니다.'))) return
-    await applyDictationKey('', 'OpenAI API 키를 삭제했습니다.')
   }
 
   useEffect(() => {
@@ -16223,46 +16279,22 @@ function SettingsView(): JSX.Element {
   const integrationRows = (
     <>
       <section className="setting-row">
-        <div className="setting-label">
-          OpenAI API 키 <span className="muted small">— 에이전트·기일기록 음성 받아쓰기·AI 보정</span>
-        </div>
+        <div className="setting-label">음성인식 <span className="muted small">— 에이전트 받아쓰기 · 기일기록 대화 전사</span></div>
         <div className="setting-value">
-          <code>
-            {dictationKeyStatus === 'ok' && '키 저장됨 (암호화) · API 연결·잔액 미확인'}
-            {dictationKeyStatus === 'missing' && '미설정'}
-            {dictationKeyStatus === 'locked' && '불러오기 실패 — 다시 붙여넣기 필요'}
-            {dictationKeyStatus === 'unavailable' && '암호 저장소를 사용할 수 없음'}
-            {dictationKeyStatus === null && '확인 중…'}
-          </code>
-          <input
-            type="password"
-            className="setting-input"
-            placeholder="OpenAI API 키(sk-…) 붙여넣기"
-            value={dictationKeyInput}
-            disabled={dictationKeyStatus === 'unavailable'}
-            onChange={(event) => setDictationKeyInput(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') saveDictationKey()
-            }}
-          />
-          <button
-            className="empty-action"
-            onClick={saveDictationKey}
-            disabled={!dictationKeyInput.trim() || dictationKeyStatus === 'unavailable'}
+          <select
+            className="setting-select"
+            aria-label="음성인식 서비스"
+            disabled={!loaded}
+            value={dictationProvider}
+            onChange={(event) => void savePatch({ dictationProvider: event.currentTarget.value as DictationProvider })}
           >
-            저장
-          </button>
-          {dictationKeyStatus !== 'missing' && dictationKeyStatus !== null && (
-            <button className="empty-action" onClick={deleteDictationKey}>
-              삭제
-            </button>
-          )}
+            <option value="gemini">Gemini 4 Hydrogen (기본)</option>
+            <option value="openai">OpenAI (기존 방식)</option>
+          </select>
         </div>
-        {dictationKeyStatus === 'unavailable' && (
-          <p className="muted small">운영체제 암호 저장소를 사용할 수 없어 API 키를 저장하지 않습니다.</p>
-        )}
-        {dictationKeyMsg && <p className="muted small">{dictationKeyMsg}</p>}
+        <p className="muted small">녹음과 화자 비교용 음성은 녹음을 시작할 때 선택한 서비스로 전송되며 API 사용료가 발생할 수 있습니다. 재시도와 복구도 같은 서비스를 사용합니다.</p>
       </section>
+      {loaded && <DictationKeySetting key={dictationProvider} provider={dictationProvider} />}
 
       <section className="setting-row">
         <div className="setting-label">
@@ -16685,7 +16717,7 @@ function SettingsView(): JSX.Element {
         { id: 'general', label: '일반 · 폴더', keywords: '버전 업데이트 작성서류 소송기록 루트 다운로드 폴더 경로 저장 사건 기본 열기 로컬 원격', content: <>{versionRow}{folderRows}</> },
         { id: 'appearance', label: '화면 · 알림', keywords: '테마 다크 라이트 세피아 알림음 볼륨 완료 알림 터미널 폰트 글자 크기', content: appearanceRows },
         { id: 'ai', label: 'AI · 에이전트', keywords: 'Claude Codex Antigravity Agent 답변 글자 크기 기본 AI 홈 폴더 사건 대화 세션 정리 작업폴더 옮기기', content: aiRows },
-        { id: 'integrations', label: '연동 · 음성', keywords: 'OpenAI API 키 음성 받아쓰기 전사 JuriSupport 토큰 MCP', content: integrationRows },
+        { id: 'integrations', label: '연동 · 음성', keywords: 'Gemini 4 Hydrogen 제미나이 하이드로젠 OpenAI API 키 음성인식 받아쓰기 전사 JuriSupport 토큰 MCP', content: integrationRows },
         { id: 'drafting', label: '서면 · 출력', keywords: '사무실 정보 상호 로고 푸터 HWPX PDF 배율 마크다운 폰트 글자 크기', content: draftingRows },
         { id: 'remote', label: '원격 · SSH', keywords: 'SSH 접속 프로필 원격 캐시', content: remoteRows }
       ]}

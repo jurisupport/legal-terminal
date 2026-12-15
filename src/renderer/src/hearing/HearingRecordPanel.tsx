@@ -7,6 +7,8 @@ import {
   type KeyboardEvent
 } from 'react'
 import type { DictationSegment, JsHearing, JsTodo } from '../env'
+import { MAX_SPEAKERS, validSpeakerLimit, type DictationProvider } from '../../../shared/dictation'
+import { applySpeakerChecks, SpeakerReview } from './speakerReview'
 import type { DictationBackup } from '../../../shared/dictationRecovery'
 import { TodoDialog } from '../dashboard/TodoDetails'
 import { setTodoDate } from '../../../shared/todoSummary'
@@ -26,9 +28,12 @@ const DICTATION_MAX_MS = 80 * 60_000
 const DICTATION_SEGMENT_SECONDS = 120
 
 interface DictationClip {
+  provider: DictationProvider
   audio: Uint8Array
   mimeType: string
   diarize: boolean
+  speakerLimit?: number
+  review?: SpeakerReview
   startedAt: number
   selection: DictationBackup['selection']
 }
@@ -65,12 +70,15 @@ interface HearingRequest {
 interface HearingEntry {
   id: string
   recoveryId?: string
-  transcriptionFallback?: boolean
+  transcriptionFallback?: boolean | 'gemini-4-hydrogen'
   speakerId: string
   text: string
   createdAt: string
   important?: boolean
-  recording?: { id: string; start: number; end: number; speakerKey?: string }
+  speakerReview?: 'uncertain' | 'conflict'
+  suggestedSpeakerId?: string
+  speakerConfirmed?: boolean
+  recording?: { provider?: DictationProvider; speakerLimit?: number; id: string; start: number; end: number; speakerKey?: string }
   participantSource?: 'context'
   dictation?: { status: 'transcribing' | 'error'; message: string; retryable?: boolean }
 }
@@ -129,6 +137,7 @@ const withSequentialShortcuts = (speakers: HearingSpeaker[]): HearingSpeaker[] =
   speakers.map((speaker, index) => ({ ...speaker, shortcut: index < 9 ? String(index + 1) : undefined }))
 
 export interface HearingRecordPanelProps {
+  dictationProvider: DictationProvider
   draftsDir?: string
   initialCase?: HearingRecordCase
   initialHearing?: JsHearing
@@ -488,26 +497,30 @@ function mergePendingRecord(
 function selectSpeakerReferences(
   record: HearingRecordData,
   samples: ReadonlyMap<string, Uint8Array>,
-  includePending = false
+  includePending = false,
+  provider?: DictationProvider,
+  speakerLimit?: number
 ) {
   const entries = new Map(record.entries.map((entry) => [entry.id, entry]))
   const speakers = new Map(record.speakers.map((speaker) => [speaker.id, speaker]))
+  const capacity = provider === 'gemini' ? speakerLimit ?? 4 : Math.min(4, speakerLimit ?? 4)
   const candidates = [...samples].flatMap(([entryId, audio]) => {
     const entry = entries.get(entryId)
-    if (!entry) return []
+    if (!entry || entry.speakerReview || (provider && entry.recording?.provider !== provider)) return []
     const speaker = speakers.get(entry.speakerId)
     const pending = !speaker || entry.participantSource === 'context'
     if (pending && (!includePending || !entry.recording?.speakerKey)) return []
     return [{ entryId, audio, groupId: pending ? entry.recording!.speakerKey! : speaker!.id,
       participantId: !pending && !speaker!.detected ? speaker!.id : undefined,
       priority: pending ? 2 : speaker!.detected ? 1 : 0 }]
-  }).sort((a, b) => a.priority - b.priority || b.audio.length - a.audio.length)
+  // Map insertion order keeps each voice's first clean sample stable across later chunks.
+  }).sort((a, b) => a.priority - b.priority)
   const seen = new Set<string>()
   return candidates.filter(({ groupId }) => {
     if (seen.has(groupId)) return false
     seen.add(groupId)
     return true
-  }).slice(0, 4).map(({ entryId, audio, participantId }, index) => ({ entryId, audio, participantId, name: `speaker_${index}` }))
+  }).slice(0, capacity).map(({ entryId, audio, participantId }, index) => ({ entryId, audio, participantId, name: `speaker_${index}` }))
 }
 
 function alphabeticSpeakerLabel(index: number): string {
@@ -555,30 +568,54 @@ function applyDiarizedTranscript(
   entryId: string,
   startedAt: number,
   segments: DictationSegment[],
-  references: { name: string; entryId: string }[]
+  references: { name: string; entryId: string }[],
+  provider?: DictationProvider,
+  speakerLimit?: number
 ): HearingRecordData {
   if (!current.entries.some((item) => item.id === entryId)) return current
   const detectedIds = [...new Set(segments.map((segment) => segment.speaker))]
   const existingIds = new Set(current.speakers.map((speaker) => speaker.id))
-  const speakerKeys = new Map(detectedIds.map((id, index) => [id, `${entryId}-speaker-${index}`]))
-  const speakerIds = new Map(detectedIds.map((id) => {
-    const reference = references.find((item) => item.name === id)
-    // Resolve references through current entries so user corrections made while waiting win.
-    const source = reference && current.entries.find((item) => item.id === reference.entryId)
-    return [id, source && source.participantSource !== 'context' && existingIds.has(source.speakerId)
-      ? source.speakerId : speakerKeys.get(id)!]
-  }))
+  const byEntry = new Map(current.entries.map(item => [item.id, item]))
+  // A template roster (judge, parties, etc.) is not evidence that anyone spoke.
+  // Count actual voice groups, including ones that had no clean two-second sample.
+  const used = new Set<string>()
+  if (speakerLimit) {
+    for (const entry of current.entries) {
+      if (entry.recording?.speakerLimit === speakerLimit && entry.recording.provider === provider &&
+        existingIds.has(entry.speakerId)) used.add(entry.speakerId)
+    }
+  }
+  const matches = new Map<string, string>()
+  for (const reference of references) {
+    const source = byEntry.get(reference.entryId)
+    if (!source || source.speakerReview || source.participantSource === 'context' || !existingIds.has(source.speakerId)) continue
+    if (speakerLimit && !used.has(source.speakerId) && used.size >= speakerLimit) continue
+    matches.set(reference.name, source.speakerId)
+    used.add(source.speakerId)
+  }
+  const speakerKeys = new Map<string, string>()
+  for (const [index, id] of detectedIds.entries()) {
+    if (id === 'unknown') continue
+    const key = `${entryId}-speaker-${index}`
+    if (!matches.has(id)) {
+      if (speakerLimit && (used.size >= speakerLimit || references.some(ref => ref.name === id))) continue
+      matches.set(id, key)
+      used.add(key)
+    }
+    speakerKeys.set(id, key)
+  }
   const entries: HearingEntry[] = segments.map((segment, index) => ({
     id: index === 0 ? entryId : `${entryId}-segment-${index}`,
-    recoveryId: index === 0 ? current.entries.find((entry) => entry.id === entryId)?.recoveryId : undefined,
-    speakerId: speakerIds.get(segment.speaker)!,
+    recoveryId: index === 0 ? byEntry.get(entryId)?.recoveryId : undefined,
+    speakerId: matches.get(segment.speaker) ?? '',
+    speakerReview: matches.has(segment.speaker) ? undefined : 'uncertain',
     text: segment.text,
     createdAt: new Date(startedAt + segment.start * 1000).toISOString(),
-    recording: { id: entryId, start: segment.start, end: segment.end, speakerKey: speakerKeys.get(segment.speaker) }
+    recording: { provider, speakerLimit, id: entryId, start: segment.start, end: segment.end, speakerKey: speakerKeys.get(segment.speaker) }
   }))
   return normalizeRecordedSpeakers({
     ...current,
-    activeSpeakerId: current.activeSpeakerId || entries[0]?.speakerId || '',
+    activeSpeakerId: current.activeSpeakerId || entries.find(item => item.speakerId)?.speakerId || '',
     entries: current.entries.flatMap((item) => item.id === entryId ? entries : [item])
   })
 }
@@ -593,7 +630,9 @@ function assignRecordSpeaker(current: HearingRecordData, sourceId: string, targe
     ...current,
     speakers: withSequentialShortcuts(current.speakers.filter((speaker) => speaker.id !== sourceId || !speaker.detected)),
     activeSpeakerId: current.activeSpeakerId === sourceId ? targetId : current.activeSpeakerId,
-    entries: current.entries.map((entry) => matches(entry) ? { ...entry, speakerId: targetId, participantSource: undefined } : entry)
+    entries: current.entries.map((entry) => matches(entry)
+      ? { ...entry, speakerId: targetId, participantSource: undefined, speakerReview: undefined, suggestedSpeakerId: undefined, speakerConfirmed: true }
+      : entry.suggestedSpeakerId === sourceId ? { ...entry, suggestedSpeakerId: targetId } : entry)
   }
 }
 
@@ -638,8 +677,8 @@ function buildReport(record: HearingRecordData): string {
     ? record.entries
         .map((entry) => {
           const speaker = speakerMap.get(entry.speakerId)
-          const label = speaker?.label ?? (entry.transcriptionFallback ? '화자 미구분' : entry.recording?.speakerKey ? '참여자 확인 필요' : '사전준비')
-          return `- ${formatTime(entry.createdAt)} ${label}${entry.participantSource === 'context' ? ' [맥락 추정·확인 필요]' : ''}: ${entry.text}${entry.transcriptionFallback ? ' [대체 전사로 복구됨]' : ''}${entry.dictation ? ` [${entry.dictation.message}]` : ''}`
+          const label = entry.speakerReview ? '화자 확인 필요' : speaker?.label ?? (entry.transcriptionFallback ? '화자 미구분' : entry.recording?.speakerKey ? '참여자 확인 필요' : '사전준비')
+          return `- ${formatTime(entry.createdAt)} ${label}${entry.participantSource === 'context' ? ' [맥락 추정·확인 필요]' : ''}: ${entry.text}${entry.transcriptionFallback === 'gemini-4-hydrogen' ? ' [화자·시간 정보 확인 필요]' : entry.transcriptionFallback ? ' [대체 전사로 복구됨]' : ''}${entry.dictation ? ` [${entry.dictation.message}]` : ''}`
         })
         .join('\n')
     : '- 기록 없음'
@@ -799,6 +838,7 @@ function HearingFollowupDialog({ recordId, caseId, action, link, saveLink, onClo
 }
 
 export default function HearingRecordPanel({
+  dictationProvider,
   draftsDir,
   initialCase,
   initialHearing,
@@ -838,10 +878,18 @@ export default function HearingRecordPanel({
   const [jsStatus, setJsStatus] = useState<JsSyncStatus>('idle')
   const [jsMessage, setJsMessage] = useState('')
   const [dictationState, setDictationState] = useState<DictationState>('idle')
+  const [recordingProvider, setRecordingProvider] = useState(dictationProvider)
+  const service = (dictationState === 'idle' ? dictationProvider : recordingProvider) === 'gemini' ? 'Google Gemini' : 'OpenAI'
   const [dictationSeconds, setDictationSeconds] = useState(0)
   const [dictationMessage, setDictationMessage] = useState('')
   const [dictationBackups, setDictationBackups] = useState<DictationBackup[]>([])
   const [diarize, setDiarize] = useState(false)
+  const [countMode, setCountMode] = useState<'auto' | '2' | '3' | 'custom'>('auto')
+  const [customCount, setCustomCount] = useState('4')
+  const speakerLimit = !diarize || countMode === 'auto' ? undefined : Number(countMode === 'custom' ? customCount : countMode)
+  const [reviewEnabled, setReviewEnabled] = useState(true)
+  const [reviewMessage, setReviewMessage] = useState('')
+  const [onlyReview, setOnlyReview] = useState(false)
   const [memoOpen, setMemoOpen] = useState(false)
   const memoToggledByUserRef = useRef(false)
   const loadStateRef = useRef<LoadState>(initialPath ? 'loading' : 'idle')
@@ -868,7 +916,9 @@ export default function HearingRecordPanel({
   const recordingGenerationRef = useRef(0)
   const pendingDictationsRef = useRef(new Set<string>())
   const diarizationQueueRef = useRef(Promise.resolve())
-  // Keep at most four short samples in memory, tied to entries so corrections follow them.
+  const reviewsRef = useRef(new Set<SpeakerReview>())
+  const finishReviewRef = useRef<(() => void) | null>(null)
+  // Tie short voice references to source entries so manual corrections follow them.
   const speakerReferencesRef = useRef(new Map<string, Uint8Array>())
   const retryDictationsRef = useRef(new Map<string, () => Promise<void>>())
   const deletedEntryIdsRef = useRef(new Set<string>())
@@ -911,6 +961,16 @@ export default function HearingRecordPanel({
   useEffect(() => {
     memoToggledByUserRef.current = false
     setMemoOpen(diarize || !!latestRecordRef.current.memo?.trim())
+    const limit = [...latestRecordRef.current.entries].reverse().find(item => item.recording)?.recording?.speakerLimit
+    setCountMode(limit === 2 ? '2' : limit === 3 ? '3' : validSpeakerLimit(limit) ? 'custom' : 'auto')
+    setCustomCount(String(validSpeakerLimit(limit) ? limit : 4))
+    setOnlyReview(false)
+    setReviewMessage('')
+    return () => {
+      finishReviewRef.current = null
+      for (const review of reviewsRef.current) review.cancel()
+      reviewsRef.current.clear()
+    }
   }, [record.id])
 
   useEffect(() => {
@@ -985,7 +1045,8 @@ export default function HearingRecordPanel({
         const previousDiarization = diarizationQueueRef.current
         let finishDiarization: (() => void) | undefined
         if (session.diarize) {
-          diarizationQueueRef.current = new Promise<void>((resolve) => { finishDiarization = resolve })
+          const finished = new Promise<void>((resolve) => { finishDiarization = resolve })
+          diarizationQueueRef.current = Promise.all([previousDiarization, finished]).then(() => undefined)
         }
         touch((current) => ({
           ...current,
@@ -1005,7 +1066,7 @@ export default function HearingRecordPanel({
             caseKey: dictationBackupCaseKey(currentRecord, draftsDir, recordPath ?? initialPath),
             recordJson: JSON.stringify({ ...currentRecord, entries: [...currentRecord.entries, entry] }),
             selection, startedAt: session.startedAt,
-            input: { audio, mimeType, diarize: session.diarize }
+            input: { provider: session.provider, audio, mimeType, diarize: session.diarize, speakerLimit: session.speakerLimit }
           })
           if (session.diarize) await previousDiarization
           if (deletedEntryIds.has(entry.id)) {
@@ -1018,14 +1079,16 @@ export default function HearingRecordPanel({
           const contextRecord = session.diarize ? latestRecordRef.current : currentRecord
           // Recovered speaker labels belong to the original request, not the latest voice samples.
           const references = session.diarize && !recovered
-            ? selectSpeakerReferences(latestRecordRef.current, speakerReferencesRef.current)
+            ? selectSpeakerReferences(latestRecordRef.current, speakerReferencesRef.current, false, session.provider, session.speakerLimit)
             : []
           const result = await window.lt.dictation.transcribe({
             backupId: entry.id,
+            provider: session.provider,
+            speakerLimit: session.speakerLimit,
             audio,
             mimeType: mimeType || 'audio/webm',
             diarize: session.diarize,
-            knownSpeakers: session.diarize && !recovered ? references.map(({ name, audio, participantId }) => ({ name, audio, participantId })) : undefined,
+            knownSpeakers: session.diarize && !recovered ? references : undefined,
             context: {
               court: contextRecord.case.court,
               caseNumber: contextRecord.case.caseNumber,
@@ -1045,18 +1108,22 @@ export default function HearingRecordPanel({
             if (session.diarize && !result.fallback) {
               const segments = result.segments
               if (!segments?.length) throw new Error('화자별 전사 결과가 없습니다.')
-              const samples = await extractSpeakerReferences(audio, segments)
+              const samples = await extractSpeakerReferences(audio, segments,
+                session.provider === 'gemini' ? session.speakerLimit ?? 4 : 4)
+              session.review?.collect(entry.id, audio, segments)
+              const originalRefs = recovered?.input.knownSpeakers?.flatMap(({ name, entryId }) =>
+                entryId ? [{ name, entryId }] : []) ?? references
               // Install entries and samples together before releasing the next queued recording.
               await new Promise<void>((resolve) => {
                 touch((current) => {
-                  const next = applyDiarizedTranscript(current, entry.id, session.startedAt, segments, references)
+                  const next = applyDiarizedTranscript(current, entry.id, session.startedAt, segments, originalRefs, session.provider, session.speakerLimit)
                   const entryIds = new Set(next.entries.map((item) => item.id))
                   for (const sample of samples) {
                     const sampleEntryId = sample.segmentIndex === 0 ? entry.id : `${entry.id}-segment-${sample.segmentIndex}`
                     if (entryIds.has(sampleEntryId)) speakerReferencesRef.current.set(sampleEntryId, sample.audio)
                   }
                   // Keep pending samples for manual confirmation, without sending them as known voices.
-                  speakerReferencesRef.current = new Map(selectSpeakerReferences(next, speakerReferencesRef.current, true)
+                  speakerReferencesRef.current = new Map(selectSpeakerReferences(next, speakerReferencesRef.current, true, session.provider, session.speakerLimit)
                     .map((reference) => [reference.entryId, reference.audio]))
                   resolve()
                   return next
@@ -1072,7 +1139,8 @@ export default function HearingRecordPanel({
               ...current,
               entries: current.entries.map((item) => item.id === entry.id
                 ? { ...item, text, important: text.startsWith('*'), dictation: undefined,
-                    speakerId: session.diarize ? '' : item.speakerId, transcriptionFallback: !!result.fallback }
+                    speakerId: session.diarize ? '' : item.speakerId,
+                    transcriptionFallback: result.fallback === 'gemini-4-hydrogen' ? result.fallback : !!result.fallback }
                 : item)
             }))
             retryDictationsRef.current.delete(entry.id)
@@ -1100,6 +1168,37 @@ export default function HearingRecordPanel({
     },
     [draftsDir, initialPath, recordPath, touch]
   )
+
+  const runReview = useCallback(async (review: SpeakerReview, recordId: string, limit?: number) => {
+    const isCurrent = () => reviewsRef.current.has(review) && latestRecordRef.current.id === recordId
+    try {
+      // The recorder has emitted its last chunk. Wait for every queued transcript and sample.
+      await diarizationQueueRef.current
+      if (!isCurrent()) return
+      setReviewMessage('녹음 전체의 화자를 대조하고 있습니다…')
+      const references = selectSpeakerReferences(latestRecordRef.current, speakerReferencesRef.current, false, 'gemini', limit)
+      const result = await review.finish(references, () => latestRecordRef.current.entries,
+        input => window.lt.dictation.reviewSpeakers(input))
+      if (!isCurrent() || result.cancelled) return
+      if (result.checks.size) {
+        touch(current => current.id !== recordId ? current : {
+          ...current, entries: applySpeakerChecks(current.entries, result.checks)
+        })
+      }
+      setReviewMessage(result.error
+        ? `화자 검토 중단 · ${result.error} 전사 원문은 유지됩니다.`
+        : result.compared ? `발언 ${result.compared}건 화자 대조 완료` : '대조할 발언이 없습니다.')
+    } finally {
+      review.cancel()
+      reviewsRef.current.delete(review)
+    }
+  }, [touch])
+
+  const finishRecordingReview = useCallback(() => {
+    const finish = finishReviewRef.current
+    finishReviewRef.current = null
+    finish?.()
+  }, [])
 
   const stopDictation = useCallback(
     async (message = '전사 중...'): Promise<void> => {
@@ -1144,6 +1243,7 @@ export default function HearingRecordPanel({
         if (recorderRef.current === recorder) {
           recorder.dispose()
           recorderRef.current = null
+          finishRecordingReview()
           dictationStoppingRef.current = false
           releaseDictationMedia()
           setDictationState('idle')
@@ -1154,11 +1254,15 @@ export default function HearingRecordPanel({
         }
       }
     },
-    [clearDictationTimers, focusInput, releaseDictationMedia]
+    [clearDictationTimers, finishRecordingReview, focusInput, releaseDictationMedia]
   )
 
   const startDictation = useCallback(async (): Promise<void> => {
     if (dictationState !== 'idle' || recorderRef.current || dictationStartingRef.current) return
+    if (speakerLimit !== undefined && !validSpeakerLimit(speakerLimit)) {
+      setDictationMessage(`대화 인원은 1~${MAX_SPEAKERS}명 사이의 정수로 입력하세요.`)
+      return
+    }
     if (!diarize && !latestRecordRef.current.speakers.length) {
       setSpeakerFormOpen(true)
       setSpeakerFormMessage('대화자를 먼저 추가하세요.')
@@ -1167,17 +1271,18 @@ export default function HearingRecordPanel({
     dictationStartingRef.current = true
     dictationStoppingRef.current = false
     const generation = ++recordingGenerationRef.current
+    setRecordingProvider(dictationProvider)
     setDictationState('starting')
     setDictationMessage('마이크 권한 확인 중…')
     try {
-      const keyStatus = await window.lt.dictation.keyStatus()
+      const keyStatus = await window.lt.dictation.keyStatus(dictationProvider)
       if (keyStatus !== 'ok') {
         throw new Error(
           keyStatus === 'missing'
-            ? '설정에서 OpenAI API 키를 먼저 저장하세요.'
+            ? `설정 → 연동 · 음성에서 ${dictationProvider === 'gemini' ? 'Gemini' : 'OpenAI'} API 키를 먼저 저장하세요.`
             : keyStatus === 'unavailable'
               ? '이 환경에서는 API 키를 안전하게 저장할 수 없습니다.'
-              : '저장된 OpenAI API 키를 불러올 수 없습니다. 설정에서 다시 저장하세요.'
+              : '저장된 음성인식 API 키를 불러올 수 없습니다. 설정에서 다시 저장하세요.'
         )
       }
       if (generation !== recordingGenerationRef.current) return
@@ -1205,6 +1310,9 @@ export default function HearingRecordPanel({
       heardAudioRef.current = false
       setDictationSeconds(0)
       setDictationMessage('')
+      setReviewMessage('')
+      const review = diarize && reviewEnabled && dictationProvider === 'gemini' ? new SpeakerReview() : undefined
+      const recordId = latestRecordRef.current.id
       const recorder = await createSegmentedRecorder(audioContext, source, DICTATION_SEGMENT_SECONDS, (segment) => {
         const selection = segment.final ? dictationSelectionRef.current :
           { value: '', start: 0, end: 0, message: '2분 구간 자동 전사 중...' }
@@ -1212,11 +1320,12 @@ export default function HearingRecordPanel({
           latestDraftRef.current = ''
           setDraft('')
         }
-        void transcribeDictation({ audio: segment.audio, mimeType: 'audio/wav', diarize,
+        void transcribeDictation({ provider: dictationProvider, audio: segment.audio, mimeType: 'audio/wav', diarize, speakerLimit, review,
           startedAt: startedAt + segment.startSeconds * 1000, selection })
       }, (error) => {
         recorderRef.current?.dispose()
         recorderRef.current = null
+        finishRecordingReview()
         dictationStoppingRef.current = false
         releaseDictationMedia()
         setDictationState('idle')
@@ -1228,6 +1337,10 @@ export default function HearingRecordPanel({
         return
       }
       recorderRef.current = recorder
+      if (review) {
+        reviewsRef.current.add(review)
+        finishReviewRef.current = () => { void runReview(review, recordId, speakerLimit) }
+      }
       setDictationState('recording')
       if (diarize && !memoToggledByUserRef.current) setMemoOpen(true)
       for (const track of stream.getAudioTracks()) {
@@ -1259,6 +1372,7 @@ export default function HearingRecordPanel({
       }
     } catch (error) {
       recorderRef.current?.dispose()
+      finishRecordingReview()
       releaseDictationMedia()
       recorderRef.current = null
       setDictationState('idle')
@@ -1266,7 +1380,8 @@ export default function HearingRecordPanel({
     } finally {
       dictationStartingRef.current = false
     }
-  }, [diarize, dictationState, releaseDictationMedia, stopDictation, transcribeDictation])
+  }, [diarize, dictationProvider, dictationState, finishRecordingReview, releaseDictationMedia, reviewEnabled,
+    runReview, speakerLimit, stopDictation, transcribeDictation])
 
   useEffect(() => {
     const toggleDictation = (event: globalThis.KeyboardEvent): void => {
@@ -1579,7 +1694,7 @@ export default function HearingRecordPanel({
           }
         })
       }
-      await transcribeDictation({ ...backup.input, diarize: backup.input.diarize === true,
+      await transcribeDictation({ ...backup.input, provider: backup.input.provider ?? 'openai', diarize: backup.input.diarize === true,
         startedAt: backup.startedAt, selection: backup.selection }, backup)
     } catch (error) {
       setDictationMessage(`전사 복구 실패: ${error instanceof Error ? error.message : String(error)}`)
@@ -1654,6 +1769,7 @@ export default function HearingRecordPanel({
     speakers.find((speaker) => speaker.shortcut === shortcut)
 
   const applyTemplate = (template: HearingRecordTemplate): void => {
+    if (dictationState === 'idle') setCountMode(template.id === 'meeting' ? '2' : 'auto')
     const presetSpeakers = resolveSpeakerPreset(template.speakers)
     touch((current) => {
       const presetIds = new Set(presetSpeakers.map((speaker) => speaker.id))
@@ -1728,6 +1844,14 @@ export default function HearingRecordPanel({
         entry.id === entryId ? { ...entry, ...patch } : entry
       )
     }))
+  }
+
+  const confirmTurnSpeaker = (entry: HearingEntry, speakerId: string): void => {
+    if (!speakers.some(speaker => speaker.id === speakerId)) return
+    updateEntry(entry.id, {
+      speakerId, speakerConfirmed: true, speakerReview: undefined, suggestedSpeakerId: undefined,
+      participantSource: undefined, recording: entry.recording && { ...entry.recording, speakerKey: undefined }
+    })
   }
 
   const removeEntry = (entryId: string): void => {
@@ -2075,7 +2199,11 @@ export default function HearingRecordPanel({
     return saveRecord(next)
   }
 
-  const sortedEntries = useMemo(() => record.entries, [record.entries])
+  const pendingReview = useMemo(() => record.entries.filter(entry => entry.speakerReview), [record.entries])
+  const sortedEntries = onlyReview && pendingReview.length ? pendingReview : record.entries
+  useEffect(() => {
+    if (!pendingReview.length) setOnlyReview(false)
+  }, [pendingReview.length])
   const orphanedBackups = dictationBackups.filter((backup) =>
     !record.entries.some((entry) => entry.id === backup.id || entry.recording?.id === backup.id) &&
     !deletedEntryIdsRef.current.has(backup.id))
@@ -2149,7 +2277,7 @@ export default function HearingRecordPanel({
           {orphanedBackups.map((backup) => (
             <button key={backup.id} className="hearing-small-btn" disabled={dictationBusy}
               onClick={() => void recoverDictation(backup)}>
-              {new Date(backup.startedAt).toLocaleString('ko-KR')} 음성 복구
+              {new Date(backup.startedAt).toLocaleString('ko-KR')} 음성 복구 ({backup.input.provider === 'gemini' ? 'Gemini' : 'OpenAI'})
             </button>
           ))}
         </div>
@@ -2270,8 +2398,15 @@ export default function HearingRecordPanel({
         <section className="hearing-section hearing-log-section">
           <div className="hearing-section-head">
             <span>진행 메모</span>
+            {pendingReview.length > 0 && (
+              <button type="button" className="hearing-small-btn" aria-pressed={onlyReview}
+                onClick={() => setOnlyReview(!onlyReview)}>
+                {onlyReview ? '전체 발언 보기' : `화자 확인 필요 ${pendingReview.length}건만 보기`}
+              </button>
+            )}
             <small>Enter 저장 · Tab 화자 전환 · ↑ 직전 수정</small>
           </div>
+          {reviewMessage && <small role="status">{reviewMessage}</small>}
           {assignmentGroups.length > 0 && (
             <div className="hearing-detected-speakers">
               <small>화자 이름을 바꾸거나 참여자를 선택하면 같은 화자의 모든 발언에 적용됩니다.</small>
@@ -2311,6 +2446,8 @@ export default function HearingRecordPanel({
             ) : (
               sortedEntries.map((entry, index) => {
                 const speaker = speakers.find((item) => item.id === entry.speakerId)
+                const suggested = speakers.find(item => item.id === entry.suggestedSpeakerId)
+                const singleTurn = entry.speakerReview || (entry.speakerConfirmed && !entry.recording?.speakerKey)
                 const backup = dictationBackups.find((item) => item.id === entry.recoveryId)
                 const canRetry = retryDictationsRef.current.has(entry.id) || !!backup
                 return (
@@ -2329,9 +2466,11 @@ export default function HearingRecordPanel({
                       <select
                         aria-label="발화자 수정"
                         value={speaker?.id ?? ''}
-                        title={entry.recording ? '같은 화자의 모든 발언에 적용됩니다.' : '이 발언의 화자를 변경합니다.'}
+                        title={entry.recording && speaker && !singleTurn ? '같은 화자의 모든 발언에 적용됩니다.' : '이 발언의 화자를 변경합니다.'}
                         onChange={(event) => {
-                          if (entry.recording && speaker) {
+                          if (singleTurn) {
+                            confirmTurnSpeaker(entry, event.currentTarget.value)
+                          } else if (entry.recording && speaker) {
                             assignDetectedSpeaker(speaker.id, event.currentTarget.value)
                           } else {
                             updateEntry(entry.id, { speakerId: event.currentTarget.value, participantSource: undefined })
@@ -2339,7 +2478,7 @@ export default function HearingRecordPanel({
                         }}
                         disabled={speakers.length === 0}
                       >
-                        {!speaker && <option value="">{entry.transcriptionFallback ? '화자 미구분' : entry.recording?.speakerKey ? '참여자 확인 필요' : '사전준비'}</option>}
+                        {!speaker && <option value="">{entry.speakerReview ? '화자 확인 필요' : entry.transcriptionFallback ? '화자 미구분' : entry.recording?.speakerKey ? '참여자 확인 필요' : '사전준비'}</option>}
                         {speakers.map((item) => (
                           <option key={item.id} value={item.id}>
                             {item.label}
@@ -2369,9 +2508,30 @@ export default function HearingRecordPanel({
                         })
                       }
                     />
+                    {entry.speakerReview && (
+                      <div className="hearing-speaker-review">
+                        <span>화자 확인 필요 · 이 발언에만 적용</span>
+                        {suggested && suggested.id !== speaker?.id && (
+                          <button type="button" className="hearing-small-btn"
+                            onClick={() => confirmTurnSpeaker(entry, suggested.id)}>
+                            추천 화자 {suggested.label}로 지정
+                          </button>
+                        )}
+                        {speaker && (
+                          <button type="button" className="hearing-small-btn"
+                            onClick={() => confirmTurnSpeaker(entry, speaker.id)}>현재 화자 유지</button>
+                        )}
+                        {!speakers.length && (
+                          <button type="button" className="hearing-small-btn"
+                            onClick={() => setSpeakerFormOpen(true)}>화자 추가</button>
+                        )}
+                      </div>
+                    )}
                     {entry.transcriptionFallback && (
                       <div className="hearing-dictation-status" role="status">
-                        {entry.speakerId ? '대체 전사로 복구됨' : '화자 구분 없이 대체 전사로 복구됨 · 화자를 확인하세요.'}
+                        {entry.transcriptionFallback === 'gemini-4-hydrogen'
+                          ? '화자 또는 발언 시각을 확인할 수 없어 본문만 저장했습니다.'
+                          : entry.speakerId ? '대체 전사로 복구됨' : '화자 구분 없이 대체 전사로 복구됨 · 화자를 확인하세요.'}
                       </div>
                     )}
                     {entry.dictation && (
@@ -2602,13 +2762,45 @@ export default function HearingRecordPanel({
             />
             화자 자동 분리
           </label>
+          {diarize && (
+            <div className="hearing-voice-options">
+              <label className="hearing-dictation-mode">
+                대화 인원
+                <select aria-label="대화 인원" value={countMode} disabled={dictationState !== 'idle'}
+                  onChange={event => setCountMode(event.currentTarget.value as typeof countMode)}>
+                  <option value="auto">자동</option>
+                  <option value="2">2명</option>
+                  <option value="3">3명</option>
+                  <option value="custom">직접 입력</option>
+                </select>
+              </label>
+              {countMode === 'custom' && (
+                <label className="hearing-dictation-mode">
+                  <input type="number" aria-label="대화 인원 직접 입력" value={customCount}
+                    min={1} max={MAX_SPEAKERS} step={1} aria-invalid={!validSpeakerLimit(speakerLimit)}
+                    disabled={dictationState !== 'idle'} onChange={event => setCustomCount(event.currentTarget.value)} />
+                  명
+                </label>
+              )}
+              {service === 'Google Gemini' && (
+                <>
+                  <label className="hearing-dictation-mode">
+                    <input type="checkbox" checked={reviewEnabled} disabled={dictationState !== 'idle'}
+                      onChange={event => setReviewEnabled(event.currentTarget.checked)} />
+                    종료 후 화자 재검토
+                  </label>
+                  {reviewEnabled && <span>발언당 최대 2초와 비교용 음성을 Gemini에 재전송 · 추가 요금 발생 가능</span>}
+                </>
+              )}
+            </div>
+          )}
           <details className="hearing-info-popover">
             <summary>전사 안내</summary>
             <div className="hearing-info-body">
               {diarize
-                ? 'A·B·C로 화자 구분 · 이름 변경은 같은 화자의 모든 발언에 적용 · 목소리 참고는 이 기록을 열어 둔 동안 최대 4명 · '
+                ? `대화 인원은 자동으로 생성할 화자 수의 상한입니다. 불확실한 발언은 개별 확인하세요. 이 기록을 열어 둔 동안 최대 ${validSpeakerLimit(speakerLimit) ? (service === 'Google Gemini' ? speakerLimit : Math.min(4, speakerLimit)) : 4}명의 목소리를 참고합니다. · `
                 : 'Ctrl/Cmd+Shift+D: 시작·정지 · '}
-              2분마다 자동 전사 · 녹음은 계속 유지 · 정지하면 남은 구간 전사 · 최대 80분 · 음성은 OpenAI API로 전송 · 관련 법령·고지 절차 확인
+              2분마다 자동 전사 · 녹음은 계속 유지 · 정지하면 남은 구간 전사 · 최대 80분 · 음성과 화자 비교용 표본은 {service} API로 전송 · 관련 법령·고지 절차 확인
             </div>
           </details>
           {dictationMessage && (

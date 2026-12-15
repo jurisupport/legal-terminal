@@ -35,12 +35,13 @@ import { promptBundledSkillInstall } from './skillInstall'
 import { imageInfo } from './imageSize'
 import {
   keyStatus as dictationKeyStatus,
+  reviewSpeakers,
   setKey as setDictationKey,
   setDictationOnlineCheck,
   notifyDictationPowerSuspend,
-  notifyDictationPowerResume,
-  type DictationTranscribeInput
+  notifyDictationPowerResume
 } from './dictation'
+import type { DictationProvider, DictationTranscribeInput, SpeakerReviewInput } from '../shared/dictation'
 import { saveDictationBackup, listDictationBackups, removeDictationBackup, transcribeWithBackup } from './dictationRecovery'
 import type { DictationBackup, DictationBackupQuery } from '../shared/dictationRecovery'
 import { parseCompareVersionPath } from '../shared/compareMode'
@@ -1195,19 +1196,26 @@ ipcMain.handle('caseManagement:update', async (_e, input: Parameters<typeof upda
   try { return { ok: true, state: await updateCaseManagementState(input) } }
   catch (error) { return { ok: false, error: String(error instanceof Error ? error.message : error) } }
 })
-const publicSettings = ({ jurisupportTokenEnc: _js, openaiApiKeyEnc: _openai, caseManagementState: _caseManagement, ...settings }: Settings) => settings
+const publicSettings = ({
+  jurisupportTokenEnc: _js, openaiApiKeyEnc: _openai, geminiApiKeyEnc: _gemini,
+  caseManagementState: _caseManagement, ...settings
+}: Settings) => settings
 ipcMain.handle('settings:get', async () => publicSettings(await getSettings()))
 ipcMain.handle('settings:set', async (_e, patch: Partial<Settings>) => {
-  const { jurisupportTokenEnc: _js, openaiApiKeyEnc: _openai, caseManagementState: _caseManagement, ...safePatch } = patch
+  const safePatch = publicSettings(patch)
+  if (safePatch.dictationProvider !== undefined && safePatch.dictationProvider !== 'gemini' && safePatch.dictationProvider !== 'openai') {
+    throw new Error('지원하지 않는 전사 서비스입니다.')
+  }
   if (Object.hasOwn(safePatch, 'downloadDir')) {
     const trimmed = typeof safePatch.downloadDir === 'string' ? safePatch.downloadDir.trim() : ''
     safePatch.downloadDir = trimmed || undefined
   }
   return publicSettings(await setSettings(safePatch))
 })
-ipcMain.handle('dictation:keyStatus', () => dictationKeyStatus())
-ipcMain.handle('dictation:setKey', (_e, key: string) => setDictationKey(key))
-ipcMain.handle('dictation:transcribe', (_e, input: DictationTranscribeInput & { backupId?: string }) => transcribeWithBackup(input))
+ipcMain.handle('dictation:keyStatus', (_e, provider: DictationProvider) => dictationKeyStatus(provider))
+ipcMain.handle('dictation:setKey', (_e, key: string, provider: DictationProvider) => setDictationKey(key, provider))
+ipcMain.handle('dictation:reviewSpeakers', (_e, input: SpeakerReviewInput) => reviewSpeakers(input))
+ipcMain.handle('dictation:transcribe', (_e, input: DictationTranscribeInput) => transcribeWithBackup(input))
 ipcMain.handle('dictation:backup', (_e, input: DictationBackup) => saveDictationBackup(input))
 ipcMain.handle('dictation:backups', (_e, query: DictationBackupQuery) => listDictationBackups(query))
 ipcMain.handle('dictation:removeBackup', (_e, id: string) => removeDictationBackup(id))

@@ -5,6 +5,7 @@ import { randomUUID } from 'crypto'
 import { emptyCaseManagementUi, type CaseManagementUi, type CaseManagementState, type CaseManagementPatch } from '../shared/caseManagement'
 import { kstDateKey } from '../shared/todoSummary'
 import type { AgentPermissionMode, AgentProvider } from './agent/agent-types'
+import type { DictationProvider } from '../shared/dictation'
 import type { RemoteControlConnection } from '../shared/claudeRemoteControl'
 
 /** SSH 접속 프로필 — 원격 서버에서 사건 작업(claude 실행 등)을 위한 저장된 연결. */
@@ -102,7 +103,9 @@ export interface Settings {
   lastDownloadDir?: string
   /** JuriSupport MCP 토큰 (safeStorage로 암호화된 base64) */
   jurisupportTokenEnc?: string
-  /** OpenAI API 키 (safeStorage로 암호화된 base64) */
+  dictationProvider?: DictationProvider
+  /** 별도 보관하는 전사 API 키 (safeStorage로 암호화된 base64) */
+  geminiApiKeyEnc?: string
   openaiApiKeyEnc?: string
   /** 사용자가 건너뛴 최신 릴리스 버전. 더 높은 버전이 나오면 다시 알린다. */
   ignoredUpdateVersion?: string

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import * as dictationTypes from '../src/shared/dictation.ts'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
+import * as geminiDictation from '../src/main/geminiDictation.ts'
 import { shouldUseDictationCorrection } from '../src/main/dictationGuard.ts'
 
 const source = readFileSync(new URL('../src/main/dictation.ts', import.meta.url), 'utf8')
@@ -13,8 +15,10 @@ runInNewContext(ts.transpileModule(source, {
 }).outputText, {
   exports: api,
   require: (name) => {
+    if (name === '../shared/dictation') return dictationTypes
     if (name === 'electron') return { safeStorage: { isEncryptionAvailable: () => true, decryptString: () => 'test-key' } }
-    if (name === './settings') return { getSettings: async () => ({ openaiApiKeyEnc: 'v1:dGVzdA==' }) }
+    if (name === './settings') return { getSettings: async () => ({ dictationProvider: 'openai', openaiApiKeyEnc: 'v1:dGVzdA==' }) }
+    if (name === './geminiDictation') return geminiDictation
     if (name === './dictationGuard') return { shouldUseDictationCorrection }
     throw new Error(`Unexpected import: ${name}`)
   },

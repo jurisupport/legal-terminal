@@ -1,3 +1,4 @@
+import type { DictationProvider } from '../../../shared/dictation'
 import { normalizeMediaSelection, mediaSelectionKey } from '../../../shared/media'
 import type { AgentWorkspaceContext } from '../../../shared/agentWorkspaceContext'
 import {
@@ -2252,6 +2253,7 @@ export default function AgentPanel({
   const [settingsLoaded, setSettingsLoaded] = useState(false)
   const [defaultModels, setDefaultModels] = useState<Partial<Record<AgentProvider, string>>>({})
   const [expandedProcessIds, setExpandedProcessIds] = useState<Set<string>>(new Set())
+  const [dictationProvider, setDictationProvider] = useState<DictationProvider>('gemini')
   const [agentFontSize, setAgentFontSize] = useState(DEFAULT_AGENT_FONT_SIZE)
   const [copyFeedback, setCopyFeedback] = useState('')
   const [selectionMenu, setSelectionMenu] = useState<{
@@ -2913,6 +2915,7 @@ export default function AgentPanel({
     const applySettings = (settings: AppSettings): void => {
       if (!alive) return
       setAgentFontSize(clampAgentFontSize(settings.agentFontSize))
+      setDictationProvider(settings.dictationProvider ?? 'gemini')
       setDefaultMode(resolveAgentPermissionMode(settings.agentDefaultPermissionMode))
       setAntigravityMode(agentRequestMode('antigravity', resolveAgentPermissionMode(settings.antigravityPermissionMode)))
       setDefaultModels({
@@ -5730,6 +5733,7 @@ export default function AgentPanel({
           </div>
           <div className="agent-composer-right">
             <AgentDictationButton
+              provider={dictationProvider}
               active={visible && !authActive}
               onBusyChange={setDictationBusy}
               onText={(text) => {

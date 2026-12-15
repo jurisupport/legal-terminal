@@ -1,47 +1,9 @@
 import { safeStorage } from 'electron'
 import { shouldUseDictationCorrection } from './dictationGuard'
-import { getSettings, setSettings } from './settings'
-
-export type DictationKeyStatus = 'ok' | 'missing' | 'locked' | 'unavailable'
-
-export interface DictationContext {
-  court?: string
-  caseNumber?: string
-  caseName?: string
-  client?: string
-  opponent?: string
-  partyNames?: string
-  speaker?: string
-  participants?: { id: string; label: string }[]
-  recentDialogue?: { speakerId: string; text: string }[]
-}
-
-export interface DictationTranscribeInput {
-  audio: Uint8Array
-  mimeType: string
-  context?: DictationContext
-  diarize?: boolean
-  knownSpeakers?: { name: string; audio: Uint8Array; participantId?: string }[]
-}
-
-export interface DictationSegment {
-  speaker: string
-  text: string
-  start: number
-  end: number
-  participantId?: string
-  participantSource?: 'voice' | 'context'
-}
-
-export interface DictationTranscribeResult {
-  ok: boolean
-  text?: string
-  corrected?: boolean
-  segments?: DictationSegment[]
-  error?: string
-  fallback?: 'whisper-1'
-  retryable?: boolean
-}
+import { getSettings, setSettings, type Settings } from './settings'
+import type { DictationContext, DictationKeyStatus, DictationProvider, DictationSegment, DictationTranscribeInput, DictationTranscribeResult } from '../shared/dictation'
+import { MAX_SPEAKERS, REVIEW_BATCH_SIZE, validSpeakerLimit, type SpeakerReviewInput, type SpeakerReviewResult } from '../shared/dictation'
+import { geminiRequest, geminiFailure, readGeminiTranscript, geminiReviewRequest, readGeminiReview } from './geminiDictation'
 
 const TRANSCRIPTION_URL = 'https://api.openai.com/v1/audio/transcriptions'
 const RESPONSES_URL = 'https://api.openai.com/v1/responses'
@@ -137,7 +99,14 @@ interface TranscriptionAttempt extends DictationTranscribeResult {
   retryAfterMs?: number
 }
 
-function transcriptionFailure(body: string, status: number, retryAfter: string | null): TranscriptionAttempt {
+function transcriptionFailure(provider: DictationProvider, body: string, status: number, retryAfter: string | null): TranscriptionAttempt {
+  const delay = retryAfter === null ? 0 : /^\d+(?:\.\d+)?$/.test(retryAfter.trim())
+    ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now()
+  const retryAfterMs = Number.isFinite(delay) ? Math.max(0, delay) : 0
+  if (provider === 'gemini') {
+    const failure = geminiFailure(body, status)
+    return { ...failure, retryAfterMs: Math.max(failure.retryAfterMs ?? 0, retryAfterMs) }
+  }
   let code: unknown
   let type: unknown
   try { ({ code, type } = JSON.parse(body)?.error ?? {}) } catch { /* Non-JSON errors still have an HTTP status. */ }
@@ -145,19 +114,17 @@ function transcriptionFailure(body: string, status: number, retryAfter: string |
     ['insufficient_quota', 'credit_balance_exhausted', 'organization_spend_limit_exceeded',
       'project_spend_limit_exceeded', 'organization_usage_limit_exceeded'].includes(String(code))
   const retryable = !blocked && (status === 408 || status === 429 || status >= 500)
-  const delay = retryAfter === null ? 0 : /^\d+(?:\.\d+)?$/.test(retryAfter.trim())
-    ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now()
   return {
     ok: false, error: apiErrorMessage(body, status), retryable,
     fallbackAllowed: !blocked && (retryable || code === 'model_not_found'),
-    retryAfterMs: Number.isFinite(delay) ? Math.max(0, delay) : 0
+    retryAfterMs
   }
 }
 
 function encodeSecret(value: string): string {
   if (!value) return ''
   if (!safeStorage.isEncryptionAvailable()) {
-    throw new Error('현재 플랫폼에서는 OpenAI API 키를 안전하게 저장할 수 없습니다.')
+    throw new Error('현재 플랫폼에서는 API 키를 안전하게 저장할 수 없습니다.')
   }
   return `v1:${safeStorage.encryptString(value).toString('base64')}`
 }
@@ -175,19 +142,31 @@ function decodeSecret(value?: string): string | null {
   return null
 }
 
-export async function setKey(key: string): Promise<void> {
-  await setSettings({ openaiApiKeyEnc: key ? encodeSecret(key) : undefined })
+function keyField(provider: DictationProvider) {
+  if (provider === 'gemini') return 'geminiApiKeyEnc'
+  if (provider === 'openai') return 'openaiApiKeyEnc'
+  throw new Error('지원하지 않는 전사 서비스입니다.')
 }
 
-export async function keyStatus(): Promise<DictationKeyStatus> {
-  const enc = (await getSettings()).openaiApiKeyEnc
-  if (!enc) return safeStorage.isEncryptionAvailable() ? 'missing' : 'unavailable'
-  if (enc.startsWith('v1:') && !safeStorage.isEncryptionAvailable()) return 'unavailable'
-  return (await getKey()) ? 'ok' : 'locked'
+export async function setKey(key: string, provider: DictationProvider): Promise<void> {
+  const value = key.trim()
+  if (/[^\x21-\x7e]/.test(value) || (provider === 'gemini' && value.startsWith('sk-')) ||
+    (provider === 'openai' && /^(AIza|AQ\.)/.test(value))) {
+    throw new Error('선택한 음성인식 서비스에 맞는 API 키를 입력해 주세요.')
+  }
+  await setSettings({ [keyField(provider)]: value ? encodeSecret(value) : undefined })
 }
 
-async function getKey(): Promise<string | null> {
-  return decodeSecret((await getSettings()).openaiApiKeyEnc)
+function readKey(settings: Settings, provider: DictationProvider): { status: DictationKeyStatus; key?: string } {
+  const enc = settings[keyField(provider)]
+  if (!safeStorage.isEncryptionAvailable()) return { status: 'unavailable' }
+  if (!enc) return { status: 'missing' }
+  const key = decodeSecret(enc)
+  return key ? { status: 'ok', key } : { status: 'locked' }
+}
+
+export async function keyStatus(provider: DictationProvider): Promise<DictationKeyStatus> {
+  return readKey(await getSettings(), provider).status
 }
 
 function contextSummary(context?: DictationContext): string {
@@ -390,23 +369,54 @@ function copyAudioBuffer(audio: Uint8Array): ArrayBuffer {
   return copy.buffer
 }
 
-function validSpeakerReferences(value: unknown): value is NonNullable<DictationTranscribeInput['knownSpeakers']> {
-  if (!Array.isArray(value) || value.length > 4) return false
+function validVoiceWav(audio: unknown, minBytes: number, maxBytes: number): audio is Uint8Array {
+  if (!(audio instanceof Uint8Array) || audio.byteLength < minBytes || audio.byteLength > maxBytes || audio.byteLength % 2 !== 0) return false
+  const wav = Buffer.from(audio.buffer, audio.byteOffset, audio.byteLength)
+  return wav.toString('ascii', 0, 4) === 'RIFF' && wav.readUInt32LE(4) === wav.length - 8 &&
+    wav.toString('ascii', 8, 16) === 'WAVEfmt ' && wav.readUInt32LE(16) === 16 &&
+    wav.readUInt16LE(20) === 1 && wav.readUInt16LE(22) === 1 &&
+    wav.readUInt32LE(24) === 16_000 && wav.readUInt32LE(28) === 32_000 &&
+    wav.readUInt16LE(32) === 2 && wav.readUInt16LE(34) === 16 &&
+    wav.toString('ascii', 36, 40) === 'data' && wav.readUInt32LE(40) === wav.length - 44
+}
+
+function validSpeakerReferences(value: unknown, capacity: number): boolean {
+  if (!Array.isArray(value) || value.length > capacity) return false
   const names = new Set<string>()
   return Array.from(value).every((reference) => {
-    if (!reference || typeof reference.name !== 'string' || !/^speaker_[0-3]$/.test(reference.name) || names.has(reference.name)) return false
+    if (!reference || typeof reference.name !== 'string' || !/^speaker_(0|[1-9]\d?)$/.test(reference.name) ||
+      Number(reference.name.slice(8)) >= capacity || names.has(reference.name)) return false
     names.add(reference.name)
-    const audio = reference.audio
-    if (!(audio instanceof Uint8Array) || audio.byteLength < 64_044 || audio.byteLength > 320_044 || audio.byteLength % 2 !== 0) return false
-    // The renderer supplies only 16 kHz mono PCM16 WAV, with 2–10 seconds of speech.
-    const wav = Buffer.from(audio)
-    return wav.toString('ascii', 0, 4) === 'RIFF' && wav.readUInt32LE(4) === wav.length - 8 &&
-      wav.toString('ascii', 8, 16) === 'WAVEfmt ' && wav.readUInt32LE(16) === 16 &&
-      wav.readUInt16LE(20) === 1 && wav.readUInt16LE(22) === 1 &&
-      wav.readUInt32LE(24) === 16_000 && wav.readUInt32LE(28) === 32_000 &&
-      wav.readUInt16LE(32) === 2 && wav.readUInt16LE(34) === 16 &&
-      wav.toString('ascii', 36, 40) === 'data' && wav.readUInt32LE(40) === wav.length - 44
+    return validVoiceWav(reference.audio, 64_044, 320_044)
   })
+}
+
+export async function reviewSpeakers(input: SpeakerReviewInput): Promise<SpeakerReviewResult> {
+  if (!Array.isArray(input?.references) || !input.references.length || input.references.length > MAX_SPEAKERS ||
+    !Array.isArray(input.clips) || !input.clips.length || input.clips.length > REVIEW_BATCH_SIZE ||
+    !Array.from(input.references).every(audio => validVoiceWav(audio, 64_044, 320_044)) ||
+    !Array.from(input.clips).every(audio => validVoiceWav(audio, 8_044, 64_044))) {
+    return { ok: false, error: '화자 검토용 음성이 올바르지 않습니다.' }
+  }
+  const { key } = readKey(await getSettings(), 'gemini')
+  if (!key) return { ok: false, error: 'Gemini API 키를 확인해 주세요.' }
+  if (systemSuspended || !onlineCheck()) return { ok: false, error: '화자 검토를 위한 연결이 끊겼습니다.' }
+  const ctrl = new AbortController()
+  const abort = (): void => ctrl.abort()
+  activeSleepAborts.add(abort)
+  const timer = setTimeout(abort, 120_000)
+  try {
+    const { url, headers, body } = geminiReviewRequest(key, input)
+    const response = await fetch(url, { method: 'POST', headers, body, signal: ctrl.signal })
+    const text = await response.text()
+    if (!response.ok) return { ok: false, error: geminiFailure(text, response.status).error ?? '화자 검토 실패' }
+    return readGeminiReview(text, input)
+  } catch {
+    return { ok: false, error: '화자 검토 요청이 중단됐습니다.' }
+  } finally {
+    activeSleepAborts.delete(abort)
+    clearTimeout(timer)
+  }
 }
 
 function validParticipants(value: unknown): { id: string; label: string }[] | null {
@@ -534,23 +544,8 @@ async function resolveParticipants(
   }
 }
 
-async function transcribeAudio(
-  key: string,
-  input: DictationTranscribeInput,
-  fallback = false,
-  signal?: AbortSignal
-): Promise<TranscriptionAttempt> {
-  if (signal?.aborted) return { ok: false, error: '전사가 취소되었습니다.' }
-  if (!(input.audio instanceof Uint8Array) || input.audio.byteLength === 0) {
-    return { ok: false, error: '녹음 파일이 비어 있습니다.' }
-  }
-  if (input.audio.byteLength > MAX_AUDIO_BYTES) {
-    return { ok: false, error: '녹음 파일이 25MB를 초과했습니다.' }
-  }
+function openAIRequest(key: string, input: DictationTranscribeInput, fallback: boolean) {
   const diarize = input.diarize === true && !fallback
-  if (input.diarize && input.knownSpeakers !== undefined && !validSpeakerReferences(input.knownSpeakers)) {
-    return { ok: false, error: '화자 음성 참조가 올바르지 않습니다. 기록을 다시 열고 녹음해 주세요.' }
-  }
   const form = new FormData()
   form.append('model', fallback ? FALLBACK_MODEL : diarize ? DIARIZATION_MODEL : TRANSCRIPTION_MODEL)
   form.append('file', new Blob([copyAudioBuffer(input.audio)], { type: input.mimeType || 'audio/webm' }),
@@ -572,7 +567,31 @@ async function transcribeAudio(
     const keywords = keywordList(input.context)
     for (const keyword of keywords) form.append('keywords[]', keyword)
   }
+  return { url: TRANSCRIPTION_URL, headers: { Authorization: `Bearer ${key}` }, body: form }
+}
 
+async function transcribeAudio(
+  provider: DictationProvider,
+  key: string,
+  input: DictationTranscribeInput,
+  fallback = false,
+  signal?: AbortSignal
+): Promise<TranscriptionAttempt> {
+  if (signal?.aborted) return { ok: false, error: '전사가 취소되었습니다.' }
+  if (!(input.audio instanceof Uint8Array) || input.audio.byteLength === 0) {
+    return { ok: false, error: '녹음 파일이 비어 있습니다.' }
+  }
+  if (input.audio.byteLength > MAX_AUDIO_BYTES) {
+    return { ok: false, error: '녹음 파일이 25MB를 초과했습니다.' }
+  }
+  const diarize = input.diarize === true && !fallback
+  if (input.speakerLimit !== undefined && (!input.diarize || !validSpeakerLimit(input.speakerLimit))) {
+    return { ok: false, error: `대화 인원은 1~${MAX_SPEAKERS}명으로 지정해 주세요.` }
+  }
+  const capacity = provider === 'gemini' ? input.speakerLimit ?? 4 : Math.min(4, input.speakerLimit ?? 4)
+  if (input.diarize && input.knownSpeakers !== undefined && !validSpeakerReferences(input.knownSpeakers, capacity)) {
+    return { ok: false, error: '화자 음성 참조가 올바르지 않습니다. 기록을 다시 열고 녹음해 주세요.' }
+  }
   if (systemSuspended) {
     return {
       ok: false,
@@ -594,14 +613,16 @@ async function transcribeAudio(
   activeSleepAborts.add(abortForSleep)
   const timer = setTimeout(() => ctrl.abort(), diarize ? 600_000 : 120_000)
   try {
-    const response = await fetch(TRANSCRIPTION_URL, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${key}` },
-      body: form,
-      signal: ctrl.signal
-    })
+    const { url, headers, body } = provider === 'gemini'
+      ? geminiRequest(key, input) : openAIRequest(key, input, fallback)
+    // The Gemini inline limit includes base64, voice references and the prompt.
+    if (typeof body === 'string' && Buffer.byteLength(body) > 20_000_000) {
+      return { ok: false, error: 'Gemini 전사 요청이 20MB를 초과했습니다. 녹음 길이를 줄여 주세요.' }
+    }
+    const response = await fetch(url, { method: 'POST', headers, body, signal: ctrl.signal })
     const text = await response.text()
-    if (!response.ok) return transcriptionFailure(text, response.status, response.headers.get('retry-after'))
+    if (!response.ok) return transcriptionFailure(provider, text, response.status, response.headers.get('retry-after'))
+    if (provider === 'gemini') return readGeminiTranscript(text, input)
     let parsed: unknown
     try {
       parsed = JSON.parse(text) as unknown
@@ -631,7 +652,7 @@ async function transcribeAudio(
     const isNetworkError = !signal?.aborted && !ctrl.signal.aborted
     return {
       ok: false,
-      retryable: !signal?.aborted && (interruptedBySleep || isNetworkError),
+      retryable: !signal?.aborted && (interruptedBySleep || isNetworkError || provider === 'gemini'),
       networkError: isNetworkError,
       sleepInterrupted: interruptedBySleep,
       fallbackAllowed: !signal?.aborted,
@@ -640,7 +661,7 @@ async function transcribeAudio(
         : interruptedBySleep
           ? '절전 후 네트워크 재연결을 기다리는 중 전사가 중단되었습니다.'
           : ctrl.signal.aborted
-            ? 'OpenAI 전사 시간 초과'
+            ? provider === 'gemini' ? 'Gemini 전사 시간 초과' : 'OpenAI 전사 시간 초과'
             : error instanceof Error
               ? error.message
               : String(error)
@@ -656,17 +677,19 @@ export async function transcribe(
   input: DictationTranscribeInput,
   signal?: AbortSignal
 ): Promise<DictationTranscribeResult> {
-  const key = await getKey()
+  const settings = await getSettings()
+  const provider = input.provider ?? settings.dictationProvider ?? 'gemini'
+  const { key, status } = readKey(settings, provider)
   if (!key) {
-    const status = await keyStatus()
+    const name = provider === 'gemini' ? 'Gemini' : 'OpenAI'
     return {
       ok: false,
       error:
         status === 'locked'
-          ? 'OpenAI API 키를 복호화할 수 없습니다. 설정에서 다시 입력해 주세요.'
+          ? `${name} API 키를 복호화할 수 없습니다. 설정에서 다시 입력해 주세요.`
           : status === 'unavailable'
-            ? '현재 플랫폼에서는 OpenAI API 키 보관 기능을 사용할 수 없습니다.'
-            : 'OpenAI API 키가 설정되지 않았습니다.'
+            ? `현재 플랫폼에서는 ${name} API 키 보관 기능을 사용할 수 없습니다.`
+            : `${name} API 키가 설정되지 않았습니다.`
     }
   }
   let fallback = false
@@ -693,7 +716,7 @@ export async function transcribe(
       if (!(await waitAbortable(1500, signal))) return { ok: false, error: '전사가 취소되었습니다.' }
     }
     const { retryable, networkError, sleepInterrupted, fallbackAllowed, retryAfterMs = 0, ...result } =
-      await transcribeAudio(key, input, fallback, signal)
+      await transcribeAudio(provider, key, input, fallback, signal)
     if (result.ok) return result
     if (signal?.aborted) return { ok: false, error: '전사가 취소되었습니다.' }
 
@@ -742,11 +765,15 @@ export async function transcribe(
       }
     }
 
-    if (fallback || !fallbackAllowed) return { ...result, ...(retryable ? { retryable: true } : {}) }
-    // Do not ignore a long server cooldown by immediately switching models.
-    if (retryAfterMs > 30_000) return { ...result, error: `${result.error} · ${Math.ceil(retryAfterMs / 1000)}초 후 다시 시도하세요.` }
-    if (retryable && !retried) retried = true
-    else fallback = true
+    // Only an explicitly selected OpenAI session may use the OpenAI fallback.
+    const canFallback = provider === 'openai' && !fallback && fallbackAllowed
+    const canRetry = !fallback && retryable && !retried
+    if (retryable && retryAfterMs > 30_000) {
+      return { ...result, error: `${result.error} · ${Math.ceil(retryAfterMs / 1000)}초 후 다시 시도하세요.` }
+    }
+    if (canRetry) retried = true
+    else if (canFallback) fallback = true
+    else return { ...result, ...(retryable ? { retryable: true } : {}) }
     if (retryable || retryAfterMs > 0) {
       const waitMs = Math.max(retryAfterMs, 1000 * 2 ** attempt + Math.random() * 250)
       if (!(await waitAbortable(waitMs, signal))) return { ok: false, error: '전사가 취소되었습니다.' }

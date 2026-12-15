@@ -4790,6 +4790,7 @@ body {
 }
 .hearing-message-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   color: var(--fg-muted);
@@ -5060,6 +5061,22 @@ body {
 .hearing-dictation-mode {
   white-space: nowrap;
 }
+.hearing-voice-options,
+.hearing-speaker-review {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.hearing-voice-options input[type=number] {
+  width: 54px;
+}
+.hearing-speaker-review {
+  padding: 4px 0;
+  color: var(--warn);
+  font-size: 12px;
+}
 .hearing-detected-speakers {
   display: flex;
   flex-wrap: wrap;
@@ -5067,6 +5084,8 @@ body {
   gap: 8px;
   font-size: 12px;
 }
+.hearing-voice-options input[type=number],
+.hearing-voice-options select,
 .hearing-detected-speakers input,
 .hearing-detected-speakers select {
   padding: 4px;
