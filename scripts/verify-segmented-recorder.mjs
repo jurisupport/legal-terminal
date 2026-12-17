@@ -16,7 +16,7 @@ const helperCode = ts.transpileModule(helperSource, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true }
 }).outputText
 
-function processor(segmentFrames, sampleRate = 16_000) {
+function processor(segmentFrames, sampleRate = 16_000, checkpoints = false) {
   let Processor
   const messages = []
   vm.runInNewContext(workletSource, {
@@ -26,7 +26,7 @@ function processor(segmentFrames, sampleRate = 16_000) {
     },
     registerProcessor(name, value) { assert.equal(name, 'dictation-recorder'); Processor = value }
   })
-  const node = new Processor({ processorOptions: { segmentFrames } })
+  const node = new Processor({ processorOptions: { segmentFrames, checkpoints } })
   return { node, messages, stop: () => node.port.onmessage({ data: 'stop' }) }
 }
 
@@ -91,7 +91,7 @@ vm.runInNewContext(helperCode, {
   AudioWorkletNode: class {
     constructor(context, name, options) {
       assert.equal(name, 'dictation-recorder')
-      assert.equal(options.processorOptions.segmentFrames, 1600)
+      assert.equal(options.processorOptions.segmentFrames, options.processorOptions.checkpoints ? 48000 : 1600)
       this.context = context
       this.messages = []
       this.port = { onmessage: null, postMessage: (data) => this.messages.push(data), close: () => { this.closed = true } }
@@ -145,6 +145,26 @@ const interruptedWait = assert.rejects(interrupted.stop(), /연결이 해제/)
 interrupted.dispose()
 await interruptedWait
 
+// A suspended audio thread stops replying after two full seconds.
+const preview = processor(48000, 16000, true)
+const tone = Float32Array.from({ length: 40200 }, (_, i) => Math.sin(i / 9))
+preview.node.process([[tone]])
+assert.deepEqual(preview.messages.map(m => m.offset), [0, 1])
+assert.deepEqual(preview.messages.flatMap(m => readPcm(m, 16000)), Array.from(tone.subarray(0, 32000), pcm))
+const emergency = []
+const checkpoints = []
+const interruptedCapture = await createSegmentedRecorder(context, source, 3, data => emergency.push(data),
+  error => { throw error }, chunk => checkpoints.push(chunk))
+for (const data of preview.messages) nodes.at(-1).port.onmessage({ data })
+const lostAck = assert.rejects(interruptedCapture.stop(), /연결이 해제/)
+interruptedCapture.dispose()
+await lostAck
+assert.equal(emergency.length, 1)
+assert.equal(emergency[0].final, true)
+assert.deepEqual(readPcm(emergency[0], 16000), Array.from(tone.subarray(0, 32000), pcm))
+assert.equal(checkpoints.length, 2)
+preview.stop()
+assert.deepEqual(readPcm(preview.messages.at(-2), 16000), Array.from(tone, pcm), 'Normal stop includes fractional tail')
 const failedLoadContext = { ...context, audioWorklet: { async addModule() { throw new Error('module failed') } } }
 await assert.rejects(create(failedLoadContext), /module failed/)
 assert.deepEqual(revoked, urls, 'Release the Blob URL even on module load failure')
@@ -172,11 +192,14 @@ try {
     source.buffer.getChannelData(0).fill(0.25)
     source.buffer.getChannelData(1).fill(0.75)
     const segments = []
+    const ticks = []
     const recorder = await exports.createSegmentedRecorder(context, source, segmentSeconds,
-      (segment) => segments.push(segment), (error) => { throw error })
+      (segment) => segments.push(segment), (error) => { throw error }, chunk => ticks.push(chunk))
     source.start()
     const output = await context.startRendering()
     await Promise.race([recorder.stop(), new Promise((_, reject) => setTimeout(() => reject(Error('Stop acknowledgement timed out')), 5000))])
+    if (ticks.length !== 238 || ticks.some((chunk, i) => chunk.offset !== i % 119 ||
+      chunk.startSeconds !== Math.floor(i / 119) * 120 || chunk.audio.length !== 32044)) throw Error('Checkpoint boundary error')
     if (output.getChannelData(0).some((value) => value !== 0)) throw Error('Microphone audio leaked into the output')
     let frames = 0
     for (const segment of segments) {

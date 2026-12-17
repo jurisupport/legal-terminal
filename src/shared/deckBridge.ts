@@ -1,4 +1,4 @@
-import type { SessionBoardLane, SessionBoardQuickFilter, SessionBoardView } from './sessionBoard'
+import type { SessionBoardLane, SessionBoardQuickFilter, SessionBoardTarget, SessionBoardView } from './sessionBoard'
 import type { TodoFilter } from './todoSummary'
 
 export const DECK_BRIDGE_DEFAULT_PORT = 17420
@@ -200,14 +200,7 @@ export type DeckActionCommand =
   | { type: 'close_board' }
   | { type: 'toggle_board'; view?: SessionBoardView }
   | { type: 'board_set_filter'; quickFilter: SessionBoardQuickFilter }
-  | {
-      type: 'board_toggle_done'
-      overrideKey: string
-      done: boolean
-      sessionId?: string
-      tabId?: string
-      lastTs?: number
-    }
+  | (SessionBoardTarget & { type: 'board_toggle_done'; done: boolean })
   | { type: 'todo_start'; todoId: string }
   | { type: 'todo_set_status'; todoId: string; status: 'pending' | 'in_progress' | 'completed' }
   | { type: 'todo_manual_next'; todoId: string }
@@ -220,5 +213,5 @@ export const DECK_BOARD_STATE_EVENT = 'lt:deck-board-state'
 export interface DeckBoardControlDetail {
   view?: SessionBoardView
   quickFilter?: SessionBoardQuickFilter
-  toggleDone?: { overrideKey: string; done: boolean }
+  toggleDone?: SessionBoardTarget & { done: boolean }
 }

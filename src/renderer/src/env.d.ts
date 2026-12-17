@@ -2,7 +2,7 @@
 import type { SharedUiOperation, SharedUiResult } from '../../shared/sharedUiState'
 import type { SpeakerReviewInput, SpeakerReviewResult, DictationKeyStatus, DictationProvider, DictationTranscribeInput, DictationTranscribeResult } from '../../shared/dictation'
 export type { DictationContext, DictationSegment, DictationTranscribeInput, DictationTranscribeResult } from '../../shared/dictation'
-import type { DictationBackup, DictationBackupQuery } from '../../shared/dictationRecovery'
+import type { DictationBackup, DictationBackupQuery, DictationCheckpoint } from '../../shared/dictationRecovery'
 import type { ClaudeRemoteControlApi, RemoteControlConnection } from '../../shared/claudeRemoteControl'
 import type { CaseManagementState, CaseManagementPatch } from '../../shared/caseManagement'
 import type { BoardApi } from '../../shared/workBoard'
@@ -1020,6 +1020,7 @@ export interface LtApi {
     newWindow: (opts?: NewWindowOptions) => Promise<void>
     closeWindow: () => Promise<void>
     forceCloseWindow: () => Promise<void>
+    cancelWindowClose: () => void
     setWindowTitle: (title: string) => Promise<void>
     requestAttention: (reason?: 'done' | 'question') => void
     notify: (payload: { termId: string; title: string; body: string; urgency: 'done' | 'question' }) => void
@@ -1062,6 +1063,7 @@ export interface LtApi {
     setKey: (key: string, provider: DictationProvider) => Promise<void>
     reviewSpeakers: (input: SpeakerReviewInput) => Promise<SpeakerReviewResult>
     transcribe: (input: DictationTranscribeInput) => Promise<DictationTranscribeResult>
+    checkpoint: (chunk: DictationCheckpoint) => Promise<void>
     backup: (input: DictationBackup) => Promise<void>
     backups: (query: DictationBackupQuery) => Promise<DictationBackup[]>
     removeBackup: (id: string) => Promise<void>

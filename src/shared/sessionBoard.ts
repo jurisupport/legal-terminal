@@ -8,8 +8,7 @@ export type SessionBoardQuickFilter = 'all' | 'running' | 'review' | 'done'
 
 /**
  * 사용자가 보드에서 수동으로 지정한 상태(로컬 영속화).
- * - doneAt: 이 시각(ms)까지의 활동에 대해 사용자가 '완료 처리'함. 이후 새 활동이 생기면 자동으로 다시 '진행 중/확인 필요'로 복귀.
- * - reopenedAt: 닫힌 과거 세션을 사용자가 '다시 확인'으로 꺼내 놓은 시각.
+ * at은 사용자가 '완료' 또는 '다시 확인'으로 지정한 시각(ms). 이후 새 활동이 생기면 자동으로 복귀.
  */
 export interface SessionBoardOverride {
   state: 'done' | 'review'
@@ -17,6 +16,28 @@ export interface SessionBoardOverride {
 }
 
 export type SessionBoardOverrides = Record<string, SessionBoardOverride>
+
+export interface SessionBoardTarget {
+  overrideKey: string
+  sessionId?: string
+  tabId?: string
+  lastTs?: number
+}
+
+// 덱에서 보드 창을 닫은 채 완료해도 앱에서 직접 누른 것과 같은 키를 저장한다.
+export function setSessionBoardOverride(
+  current: SessionBoardOverrides,
+  target: SessionBoardTarget,
+  state: SessionBoardOverride['state'],
+  now = Date.now()
+): SessionBoardOverrides {
+  const at = Math.max(now, typeof target.lastTs === 'number' && Number.isFinite(target.lastTs) ? target.lastTs : 0)
+  const entry = { state, at }
+  const patch: SessionBoardOverrides = { [target.overrideKey]: entry }
+  if (target.sessionId) patch[`sid:${target.sessionId}`] = entry
+  if (target.tabId) patch[`tab:${target.tabId}`] = entry
+  return mergeSessionBoardOverrides(current, patch)
+}
 
 export interface DeviceLiveSnapshotsBucket {
   updatedAt: number
@@ -245,12 +266,9 @@ function classifyLiveSession(
     return { lane: 'running', badge: 'AI 작업 중', tone: 'running', attention: false, manuallyCompleted: false }
   }
 
-  // 사용자가 직접 '완료 처리'했고, 그 이후 새 활동이나 질문/오류가 없으면 '완료' 유지
-  const doneOverrideActive =
-    override?.state === 'done' &&
-    lastTs <= override.at + 2000 &&
-    live.status !== 'question' &&
-    live.status !== 'error'
+  // 이미 확인한 질문·오류도 완료할 수 있다. 새 알림에는 일반 결과의 시각 오차 허용을 적용하지 않는다.
+  const graceMs = live.status === 'question' || live.status === 'error' ? 0 : 2000
+  const doneOverrideActive = override?.state === 'done' && lastTs <= override.at + graceMs
 
   if (doneOverrideActive) {
     return { lane: 'done', badge: '완료', tone: 'done', attention: false, manuallyCompleted: true }
@@ -456,7 +474,6 @@ export function extractOtherDeviceLiveSnapshots(
       if (snap.deviceId && localDeviceId && snap.deviceId === localDeviceId) continue
       // Snapshots on a remote host that already carry a profileId belong to a third SSH host, not this host.
       if (opts.profileId && snap.profileId) continue
-      const effectiveUpdatedAt = Math.max(snap.updatedAt ?? 0, bucketUpdatedAt || 0) || undefined
       const workingStale =
         snap.status === 'working' &&
         bucketUpdatedAt > 0 &&
@@ -470,7 +487,6 @@ export function extractOtherDeviceLiveSnapshots(
         profileId: opts.profileId ?? snap.profileId,
         sshLabel: opts.sshLabel ?? snap.sshLabel,
         status: workingStale ? 'idle' : snap.status,
-        updatedAt: snap.updatedAt ?? effectiveUpdatedAt,
         remoteLive: true,
         deviceId: deviceId || snap.deviceId,
         syncedAt: bucketUpdatedAt || now
@@ -568,7 +584,7 @@ export function extractMobileWorkspaceLiveSnapshots(
       if (!rawCwd) continue
       const cwd = opts.profileId ? stripRemoteUriPrefix(rawCwd) : rawCwd
       if (opts.profileId && !cwd.startsWith('/')) continue
-      const updatedAt = num(tab.updatedAt) ?? num(tab.lastPromptAt) ?? (savedAt || undefined)
+      const updatedAt = num(tab.updatedAt) ?? num(tab.lastPromptAt)
       const title = str(tab.sessionTitle) ?? str(tab.title) ?? wsLabel ?? pathLeaf(cwd)
       if (!sessionId && (!title || title === '새 대화')) continue
       const provider = str(tab.agentProvider) ?? str(tab.provider)
@@ -633,8 +649,9 @@ export function mergeLiveSessionSnapshots(
     const matchIdx = (sidKey !== undefined ? bySessionId.get(sidKey) : undefined) ?? byTab.get(tabKey)
     if (matchIdx !== undefined) {
       const cur = out[matchIdx]
-      const remTs = rem.updatedAt ?? rem.syncedAt ?? 0
-      const curTs = cur.updatedAt ?? cur.createdAt ?? 0
+      // 동기화와 탭 복원은 대화 활동이 아니다. syncedAt은 데이터의 신선도 판단에만 쓴다.
+      const remTs = rem.updatedAt ?? 0
+      const curTs = cur.updatedAt ?? 0
       const adoptStatus =
         (remTs > curTs + 1000 && statusUrgencyRank(rem.status) >= statusUrgencyRank(cur.status)) ||
         (cur.status === 'idle' && (rem.status === 'working' || rem.status === 'question' || rem.status === 'error'))
@@ -733,14 +750,17 @@ export function buildSessionBoardItems(
     const overrideKey = resolvedSessionId
       ? `session:${live.profileId || matchedLog?.profileId || 'local'}:${resolvedSessionId}`
       : `tab:${live.tabId}`
-    const activityTs = Math.max(live.updatedAt ?? 0, matchedLog?.lastTs ?? 0, live.createdAt ?? 0)
+    // 기존 대화를 새 탭에서 열어도 완료 상태를 유지한다.
+    const restoredIdle = resolvedSessionId && live.status === 'idle'
+    const activityTs = Math.max(live.updatedAt ?? 0, matchedLog?.lastTs ?? 0) ||
+      (restoredIdle ? 0 : live.createdAt ?? 0)
     const override = resolveOverride(overrides, [
       overrideKey,
       resolvedSessionId ? `sid:${resolvedSessionId}` : undefined,
       resolvedSessionId ? `session:local:${resolvedSessionId}` : undefined,
       `tab:${live.tabId}`
     ])
-    const lastTs = activityTs || live.syncedAt || override?.at || now
+    const lastTs = activityTs || live.createdAt || override?.at || live.syncedAt || now
     const classified = classifyLiveSession(live, activityTs, override)
     const displayTitle =
       live.sessionTitle?.trim() ||

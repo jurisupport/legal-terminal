@@ -28,6 +28,8 @@ const DICTATION_MAX_MS = 80 * 60_000
 const DICTATION_SEGMENT_SECONDS = 120
 
 interface DictationClip {
+  captureId?: string
+  onSaved?: (ok: boolean) => void
   provider: DictationProvider
   audio: Uint8Array
   mimeType: string
@@ -882,6 +884,8 @@ export default function HearingRecordPanel({
   const service = (dictationState === 'idle' ? dictationProvider : recordingProvider) === 'gemini' ? 'Google Gemini' : 'OpenAI'
   const [dictationSeconds, setDictationSeconds] = useState(0)
   const [dictationMessage, setDictationMessage] = useState('')
+  const [audioStatus, setAudioStatus] = useState('')
+  const autoAttemptedRef = useRef(new Set<string>())
   const [dictationBackups, setDictationBackups] = useState<DictationBackup[]>([])
   const [diarize, setDiarize] = useState(false)
   const [countMode, setCountMode] = useState<'auto' | '2' | '3' | 'custom'>('auto')
@@ -959,6 +963,7 @@ export default function HearingRecordPanel({
   }, [record])
 
   useEffect(() => {
+    setAudioStatus('')
     memoToggledByUserRef.current = false
     setMemoOpen(diarize || !!latestRecordRef.current.memo?.trim())
     const limit = [...latestRecordRef.current.entries].reverse().find(item => item.recording)?.recording?.speakerLimit
@@ -1027,7 +1032,7 @@ export default function HearingRecordPanel({
       // Keep cancellation marks even if the user switches records while this request is queued.
       const deletedEntryIds = deletedEntryIdsRef.current
       const entry: HearingEntry = recovered ? currentRecord.entries.find((item) => item.id === recovered.id)! : {
-        id: newId('entry'),
+        id: session.captureId ?? newId('entry'),
         speakerId: currentRecord.activeSpeakerId,
         text: session.diarize ? '' : selection.value,
         createdAt: new Date(session.startedAt).toISOString(),
@@ -1060,6 +1065,7 @@ export default function HearingRecordPanel({
           if (audio.byteLength === 0) throw new Error('녹음된 음성이 없습니다.')
           // Persist before the diarization queue too; waiting recordings must survive an app exit.
           await window.lt.dictation.backup(recovered ?? {
+            autoRecover: !!session.captureId,
             id: entry.id,
             recordId: currentRecord.id,
             recordPath: recordPath ?? (draftsDir ? buildHearingRecordPath(draftsDir, currentRecord.case, currentRecord.hearing) : undefined),
@@ -1067,7 +1073,11 @@ export default function HearingRecordPanel({
             recordJson: JSON.stringify({ ...currentRecord, entries: [...currentRecord.entries, entry] }),
             selection, startedAt: session.startedAt,
             input: { provider: session.provider, audio, mimeType, diarize: session.diarize, speakerLimit: session.speakerLimit }
+          }).catch(error => {
+            session.onSaved?.(false)
+            throw error
           })
+          session.onSaved?.(true)
           if (session.diarize) await previousDiarization
           if (deletedEntryIds.has(entry.id)) {
             await window.lt.dictation.removeBackup(entry.id)
@@ -1273,6 +1283,7 @@ export default function HearingRecordPanel({
     const generation = ++recordingGenerationRef.current
     setRecordingProvider(dictationProvider)
     setDictationState('starting')
+    setAudioStatus('')
     setDictationMessage('마이크 권한 확인 중…')
     try {
       const keyStatus = await window.lt.dictation.keyStatus(dictationProvider)
@@ -1313,14 +1324,29 @@ export default function HearingRecordPanel({
       setReviewMessage('')
       const review = diarize && reviewEnabled && dictationProvider === 'gemini' ? new SpeakerReview() : undefined
       const recordId = latestRecordRef.current.id
+      let captureId = newId('capture')
+      let lastSaved = -1
+      const reportSaved = (seconds: number, complete: boolean) => {
+        if (generation !== recordingGenerationRef.current || seconds < lastSaved) return
+        lastSaved = seconds
+        setAudioStatus(complete ? '음성 저장 완료' : `로컬 저장 ${formatDuration(Math.floor(seconds))}까지`)
+      }
       const recorder = await createSegmentedRecorder(audioContext, source, DICTATION_SEGMENT_SECONDS, (segment) => {
-        const selection = segment.final ? dictationSelectionRef.current :
+        const selection = segment.final && dictationStoppingRef.current ? dictationSelectionRef.current :
           { value: '', start: 0, end: 0, message: '2분 구간 자동 전사 중...' }
         if (segment.final && !diarize && latestDraftRef.current === selection.value) {
           latestDraftRef.current = ''
           setDraft('')
         }
-        void transcribeDictation({ provider: dictationProvider, audio: segment.audio, mimeType: 'audio/wav', diarize, speakerLimit, review,
+        const id = captureId
+        captureId = newId('capture')
+        const end = segment.startSeconds + Math.max(0, segment.audio.length - 44) / (audioContext.sampleRate * 2)
+        if (segment.final) setAudioStatus('마지막 구간 저장 중…')
+        void transcribeDictation({ captureId: id, onSaved: ok => {
+          if (ok) reportSaved(end, segment.final)
+          else if (generation === recordingGenerationRef.current) setAudioStatus('음성 저장 실패 · 전사 재시도를 눌러 주세요.')
+        },
+          provider: dictationProvider, audio: segment.audio, mimeType: 'audio/wav', diarize, speakerLimit, review,
           startedAt: startedAt + segment.startSeconds * 1000, selection })
       }, (error) => {
         recorderRef.current?.dispose()
@@ -1330,6 +1356,30 @@ export default function HearingRecordPanel({
         releaseDictationMedia()
         setDictationState('idle')
         setDictationMessage(`마이크 녹음 오류: ${error.message}`)
+      }, ({ audio, offset, startSeconds }) => {
+        const id = captureId
+        const current = latestRecordRef.current
+        const start = startedAt + startSeconds * 1000
+        const entry: HearingEntry = {
+          id, recoveryId: id, speakerId: current.activeSpeakerId, text: '',
+          createdAt: new Date(start).toISOString(),
+          dictation: { status: 'transcribing', message: '중단된 녹음 복구 중…' }
+        }
+        void window.lt.dictation.checkpoint({
+          id, audio, offset,
+          metadata: offset === 0 ? {
+            id, recordId: current.id, startedAt: start,
+            recordPath: recordPath ?? (draftsDir ? buildHearingRecordPath(draftsDir, current.case, current.hearing) : undefined),
+            caseKey: dictationBackupCaseKey(current, draftsDir, recordPath ?? initialPath),
+            recordJson: JSON.stringify({ ...current, entries: [...current.entries, entry] }),
+            selection: { value: '', start: 0, end: 0, message: '중단된 녹음 복구 중…' },
+            input: { provider: dictationProvider, mimeType: 'audio/wav', diarize, speakerLimit }
+          } : undefined
+        }).then(() => reportSaved(startSeconds + offset + 1, false)).catch(() => {
+          if (generation === recordingGenerationRef.current && captureId === id) {
+            setAudioStatus('로컬 임시 저장 실패 · 녹음을 정지하고 저장 상태를 확인하세요.')
+          }
+        })
       })
       if (generation !== recordingGenerationRef.current) {
         recorder.dispose()
@@ -1381,7 +1431,7 @@ export default function HearingRecordPanel({
       dictationStartingRef.current = false
     }
   }, [diarize, dictationProvider, dictationState, finishRecordingReview, releaseDictationMedia, reviewEnabled,
-    runReview, speakerLimit, stopDictation, transcribeDictation])
+    draftsDir, initialPath, recordPath, runReview, speakerLimit, stopDictation, transcribeDictation])
 
   useEffect(() => {
     const toggleDictation = (event: globalThis.KeyboardEvent): void => {
@@ -1433,13 +1483,9 @@ export default function HearingRecordPanel({
       }
     }
     const handlePowerResume = (): void => {
+      // A missed suspend event must not leave the microphone recording after wake.
       if (recorderRef.current && !dictationStoppingRef.current) {
-        const ended = streamRef.current?.getAudioTracks().some((track) => track.readyState === 'ended')
-        if (ended) {
-          void stopDictation('절전 후 마이크 연결이 종료되어 전사 중...')
-        } else if (audioContextRef.current?.state === 'suspended') {
-          void audioContextRef.current.resume().catch(() => {})
-        }
+        void stopDictation('절전 직전까지의 음성을 전사 중...')
       }
       scheduleAutoRetry(2000)
     }
@@ -1539,6 +1585,14 @@ export default function HearingRecordPanel({
         .catch(() => ({ ok: false as const, error: 'stat failed' }))
       if (loadedPathRef.current !== path) return
       if (!stat.ok) {
+        // A disconnected SSH host must never be treated as an empty hearing.
+        if (path.startsWith('ssh://') && !/ENOENT|no such file|file not found|^missing$/i.test(stat.error ?? '')) {
+          setRecordPath(path)
+          updateLoadState('error')
+          setSaveStatus('error')
+          setSaveMessage('원격 기록 확인 실패 · 재연결 후 다시 불러옵니다.')
+          return
+        }
         // 파일이 아직 없다 → 새 기록으로 시작
         const pending = latestRecordRef.current
         const base = createInitialRecord(initialCase, initialHearing)
@@ -1659,38 +1713,51 @@ export default function HearingRecordPanel({
   useEffect(() => {
     if (loadState !== 'idle') return
     let cancelled = false
-    void window.lt.dictation.backups({ caseKey: backupCaseKey }).then((backups) => {
+    const refresh = () => void window.lt.dictation.backups({ caseKey: backupCaseKey }).then((backups) => {
       if (!cancelled) setDictationBackups(backups)
     }).catch(() => {
       if (!cancelled) setDictationMessage('저장된 음성을 불러오지 못했습니다. 기록을 다시 열어 주세요.')
     })
-    return () => { cancelled = true }
-  }, [backupCaseKey, loadState, recordPath])
+    refresh()
+    window.addEventListener('online', refresh)
+    return () => {
+      cancelled = true
+      window.removeEventListener('online', refresh)
+    }
+  }, [backupCaseKey, loadState, recordPath, record.id])
 
-  const recoverDictation = async (backup: DictationBackup): Promise<void> => {
+  const recoverDictation = async (backup: DictationBackup, automatic = false): Promise<void> => {
     if (pendingDictationsRef.current.has(backup.id)) return
     try {
       if (!latestRecordRef.current.entries.some((entry) => entry.id === backup.id)) {
-        if (dictationBusy || !await flushAutoSave()) return
+        if (dictationBusy || (!automatic && !await flushAutoSave())) return
         const snapshot = sanitizeRecord(JSON.parse(backup.recordJson))
         const targetPath = backup.recordPath ?? (draftsDir
           ? buildHearingRecordPath(draftsDir, snapshot.case, snapshot.hearing) : undefined)
         if (targetPath && targetPath !== recordPath) {
+          if (automatic) return
           await loadFromPath(targetPath)
           if (loadStateRef.current !== 'idle') return
         }
         if (latestRecordRef.current.entries.some((entry) =>
           (entry.id === backup.id || entry.recording?.id === backup.id) && !entry.dictation)) return
+        const target = latestRecordRef.current
+        if (target.id !== backup.recordId && (lastSavedSourceStampRef.current || recordHasContent(target))) {
+          throw new Error('원본 기록과 현재 기록이 달라 음성을 보존했습니다.')
+        }
         const entry = snapshot.entries.find((item) => item.id === backup.id)
         if (!entry) throw new Error('복구할 전사 기록을 찾을 수 없습니다.')
         touch((current) => {
           if (current.entries.some((item) => item.id === backup.id)) return current
-          if (!recordHasContent(current)) return snapshot
+          if (current.id !== backup.recordId && !recordHasContent(current)) return snapshot
+          const entries = [...current.entries]
+          const next = entries.findIndex(item => Date.parse(item.createdAt) > backup.startedAt)
+          entries.splice(next < 0 ? entries.length : next, 0, entry)
           return {
             ...current,
             speakers: [...current.speakers, ...snapshot.speakers.filter((speaker) =>
               !current.speakers.some((item) => item.id === speaker.id))],
-            entries: [...current.entries, entry]
+            entries
           }
         })
       }
@@ -1700,6 +1767,40 @@ export default function HearingRecordPanel({
       setDictationMessage(`전사 복구 실패: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
+
+  // Recover one clip at a time, only into its own hearing. Older backups without
+  // a matching failed row remain available through the explicit recovery button.
+  useEffect(() => {
+    if (loadState !== 'idle' || dictationBusy || !navigator.onLine) return
+    const backup = dictationBackups.find(item => {
+      if (item.caseKey !== backupCaseKey || autoAttemptedRef.current.has(item.id) ||
+          deletedEntryIdsRef.current.has(item.id) || retryDictationsRef.current.has(item.id) ||
+          pendingDictationsRef.current.has(item.id)) return false
+      const entry = record.entries.find(e => e.id === item.id || e.recording?.id === item.id)
+      if (entry) return item.recordId === record.id && entry.recoveryId === item.id && entry.dictation?.status === 'error'
+      if (!item.autoRecover || !recordPath || item.recordPath !== recordPath) return false
+      return item.recordId === record.id || (!hasContent && !lastSavedSourceStampRef.current && !record.memo)
+    })
+    if (!backup) return
+    autoAttemptedRef.current.add(backup.id)
+    void recoverDictation(backup, true)
+  })
+
+  useEffect(() => {
+    if (!recordPath?.startsWith('ssh://') || saveStatus !== 'error') return
+    const retry = () => {
+      if (loadStateRef.current === 'error') void loadFromPath(recordPath)
+      else if (loadStateRef.current === 'idle') void flushAutoSave()
+    }
+    const timer = window.setInterval(retry, 15_000)
+    window.addEventListener('online', retry)
+    const offResume = window.lt.dictation.onPowerResume?.(retry)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('online', retry)
+      offResume?.()
+    }
+  }, [recordPath, saveStatus, loadState, flushAutoSave, loadFromPath])
 
   useEffect(() => {
     const flushWhenHidden = (): void => {
@@ -2800,9 +2901,14 @@ export default function HearingRecordPanel({
               {diarize
                 ? `대화 인원은 자동으로 생성할 화자 수의 상한입니다. 불확실한 발언은 개별 확인하세요. 이 기록을 열어 둔 동안 최대 ${validSpeakerLimit(speakerLimit) ? (service === 'Google Gemini' ? speakerLimit : Math.min(4, speakerLimit)) : 4}명의 목소리를 참고합니다. · `
                 : 'Ctrl/Cmd+Shift+D: 시작·정지 · '}
-              2분마다 자동 전사 · 녹음은 계속 유지 · 정지하면 남은 구간 전사 · 최대 80분 · 음성과 화자 비교용 표본은 {service} API로 전송 · 관련 법령·고지 절차 확인
+              1초마다 로컬 저장 · 2분마다 자동 전사 · 정지·절전 시 남은 구간 전사 · 중단된 녹음은 재시작 후 복구 · 최대 80분 · 음성과 화자 비교용 표본은 {service} API로 전송 · 관련 법령·고지 절차 확인
             </div>
           </details>
+          {audioStatus && <span>{audioStatus}</span>}
+          {dictationState === 'idle' && record.entries.some(entry => entry.recoveryId) && (
+            <span>{record.entries.some(entry => entry.dictation?.status === 'transcribing') ? '전사 중'
+              : record.entries.some(entry => entry.dictation?.status === 'error') ? '미완료 전사 있음' : '전사 완료'}</span>
+          )}
           {dictationMessage && (
             <strong role="status" aria-live="polite">
               {dictationMessage}

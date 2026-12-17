@@ -1021,12 +1021,8 @@ try {
       })
     }, recoveryPath)
     await shellPanel.waitFor({ state: 'visible' })
-    if (savedRow) {
-      await composer.fill('복구와 별개인 새 메모')
-      await messages.last().getByRole('button', { name: '전사 재시도', exact: true }).click()
-    } else {
-      await shellPanel.getByRole('button', { name: /음성 복구$/ }).last().click()
-    }
+    // Both an interrupted row and a missing last row recover without a manual click.
+    if (savedRow) await composer.fill('복구와 별개인 새 메모')
     await resolveDictation(recoveryIndex + 1, { ok: true, text: '재시작 후 복구된 발언' })
     await page.waitForFunction(() => document.querySelector('.hearing-message:last-child textarea')?.value === '다시 열어도 남을 초안 재시작 후 복구된 발언')
     if (savedRow) assert.equal(await composer.inputValue(), '복구와 별개인 새 메모')

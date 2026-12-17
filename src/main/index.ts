@@ -42,8 +42,8 @@ import {
   notifyDictationPowerResume
 } from './dictation'
 import type { DictationProvider, DictationTranscribeInput, SpeakerReviewInput } from '../shared/dictation'
-import { saveDictationBackup, listDictationBackups, removeDictationBackup, transcribeWithBackup } from './dictationRecovery'
-import type { DictationBackup, DictationBackupQuery } from '../shared/dictationRecovery'
+import { appendDictationCheckpoint, resumeInterruptedDictations, saveDictationBackup, listDictationBackups, removeDictationBackup, transcribeWithBackup } from './dictationRecovery'
+import type { DictationBackup, DictationBackupQuery, DictationCheckpoint } from '../shared/dictationRecovery'
 import { parseCompareVersionPath } from '../shared/compareMode'
 import {
   getPairing,
@@ -152,6 +152,8 @@ const dockBounceByWindow = new Map<number, number>()
 // 터미널/에이전트별 OS 네이티브 알림 — 같은 터미널의 새 알림이 이전 것을 대체한다
 const nativeNotifications = new Map<string, Notification>()
 const forceClosingWindowIds = new Set<number>()
+const workspaceWindows = new Set<BrowserWindow>()
+let quitRequested = false
 const GITHUB_PROJECT_URL = 'https://github.com/jurisupport/legal-terminal'
 const DEFAULT_WINDOW_TITLE = 'legal-terminal'
 
@@ -290,10 +292,17 @@ function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boo
   })
 
   if (setMain) mainWindow = win
+  quitRequested = false
+  workspaceWindows.add(win)
   const observerId = win.webContents.id
   win.webContents.once('destroyed', () => releaseWorkspaceAgentTabs(observerId))
 
   let closeGuardReady = false
+  win.webContents.ipc.on('window:closeGuardReady', (_event, ready: boolean) => {
+    closeGuardReady = ready
+  })
+  win.webContents.ipc.on('window:cancelClose', () => { quitRequested = false })
+  win.webContents.on('did-navigate', () => { closeGuardReady = false })
   let lastRendererRecoveryAt = 0
   let rendererRecoveryRequested = false
   let unresponsiveDialogOpen = false
@@ -313,6 +322,10 @@ function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boo
     win.webContents.send('app:closeWindowRequested')
   })
   win.on('closed', () => {
+    workspaceWindows.delete(win)
+    if (quitRequested && !workspaceWindows.size) setImmediate(() => {
+      if (quitRequested && !workspaceWindows.size) app.quit()
+    })
     stopWindowAttention(win)
     forceClosingWindowIds.delete(win.id)
     if (mainWindow === win) mainWindow = null
@@ -443,7 +456,6 @@ function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boo
   }
   win.on('ready-to-show', revealWindow)
   win.webContents.on('did-finish-load', () => {
-    closeGuardReady = true
     setTimeout(revealWindow, 0)
   })
   setTimeout(revealWindow, 3000)
@@ -1216,6 +1228,7 @@ ipcMain.handle('dictation:keyStatus', (_e, provider: DictationProvider) => dicta
 ipcMain.handle('dictation:setKey', (_e, key: string, provider: DictationProvider) => setDictationKey(key, provider))
 ipcMain.handle('dictation:reviewSpeakers', (_e, input: SpeakerReviewInput) => reviewSpeakers(input))
 ipcMain.handle('dictation:transcribe', (_e, input: DictationTranscribeInput) => transcribeWithBackup(input))
+ipcMain.handle('dictation:checkpoint', (event, chunk: DictationCheckpoint) => appendDictationCheckpoint(chunk, event.sender))
 ipcMain.handle('dictation:backup', (_e, input: DictationBackup) => saveDictationBackup(input))
 ipcMain.handle('dictation:backups', (_e, query: DictationBackupQuery) => listDictationBackups(query))
 ipcMain.handle('dictation:removeBackup', (_e, id: string) => removeDictationBackup(id))
@@ -3271,7 +3284,19 @@ ipcMain.on('pty:kill', (_e, { id }: { id: string }) => killPty(id))
 
 let stopWorkBoards: (() => void) | undefined
 let stopDeckBridge: (() => void) | undefined
-app.on('before-quit', () => {
+// Electron cancels quit when a window defers its close for the renderer's save prompt.
+// Close each workspace through that guard, then resume quit after the last one closes.
+app.on('before-quit', (event) => {
+  if (!workspaceWindows.size) return
+  event.preventDefault()
+  if (quitRequested) return
+  quitRequested = true
+  for (const win of [...workspaceWindows]) {
+    if (!win.isDestroyed()) win.close()
+  }
+})
+
+app.on('will-quit', () => {
   flushDefaultSessionStorageNow()
   stopDeckBridge?.()
   stopWorkBoards?.()
@@ -3293,6 +3318,7 @@ app.whenReady().then(() => {
     appVersion: app.getVersion()
   })
   setDictationOnlineCheck(() => net.isOnline())
+  void resumeInterruptedDictations().catch(error => console.warn('녹음 복구 목록 확인 실패', error))
   powerMonitor.on('suspend', () => {
     notifyDictationPowerSuspend()
     for (const win of BrowserWindow.getAllWindows()) {
@@ -3364,5 +3390,5 @@ app.whenReady().then(() => {
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit()
+  if (!quitRequested && process.platform !== 'darwin') app.quit()
 })

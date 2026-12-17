@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import assert from 'node:assert/strict'
 import * as dictationTypes from '../src/shared/dictation.ts'
 import * as fs from 'node:fs/promises'
@@ -195,6 +196,102 @@ try {
   assert.equal((await api.transcribeWithBackup(original.input)).error, 'direct API result')
   assert.equal(calls.length, directCalls + 1, 'Callers without backupId retain the original transcription path')
   assert.equal((await fs.readdir(directory)).some((name) => name.endsWith('.tmp')), false)
+  // Capture a short stream, then kill the app before stop, including a torn last sample.
+  const owner = new EventEmitter()
+  owner.isDestroyed = () => false
+  const wavSecond = Buffer.alloc(32044)
+  wavSecond.write('RIFF')
+  wavSecond.write('WAVEfmt ', 8)
+  wavSecond.write('data', 36)
+  for (const [offset, value] of [[4, 32036], [16, 16], [24, 16000], [28, 32000], [40, 32000]]) wavSecond.writeUInt32LE(value, offset)
+  for (const [offset, value] of [[20, 1], [22, 1], [32, 2], [34, 16]]) wavSecond.writeUInt16LE(value, offset)
+  function tick(id, offset) {
+    const audio = Buffer.from(wavSecond)
+    audio.fill(offset + 1, 44)
+    const metadata = backup(id, { caseKey: 'crash', input: { mimeType: 'audio/wav', provider: 'gemini', diarize: true } })
+    return { id, offset, audio, ...(offset ? {} : { metadata }) }
+  }
+  const crash = 'capture-crash'
+  await Promise.all([0, 1, 2].map(offset => api.appendDictationCheckpoint(tick(crash, offset), owner)))
+  const journal = path.join(directory, crash + '.part')
+  if (process.platform !== 'win32') assert.equal((await fs.stat(journal)).mode & 0o777, 0o600)
+  assert.equal((await api.listDictationBackups({ caseKey: 'crash' })).length, 0, 'Live journal is never transcribed')
+  await assert.rejects(api.appendDictationCheckpoint(tick(crash, 4), owner))
+  await assert.rejects(api.appendDictationCheckpoint(tick(crash, 2), owner))
+  await assert.rejects(api.appendDictationCheckpoint(tick('../escape', 0), owner))
+  await assert.rejects(api.appendDictationCheckpoint({ ...tick('bad', 0), audio: new Uint8Array(32044) }, owner))
+  await fs.appendFile(journal, Buffer.from([4, 4, 4]))
+  api = load()
+  response = async () => success
+  const beforeRestart = calls.length
+  await Promise.all([api.resumeInterruptedDictations(), api.listDictationBackups({ caseKey: 'crash' })])
+  const [restored] = await api.listDictationBackups({ caseKey: 'crash' })
+  assert.equal(restored.id, crash)
+  assert.equal(restored.autoRecover, true)
+  const wav = Buffer.from(restored.input.audio)
+  assert.equal(wav.readUInt32LE(4), wav.length - 8)
+  assert.equal(wav.readUInt32LE(40), 96002)
+  assert.deepEqual(wav.subarray(44), Buffer.concat([1, 2, 3].map(value => Buffer.alloc(32000, value)).concat([Buffer.from([4, 4])])))
+  assert.equal(calls.length, beforeRestart + 1)
+  assert.equal(calls.at(-1).provider, 'gemini')
+  assert.deepEqual(Buffer.from(calls.at(-1).audio), wav)
+  api = load()
+  await api.resumeInterruptedDictations()
+  assert.equal(calls.length, beforeRestart + 1, 'Restart reuses the cached transcript')
+  await assert.rejects(fs.stat(journal), { code: 'ENOENT' })
+  await api.removeDictationBackup(crash)
+
+  const normal = 'capture-normal'
+  await api.appendDictationCheckpoint(tick(normal, 0), owner)
+  const full = backup(normal, { caseKey: 'crash', autoRecover: true })
+  const pendingWrite = api.appendDictationCheckpoint(tick(normal, 1), owner)
+  await api.saveDictationBackup(full)
+  await pendingWrite
+  await assert.rejects(fs.stat(path.join(directory, normal + '.part')), { code: 'ENOENT' })
+  assert.deepEqual(plain(await api.listDictationBackups({ caseKey: 'crash' })), [plain(full)])
+  await api.removeDictationBackup(normal)
+  await api.appendDictationCheckpoint(tick('capture-reload', 0), owner)
+  owner.emit('render-process-gone')
+  assert.equal((await api.listDictationBackups({ caseKey: 'crash' }))[0].input.audio.length, 32044)
+  await api.removeDictationBackup('capture-reload')
+  console.log('1s journal: ordered append, torn write, crash, cached restart, final WAV and renderer reload passed')
+  // Reproduce closing the lid at 3:59.5 with the production worklet, filesystem and recovery code.
+  const worklet = await fs.readFile(new URL('../src/renderer/src/hearing/dictationRecorder.worklet.js', import.meta.url), 'utf8')
+  let Recorder
+  const writes = []
+  const expected = Buffer.alloc(239 * 32000)
+  const input = new Float32Array(16000)
+  function deliver(data) {
+    const id = 'capture-test-' + data.startSeconds
+    const metadata = backup(id, { caseKey: 'long', startedAt: data.startSeconds * 1000, autoRecover: true,
+      input: { mimeType: 'audio/wav', provider: 'gemini' } })
+    if (data.checkpoint) writes.push(api.appendDictationCheckpoint({ id, audio: data.audio, offset: data.offset,
+      metadata: data.offset ? undefined : metadata }, owner))
+    else writes.push(api.saveDictationBackup({ ...metadata, input: { ...metadata.input, audio: data.audio } }))
+  }
+  runInNewContext(worklet, {
+    sampleRate: 16000,
+    AudioWorkletProcessor: class {
+      port = { postMessage: (data, transfer) => deliver(structuredClone(data, { transfer })) }
+    },
+    registerProcessor: (_, value) => { Recorder = value }
+  })
+  const processor = new Recorder({ processorOptions: { segmentFrames: 120 * 16000, checkpoints: true } })
+  for (let second = 0; second < 240; second++) {
+    for (let i = 0; i < input.length; i++) {
+      input[i] = Math.sin(i * (second + 1) / 3000) / 2
+      if (second < 239) expected.writeInt16LE(Math.round(input[i] * (input[i] < 0 ? 32768 : 32767)), second * 32000 + i * 2)
+    }
+    processor.process([[second === 239 ? input.subarray(0, 8000) : input]])
+  }
+  await Promise.all(writes)
+  api = load() // no stop message, no suspend notification
+  const recovered = await api.listDictationBackups({ caseKey: 'long' })
+  assert.deepEqual(plain(recovered.map(b => (b.input.audio.length - 44) / 32000)), [120, 119])
+  assert.ok(Buffer.concat(recovered.map(b => b.input.audio.subarray(44))).equals(expected),
+    'Every sample through the last saved second must survive once, in order')
+  for (const entry of recovered) await api.removeDictationBackup(entry.id)
+  console.log('239.5s hard stop: 120s + 119s recovered without gaps or duplicates')
   console.log('dictation recovery: durable audio/result, reload, retry, concurrency, isolation, removal and corruption checks passed')
 } finally {
   await fs.rm(userData, { recursive: true, force: true })

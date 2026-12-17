@@ -190,6 +190,33 @@ function runApp({ root, temp, closeMode }) {
       await wait('initial source workspace save', () => saves(source).length > 0)
       assert.equal(await evaluate(source, `document.querySelector('.agent-ask-beside') !== null || [...document.querySelectorAll('button')].some(button => button.textContent.includes('옆에서 물어보기'))`), false, 'removed side-question action is absent')
 
+      if (closeMode === 'main-close' || closeMode === 'app-quit') {
+        const id = source.id
+        const before = saves(source).length
+        if (closeMode === 'main-close') {
+          blockedSaveWindow = id
+          source.close()
+          source.close()
+          await wait('main window closes even when workspace sync stalls', () => source.isDestroyed())
+          assert.equal(saves(source).length, before + 1, 'repeated clicks share one final save')
+          assert.equal(calls.filter(call => call.channel === 'window:forceClose' && call.windowId === id).length, 1)
+          console.log('PASS: main window closes with blocked workspace sync')
+          app.exit(0)
+          return
+        }
+        const detached = await tearOut(source)
+        app.once('will-quit', () => {
+          assert.ok(source.isDestroyed() && detached.isDestroyed())
+          for (const win of [source, detached]) {
+            assert.ok(calls.some(call => call.channel === 'window:forceClose' && call.windowId === win.id))
+          }
+          console.log('PASS: app quit closes both guarded windows and exits')
+        })
+        setTimeout(() => { console.error('Quit did not exit'); app.exit(1) }, 7000)
+        app.quit()
+        return
+      }
+
       if (closeMode === 'document-focus') {
         const leftTitles = () => evaluate(source, `[...document.querySelectorAll('.work-left .tab-title')].map(tab => tab.textContent)`)
         const agentCloses = () => calls.filter(call => call.channel === 'agent:close')
@@ -407,7 +434,7 @@ function runApp({ root, temp, closeMode }) {
 const env = { ...process.env }
 delete env.ELECTRON_RUN_AS_NODE
 try {
-  for (const closeMode of ['native', 'tab', 'fork', 'fork-codex', 'fork-failure', 'document-focus']) {
+  for (const closeMode of ['main-close', 'app-quit', 'native', 'tab', 'fork', 'fork-codex', 'fork-failure', 'document-focus']) {
     const entry = path.join(temp, `${closeMode}.cjs`)
     await fs.writeFile(entry, `(${runApp.toString()})(${JSON.stringify({ root, temp, closeMode })})`)
     const code = await new Promise((resolve, reject) => {

@@ -441,3 +441,49 @@ await test('Recovered Gemini references follow the saved entry and respect a man
   assert.equal(h.record.entries[1].recording.provider, 'gemini')
   assert.equal(h.record.entries[1].text, '이어진 발언')
 })
+
+await test('Automatic recovery requires the original case and hearing, and never replays a completed row', () => {
+  const effect = component.body.statements.find(node => ts.isExpressionStatement(node) &&
+    node.getText(source).includes('autoAttemptedRef.current.add'))
+  const code = ts.transpileModule(effect.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  const backup = { id: 'capture-test', recordId: 'original', caseKey: 'case:one', autoRecover: true,
+    recordPath: '/records/original.hearing.json' }
+  const selected = []
+  const params = {
+    useEffect: fn => fn(), record: { id: 'original', entries: [] }, backupCaseKey: backup.caseKey,
+    dictationBackups: [backup], recordPath: backup.recordPath, hasContent: true, loadState: 'idle',
+    navigator: { onLine: true }, dictationBusy: false, lastSavedSourceStampRef: { current: 'saved' },
+    autoAttemptedRef: { current: new Set() }, deletedEntryIdsRef: { current: new Set() },
+    retryDictationsRef: { current: new Map() }, pendingDictationsRef: { current: new Set() },
+    recoverDictation: (item, automatic) => selected.push([item.id, automatic])
+  }
+  const run = Function(...Object.keys(params), code)
+  const evaluate = patch => run(...Object.values({ ...params, ...patch }))
+  const row = { id: backup.id, recoveryId: backup.id, text: '이미 완료' }
+  evaluate({ backupCaseKey: 'case:two' })
+  evaluate({ recordPath: '/other' })
+  evaluate({ record: { id: 'different', entries: [] } })
+  evaluate({ record: { id: 'original', entries: [row] } })
+  evaluate({ record: { id: 'original', entries: [{ recording: { id: backup.id } }] } })
+  evaluate({ dictationBackups: [{ ...backup, autoRecover: false }] })
+  evaluate({ deletedEntryIdsRef: { current: new Set([backup.id]) } })
+  evaluate({ navigator: { onLine: false } })
+  evaluate({ dictationBusy: true })
+  assert.equal(selected.length, 0)
+  evaluate({})
+  evaluate({})
+  assert.deepEqual(selected, [[backup.id, true]])
+  params.autoAttemptedRef.current.clear()
+  evaluate({ record: { id: 'original', entries: [{ ...row, dictation: { status: 'error' } }] },
+    dictationBackups: [{ ...backup, autoRecover: false }] })
+  assert.equal(selected.length, 2, 'A matching failed row can use its original legacy backup')
+})
+
+await test('SSH connection failure cannot create an empty record or replace an existing one', async () => {
+  const h = harness()
+  h.context.window.lt.fs.stat = async () => ({ ok: false, error: 'SSH connection reset' })
+  await h.loadFromPath('ssh://server/case/.hearings/sample.hearing.json')
+  h.flush()
+  assert.equal(h.record.id, 'record-1')
+  assert.equal(h.record.case.caseNumber, undefined)
+})

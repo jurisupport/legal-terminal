@@ -1,10 +1,11 @@
 class DictationRecorder extends AudioWorkletProcessor {
-  constructor({ processorOptions: { segmentFrames } }) {
+  constructor({ processorOptions: { segmentFrames, checkpoints } }) {
     super()
     if (!Number.isSafeInteger(segmentFrames) || segmentFrames < 1 || 44 + segmentFrames * 2 >= 25_000_000) {
       throw new Error('Invalid recording segment size')
     }
     this.segmentFrames = segmentFrames
+    this.checkpoints = checkpoints
     this.frames = 0
     this.startFrame = 0
     this.stopped = false
@@ -18,8 +19,7 @@ class DictationRecorder extends AudioWorkletProcessor {
     }
   }
 
-  emitSegment(final) {
-    const audio = final ? this.audio.slice(0, 44 + this.frames * 2) : this.audio
+  writeHeader(audio) {
     const view = new DataView(audio.buffer)
     for (const [offset, value] of [[0, 'RIFF'], [8, 'WAVE'], [12, 'fmt '], [36, 'data']]) {
       for (let index = 0; index < value.length; index++) audio[offset + index] = value.charCodeAt(index)
@@ -32,7 +32,22 @@ class DictationRecorder extends AudioWorkletProcessor {
     view.setUint32(28, sampleRate * 2, true)
     view.setUint16(32, 2, true)
     view.setUint16(34, 16, true)
-    view.setUint32(40, this.frames * 2, true)
+    view.setUint32(40, audio.length - 44, true)
+  }
+
+  emitCheckpoint() {
+    const offset = this.frames - sampleRate
+    const audio = new Uint8Array(44 + sampleRate * 2)
+    audio.set(this.audio.subarray(44 + offset * 2, 44 + this.frames * 2), 44)
+    this.writeHeader(audio)
+    this.port.postMessage({
+      checkpoint: true, audio, offset: offset / sampleRate, startSeconds: this.startFrame / sampleRate
+    }, [audio.buffer])
+  }
+
+  emitSegment(final) {
+    const audio = final ? this.audio.slice(0, 44 + this.frames * 2) : this.audio
+    this.writeHeader(audio)
     this.port.postMessage({ audio, startSeconds: this.startFrame / sampleRate, final }, [audio.buffer])
     this.startFrame += this.frames
     this.frames = 0
@@ -52,6 +67,7 @@ class DictationRecorder extends AudioWorkletProcessor {
       sample = Number.isFinite(sample) ? Math.max(-1, Math.min(1, sample)) : 0
       this.view.setInt16(44 + this.frames * 2, Math.round(sample * (sample < 0 ? 0x8000 : 0x7fff)), true)
       if (++this.frames === this.segmentFrames) this.emitSegment(false)
+      else if (this.checkpoints && this.frames % sampleRate === 0) this.emitCheckpoint()
     }
     // The silent output keeps capture processing active without microphone feedback.
     return true

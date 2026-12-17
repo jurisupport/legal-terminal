@@ -10,7 +10,7 @@ import type { AgentWorkspaceContext } from '../shared/agentWorkspaceContext'
 import type { SendClaudeOptions } from '../shared/claudeAsk'
 import type { Project, ProjectFolderLink, ProjectInput } from '../shared/project'
 import type { SpeakerReviewInput, SpeakerReviewResult, DictationKeyStatus, DictationProvider, DictationTranscribeInput, DictationTranscribeResult } from '../shared/dictation'
-import type { DictationBackup, DictationBackupQuery } from '../shared/dictationRecovery'
+import type { DictationBackup, DictationBackupQuery, DictationCheckpoint } from '../shared/dictationRecovery'
 import type { ClaudeRemoteControlApi, RemoteControlConnection } from '../shared/claudeRemoteControl'
 import type { DeckActionCommand, DeckStateSnapshot } from '../shared/deckBridge'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
@@ -932,6 +932,7 @@ const api = {
     newWindow: (opts?: NewWindowOptions): Promise<void> => ipcRenderer.invoke('window:new', opts),
     closeWindow: (): Promise<void> => ipcRenderer.invoke('window:close'),
     forceCloseWindow: (): Promise<void> => ipcRenderer.invoke('window:forceClose'),
+    cancelWindowClose: (): void => ipcRenderer.send('window:cancelClose'),
     setWindowTitle: (title: string): Promise<void> =>
       ipcRenderer.invoke('app:setWindowTitle', title),
     requestAttention: (reason?: 'done' | 'question'): void =>
@@ -958,7 +959,11 @@ const api = {
     onCloseWindowRequest: (cb: () => void): (() => void) => {
       const listener = (): void => cb()
       ipcRenderer.on('app:closeWindowRequested', listener)
-      return () => ipcRenderer.removeListener('app:closeWindowRequested', listener)
+      ipcRenderer.send('window:closeGuardReady', true)
+      return () => {
+        ipcRenderer.removeListener('app:closeWindowRequested', listener)
+        ipcRenderer.send('window:closeGuardReady', false)
+      }
     }
   },
   update: {
@@ -1000,6 +1005,7 @@ const api = {
       ipcRenderer.invoke('dictation:reviewSpeakers', input),
     transcribe: (input: DictationTranscribeInput): Promise<DictationTranscribeResult> =>
       ipcRenderer.invoke('dictation:transcribe', input),
+    checkpoint: (chunk: DictationCheckpoint): Promise<void> => ipcRenderer.invoke('dictation:checkpoint', chunk),
     backup: (input: DictationBackup): Promise<void> => ipcRenderer.invoke('dictation:backup', input),
     backups: (query: DictationBackupQuery): Promise<DictationBackup[]> => ipcRenderer.invoke('dictation:backups', query),
     removeBackup: (id: string): Promise<void> => ipcRenderer.invoke('dictation:removeBackup', id),

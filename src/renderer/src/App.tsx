@@ -26,6 +26,7 @@ import {
   mergeLiveSessionSnapshots,
   mergeSessionBoardOverrides,
   sanitizeLiveSnapshotsList,
+  setSessionBoardOverride,
   summarizeSessionBoard,
   type LiveSessionSnapshot,
   type SessionBoardOverrides,
@@ -452,6 +453,7 @@ interface DirtyDocTarget {
 interface CloseWindowPromptState {
   docs: DirtyDocTarget[]
   saving: boolean
+  closing?: boolean
   error?: string
 }
 
@@ -2088,6 +2090,7 @@ export default function App(): JSX.Element {
   const selectionAttachmentSeqRef = useRef(0)
   const rememberedSessionsRef = useRef<Set<string>>(new Set())
   const forceWindowCloseRef = useRef(false)
+  const closingWindowRef = useRef(false)
   const [activeWork, setActiveWork] = useState<Record<DockSide, string>>({
     left: docOnly ? '' : docKey('doc-welcome'),
     right: ''
@@ -2630,17 +2633,46 @@ export default function App(): JSX.Element {
     return saveDirtyDocFromDraft(doc)
   }
 
-  const forceCloseWindow = async (): Promise<void> => {
+  const forceCloseWindow = async (discard: DirtyDocTarget[] = []): Promise<void> => {
+    if (closingWindowRef.current) return
+    closingWindowRef.current = true
+    setCloseWindowPrompt((prompt) => prompt && { ...prompt, saving: true, closing: true })
     if (docOnly || termOnly) {
       // Dispatch the final tab list before closing; the main process finishes syncing it.
       await Promise.allSettled(caseTabsRef.current.map((tab) => saveCaseWorkspace(tab.id, false)))
     } else {
-      await autoWorkspaceSaveChainRef.current.catch(() => {})
-      await saveAllCaseWorkspacesRef.current().catch(() => {})
+      // Only limit background workspace sync. Explicit document saves finish before this step.
+      const waitForSync = async (task: Promise<unknown>, ms: number): Promise<void> => {
+        let timer: number | undefined
+        try {
+          await Promise.race([task, new Promise<void>((resolve) => {
+            timer = window.setTimeout(resolve, ms)
+          })])
+        } catch {
+          // Offline workspace sync must not prevent closing.
+        } finally {
+          window.clearTimeout(timer)
+        }
+      }
+      await waitForSync(autoWorkspaceSaveChainRef.current, 500)
+      await waitForSync(saveAllCaseWorkspacesRef.current(), 1500)
+    }
+    const docs = dirtyDocTargets()
+    if (docs.some((doc) => !discard.some((approved) => approved.id === doc.id))) {
+      closingWindowRef.current = false
+      setCloseWindowPrompt({ docs, saving: false })
+      return
     }
     forceWindowCloseRef.current = true
-    setCloseWindowPrompt(null)
-    void window.lt.app.forceCloseWindow()
+    try {
+      await window.lt.app.forceCloseWindow()
+    } catch {
+      forceWindowCloseRef.current = false
+      closingWindowRef.current = false
+      setCloseWindowPrompt(null)
+      window.lt.app.cancelWindowClose()
+      void window.lt.dialog.alert('창을 닫지 못했습니다. 다시 시도해 주세요.')
+    }
   }
 
   const saveDirtyDocsAndClose = async (): Promise<void> => {
@@ -2650,7 +2682,9 @@ export default function App(): JSX.Element {
     )
     for (const doc of targets) {
       if (!dirtyDocsRef.current.has(doc.id)) continue
-      const result = await saveDirtyDocForClose(doc)
+      const result = await saveDirtyDocForClose(doc).catch((error) => ({
+        ok: false as const, error: `「${doc.title}」 저장 실패: ${String(error)}`
+      }))
       if (!result.ok) {
         setCloseWindowPrompt({
           docs: dirtyDocTargets(),
@@ -2673,6 +2707,7 @@ export default function App(): JSX.Element {
   }
 
   requestWindowCloseRef.current = (): void => {
+    if (closingWindowRef.current || closeWindowPrompt) return
     const docs = dirtyDocTargets()
     if (docs.length === 0) {
       void forceCloseWindow()
@@ -6918,7 +6953,7 @@ export default function App(): JSX.Element {
     }
     if (
       typeof event.sessionId === 'string' &&
-      (event.type === 'message:assistant_done' ||
+      ((event.type === 'message:assistant_done' && !event.replay) ||
         event.type === 'error' ||
         event.type === 'dialog:request' ||
         event.type === 'plan:proposed' ||
@@ -11194,8 +11229,11 @@ export default function App(): JSX.Element {
     <UnsavedWindowCloseDialog
       state={closeWindowPrompt}
       onSaveAndClose={() => void saveDirtyDocsAndClose()}
-      onDiscardAndClose={forceCloseWindow}
-      onCancel={() => setCloseWindowPrompt(null)}
+      onDiscardAndClose={() => void forceCloseWindow(closeWindowPrompt.docs)}
+      onCancel={() => {
+        setCloseWindowPrompt(null)
+        window.lt.app.cancelWindowClose()
+      }}
     />
   ) : null
 
@@ -12051,24 +12089,18 @@ export default function App(): JSX.Element {
         return
       }
       case 'board_toggle_done': {
-        const stamp = Math.max(Date.now(), typeof action.lastTs === 'number' ? action.lastTs : 0)
-        const targetState = action.done ? 'done' : 'review'
-        if (boardOpen) {
-          window.dispatchEvent(
-            new CustomEvent<DeckBoardControlDetail>(DECK_BOARD_CONTROL_EVENT, {
-              detail: { toggleDone: { overrideKey: action.overrideKey, done: action.done } }
-            })
-          )
-        } else {
+        // 보드를 여닫는 도중 리스너가 없으면 앱에서 직접 저장한다.
+        const handled = boardOpen && !window.dispatchEvent(
+          new CustomEvent<DeckBoardControlDetail>(DECK_BOARD_CONTROL_EVENT, {
+            cancelable: true,
+            detail: { toggleDone: action }
+          })
+        )
+        if (!handled) {
           try {
             const raw = window.localStorage.getItem('lt:session-board:overrides:v1')
             const cur = raw ? (JSON.parse(raw) as SessionBoardOverrides) : {}
-            const next: SessionBoardOverrides = {
-              ...cur,
-              [action.overrideKey]: { state: targetState, at: stamp },
-              ...(action.sessionId ? { [`sid:${action.sessionId}`]: { state: targetState, at: stamp } } : {}),
-              ...(action.tabId ? { [`tab:${action.tabId}`]: { state: targetState, at: stamp } } : {})
-            }
+            const next = setSessionBoardOverride(cur, action, action.done ? 'done' : 'review')
             window.localStorage.setItem('lt:session-board:overrides:v1', JSON.stringify(next))
             void window.lt?.sessions?.saveBoardState?.({ overrides: next }).catch(() => {})
           } catch {
@@ -17157,7 +17189,7 @@ function UnsavedWindowCloseDialog({
         {state.error && <div className="unsaved-close-error">{state.error}</div>}
         <div className="modal-actions unsaved-close-actions">
           <button className="header-btn primary" type="button" onClick={onSaveAndClose} disabled={state.saving}>
-            {state.saving ? '저장 중...' : '저장하고 닫기'}
+            {state.closing ? '닫는 중…' : state.saving ? '저장 중...' : '저장하고 닫기'}
           </button>
           <button className="header-btn danger" type="button" onClick={onDiscardAndClose} disabled={state.saving}>
             저장하지 않고 닫기

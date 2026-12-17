@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source = await readFile(new URL('../src/renderer/src/App.tsx', import.meta.url), 'utf8')
 const parsed = ts.createSourceFile('App.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
-const names = ['confirmCloseDirtyDocs', 'closeDoc', 'closeTermWithConfirm', 'closeDetachedDoc', 'closeDetachedTerm', 'deleteJsToken', 'deleteDictationKey', 'forceCloseWindow']
+const names = ['confirmCloseDirtyDocs', 'closeDoc', 'closeTermWithConfirm', 'closeDetachedDoc', 'closeDetachedTerm', 'deleteJsToken', 'deleteDictationKey', 'forceCloseWindow', 'saveDirtyDocsAndClose']
 const handlers = new Map()
 function visit(node) {
   if (ts.isVariableDeclaration(node) && names.includes(node.name.getText(parsed))) {
@@ -36,8 +36,8 @@ for (const mode of ['docOnly', 'termOnly']) {
         assert.equal(waitForSync, false, 'dispatch the final snapshot without awaiting shared storage')
         calls.push('dispatch')
       },
-      forceWindowCloseRef, setCloseWindowPrompt: noop,
-      window: { lt: { app: { forceCloseWindow: () => calls.push('close') } } }
+      forceWindowCloseRef, closingWindowRef: { current: false }, dirtyDocTargets: () => [], setCloseWindowPrompt: noop,
+      window: { setTimeout, clearTimeout, lt: { app: { forceCloseWindow: () => calls.push('close') } } }
     })
     void actual.forceCloseWindow()
     await new Promise(setImmediate)
@@ -53,8 +53,8 @@ for (const mode of ['docOnly', 'termOnly']) {
     docOnly: false, termOnly: false,
     autoWorkspaceSaveChainRef: { current: new Promise((resolve) => { finishQueue = resolve }) },
     saveAllCaseWorkspacesRef: { current: () => { calls.push('save'); return new Promise((resolve) => { finishSave = resolve }) } },
-    forceWindowCloseRef: { current: false }, setCloseWindowPrompt: noop,
-    window: { lt: { app: { forceCloseWindow: () => calls.push('close') } } }
+    forceWindowCloseRef: { current: false }, closingWindowRef: { current: false }, dirtyDocTargets: () => [], setCloseWindowPrompt: noop,
+    window: { setTimeout, clearTimeout, lt: { app: { forceCloseWindow: () => calls.push('close') } } }
   })
   const closing = actual.forceCloseWindow()
   assert.deepEqual(calls, [], 'a full workspace still flushes its pending saves before closing')
@@ -64,6 +64,52 @@ for (const mode of ['docOnly', 'termOnly']) {
   finishSave()
   await closing
   assert.deepEqual(calls, ['save', 'close'])
+}
+
+for (const blocked of ['queue', 'save', 'both', 'dirty']) {
+  const pending = new Promise(() => {})
+  const calls = [], timers = new Map()
+  const docs = []
+  const actual = vm.runInNewContext(code, {
+    docOnly: false, termOnly: false,
+    autoWorkspaceSaveChainRef: { current: ['queue', 'both'].includes(blocked) ? pending : Promise.resolve() },
+    saveAllCaseWorkspacesRef: { current: () => { calls.push('save'); return blocked === 'queue' ? Promise.resolve() : pending } },
+    forceWindowCloseRef: { current: false }, closingWindowRef: { current: false },
+    dirtyDocTargets: () => docs, setCloseWindowPrompt: (prompt) => { if (prompt?.docs) calls.push('prompt') },
+    window: {
+      setTimeout: (callback, ms) => { timers.set(ms, callback); return ms },
+      clearTimeout: (id) => timers.delete(id),
+      lt: { app: { forceCloseWindow: () => calls.push('close') } }
+    }
+  })
+  const closing = actual.forceCloseWindow()
+  await actual.forceCloseWindow()
+  await new Promise(setImmediate)
+  if (blocked === 'dirty') docs.push({ id: 'late-edit' })
+  for (const delay of [500, 1500]) {
+    timers.get(delay)?.()
+    await new Promise(setImmediate)
+  }
+  assert.deepEqual(calls, ['save', blocked === 'dirty' ? 'prompt' : 'close'], blocked)
+  assert.equal(timers.size, 0)
+  await closing
+}
+
+{
+  let failSave, prompt
+  const docs = [{ id: 'dirty', title: '작성서면.md' }]
+  const actual = vm.runInNewContext(code, {
+    dirtyDocsRef: { current: new Set(['dirty']) }, dirtyDocTargets: () => docs,
+    setCloseWindowPrompt: (next) => { prompt = typeof next === 'function' ? next(prompt) : next },
+    saveDirtyDocForClose: () => new Promise((_resolve, reject) => { failSave = reject })
+  })
+  prompt = { docs, saving: false }
+  const saving = actual.saveDirtyDocsAndClose()
+  assert.equal(prompt.saving, true)
+  failSave(new Error('offline'))
+  await saving
+  assert.match(prompt.error, /offline/)
+  assert.equal(prompt.saving, false, 'failed document save still permits retry or cancel')
 }
 
 for (const kind of ['doc', 'term']) {

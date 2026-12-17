@@ -484,7 +484,7 @@ export function registerMediaIpc(ipc: IpcMain): void {
   })
   ipc.handle('media:check', (_event, input) => checkMedia(input))
   ipc.handle('media:saveCapture', (_event, input) => saveCapture(input))
-  app.once('before-quit', () => {
+  app.once('will-quit', () => {
     if (cleanupTimer) clearTimeout(cleanupTimer)
     for (const controller of requests.values()) controller.abort()
     tokens.clear()

@@ -7,6 +7,7 @@ import {
   mergeLiveSessionSnapshots,
   mergeSessionBoardOverrides,
   sanitizeLiveSnapshotsList,
+  setSessionBoardOverride,
   summarizeSessionBoard,
   type LiveSessionSnapshot,
   type SessionBoardCaseRef,
@@ -16,6 +17,7 @@ import {
   type SessionBoardPeriod,
   type SessionBoardQuickFilter,
   type SessionBoardSourceFilter,
+  type SessionBoardTarget,
   type SessionBoardView
 } from '../../../shared/sessionBoard'
 import type {
@@ -189,10 +191,7 @@ function overridesEqual(a: SessionBoardOverrides, b: SessionBoardOverrides): boo
 
 function saveOverrides(next: SessionBoardOverrides): void {
   try {
-    const entries = Object.entries(next)
-      .sort((a, b) => b[1].at - a[1].at)
-      .slice(0, 500)
-    window.localStorage.setItem(OVERRIDES_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)))
+    window.localStorage.setItem(OVERRIDES_STORAGE_KEY, JSON.stringify(next))
   } catch {
     // Ignore storage quota errors in restricted contexts.
   }
@@ -1146,18 +1145,8 @@ export default function SessionBoard({
     [allItems, selectedKey]
   )
 
-  const setItemState = (item: SessionBoardItem, targetState: 'done' | 'review'): void => {
-    const stamp = Math.max(Date.now(), item.lastTs)
-    const next: SessionBoardOverrides = {
-      ...overridesRef.current,
-      [item.overrideKey]: { state: targetState, at: stamp }
-    }
-    if (item.sessionId) {
-      next[`sid:${item.sessionId}`] = { state: targetState, at: stamp }
-    }
-    if (item.tabId) {
-      next[`tab:${item.tabId}`] = { state: targetState, at: stamp }
-    }
+  const setItemState = (item: SessionBoardTarget, targetState: 'done' | 'review'): void => {
+    const next = setSessionBoardOverride(overridesRef.current, item, targetState)
     overridesRef.current = next
     setOverrides(next)
     saveOverrides(next)
@@ -1244,11 +1233,12 @@ export default function SessionBoard({
       if (!detail) return
       if (detail.view) setView(detail.view)
       if (detail.quickFilter) setQuickFilter(detail.quickFilter)
-      if (detail.toggleDone) {
-        const hit = deckAllItemsRef.current.find((i) => i.overrideKey === detail.toggleDone!.overrideKey)
-        if (hit) {
-          deckSetItemStateRef.current(hit, detail.toggleDone.done ? 'done' : 'review')
-        }
+      const target = detail.toggleDone
+      if (target) {
+        // 카드가 작업 기록에서 실시간 탭으로 바뀌거나 아직 로드 중이어도 덱의 식별자를 보존한다.
+        const hit = deckAllItemsRef.current.find((item) => item.overrideKey === target.overrideKey)
+        deckSetItemStateRef.current(hit ?? target, target.done ? 'done' : 'review')
+        event.preventDefault()
       }
     }
     window.addEventListener(DECK_BOARD_CONTROL_EVENT, onControl)

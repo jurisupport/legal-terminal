@@ -12,6 +12,7 @@ import {
   filterSessionBoardItems,
   mergeLiveSessionSnapshots,
   mergeSessionBoardOverrides,
+  setSessionBoardOverride,
   REMOTE_LIVE_BUCKET_TTL_MS,
   REMOTE_WORKING_STALE_MS
 } from '../src/shared/sessionBoard.ts'
@@ -451,6 +452,43 @@ const now = 1_800_000_000_000
   const doneOverride = { 'sid:sid-notime': { state: 'done', at: now } }
   const cardsLater = buildSessionBoardItems(timelessLive, [], 'week', now + 60_000, [], doneOverride)
   assert.equal(cardsLater[0]?.lane, 'done', 'timeless live tab stays done even 60s after override')
+}
+
+// Deck completion must survive heartbeat-only sync, with or without the desktop board open.
+{
+  const tab = { tabId: 'deck-tab', sessionId: 'deck', title: '기존 사건', kind: 'agent',
+    cwd: '/srv/c', status: 'idle', attention: false, createdAt: now - 60_000 }
+  const [card] = buildSessionBoardItems([tab], [], 'week', now)
+  const previous = Object.fromEntries(Array.from({ length: 600 }, (_, i) =>
+    ['sid:previous-' + i, { state: 'done', at: now - i - 1 }]))
+  const completed = JSON.parse(JSON.stringify(setSessionBoardOverride(previous, card, 'done', now)))
+  assert.equal(Object.keys(completed).length, 600)
+  for (const key of [card.overrideKey, 'sid:deck', 'tab:deck-tab', 'sid:previous-550']) {
+    assert.equal(completed[key]?.state, 'done', 'deck and desktop must retain the same completion records')
+  }
+  const lane = (live, days = []) => buildSessionBoardItems(live, days, 'week', now + 120_000, [], completed)[0].lane
+  const logs = [{ items: [{ sessionId: 'deck', lastTs: now - 10_000, status: 'pending' }] }]
+  for (const days of [[], logs]) {
+    for (const updatedAt of [now + 10_000, now + 120_000]) {
+      const remote = extractOtherDeviceLiveSnapshots({
+        liveSnapshotsByDevice: { pc: { updatedAt, snapshots: [tab] } }
+      }, 'deck-client', { now: updatedAt })
+      assert.equal(lane(remote, days), 'done', 'heartbeat must not wake a completed remote card')
+      assert.equal(lane(mergeLiveSessionSnapshots([{ ...tab, tabId: 'local' }], remote), days), 'done',
+        'merging a heartbeat into a local tab must not wake the card')
+      const mobile = extractMobileWorkspaceLiveSnapshots([{
+        savedAt: updatedAt, workspaceDevice: 'Android', terminals: [{ ...tab, id: 'mobile-deck' }]
+      }], { now: updatedAt })
+      assert.equal(lane(mobile, days), 'done', 'workspace autosave is not a new message')
+    }
+    assert.equal(lane([{ ...tab, createdAt: now + 60_000 }], days), 'done', 'restoring the same idle session is not new work')
+    for (const status of ['question', 'error']) {
+      assert.equal(lane([{ ...tab, status, updatedAt: now - 1_000 }], days), 'done', 'previously acknowledged alert')
+      assert.equal(lane([{ ...tab, status, updatedAt: now + 1 }], days), 'review', 'a fresh alert must appear immediately')
+    }
+    assert.equal(lane([{ ...tab, status: 'working' }], days), 'running')
+    assert.equal(lane([{ ...tab, updatedAt: now + 10_000 }], days), 'review')
+  }
 }
 
 // 7. Mobile workspace live snapshot extraction & android origin preservation

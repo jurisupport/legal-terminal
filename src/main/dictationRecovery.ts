@@ -1,11 +1,11 @@
-import { app, powerSaveBlocker } from 'electron'
+import { app, powerSaveBlocker, type WebContents } from 'electron'
 import { randomUUID } from 'crypto'
 import { chmod, lstat, mkdir, open, readdir, readFile, rename, unlink } from 'fs/promises'
 import { join } from 'path'
 import { transcribe } from './dictation'
 import { validSpeakerLimit } from '../shared/dictation'
 import type { DictationContext, DictationTranscribeInput, DictationTranscribeResult } from '../shared/dictation'
-import type { DictationBackup, DictationBackupQuery } from '../shared/dictationRecovery'
+import type { DictationBackup, DictationBackupQuery, DictationCheckpoint } from '../shared/dictationRecovery'
 
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024
 const MAX_TEXT_BYTES = 8 * 1024 * 1024
@@ -112,6 +112,7 @@ function cleanBackup(backup: DictationBackup): DictationBackup {
     selection.start >= 0 && selection.end >= selection.start && selection.end <= value.length)
   requireValid(Number.isFinite(backup.startedAt) && backup.startedAt >= 0)
   return {
+    ...(backup.autoRecover === true ? { autoRecover: true } : {}),
     id: validId(backup.id), recordId: text(backup.recordId, 512), caseKey: text(backup.caseKey, 8192),
     ...(backup.recordPath === undefined ? {} : { recordPath: text(backup.recordPath, 8192) }),
     recordJson, selection: { value, start: selection.start, end: selection.end, message: text(selection.message, 32_768, true) },
@@ -167,10 +168,14 @@ async function read(id: string): Promise<StoredBackup | null> {
   return { backup, ...(stored.result === undefined ? {} : { result: cleanResult(stored.result) }) }
 }
 
-async function write(stored: StoredBackup): Promise<void> {
+async function ensureRoot(): Promise<void> {
   await mkdir(root(), { recursive: true, mode: 0o700 })
   requireValid((await lstat(root())).isDirectory())
   await chmod(root(), 0o700)
+}
+
+async function write(stored: StoredBackup): Promise<void> {
+  await ensureRoot()
   const { backup } = stored
   const contents = JSON.stringify({ version: 1, backup: { ...backup, input: {
     ...backup.input, audio: Buffer.from(backup.input.audio).toString('base64'),
@@ -187,6 +192,102 @@ async function write(stored: StoredBackup): Promise<void> {
   }
 }
 
+// A journal consists of one line of validated metadata, one WAV header, then raw PCM.
+// Only the first second carries the snapshot. Never rewrite the whole recording on each tick.
+const SECOND_BYTES = 16_000 * 2
+const live = new Map<string, { owner: WebContents; size: number; seconds: number }>()
+const watched = new WeakSet<WebContents>()
+function journal(id: string): string { return join(root(), `${validId(id)}.part`) }
+
+function watchOwner(owner: WebContents): void {
+  if (watched.has(owner)) return
+  watched.add(owner)
+  const release = () => {
+    for (const [id, state] of live) if (state.owner === owner) live.delete(id)
+  }
+  owner.once('destroyed', release)
+  owner.on('render-process-gone', release)
+  owner.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace) release()
+  })
+}
+
+async function removeJournal(id: string): Promise<void> {
+  live.delete(id)
+  await unlink(journal(id)).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
+}
+
+function validateSecond(bytes: Buffer): void {
+  requireValid(bytes.length === SECOND_BYTES + 44 && bytes.toString('ascii', 0, 4) === 'RIFF' &&
+    bytes.toString('ascii', 8, 16) === 'WAVEfmt ' && bytes.toString('ascii', 36, 40) === 'data' &&
+    bytes.readUInt16LE(20) === 1 && bytes.readUInt16LE(22) === 1 && bytes.readUInt32LE(24) === 16_000 &&
+    bytes.readUInt16LE(34) === 16 && bytes.readUInt32LE(40) === SECOND_BYTES)
+}
+
+export async function appendDictationCheckpoint(chunk: DictationCheckpoint, owner: WebContents): Promise<void> {
+  const id = validId(chunk?.id)
+  requireValid(Number.isInteger(chunk.offset) && chunk.offset >= 0 && chunk.offset < 120 &&
+    chunk.audio instanceof Uint8Array && chunk.audio.length === SECOND_BYTES + 44)
+  const bytes = Buffer.from(chunk.audio)
+  validateSecond(bytes)
+  watchOwner(owner)
+  await serialize(id, async () => {
+    const path = journal(id)
+    if (chunk.offset === 0) {
+      const meta = chunk.metadata
+      requireValid(meta?.id === id && meta.input?.mimeType === 'audio/wav' && !live.has(id))
+      const backup = cleanBackup({ ...meta, autoRecover: true, input: { ...meta.input, audio: bytes } })
+      const header = Buffer.from(JSON.stringify({ ...backup, input: { ...backup.input, audio: undefined } }) + '\n')
+      requireValid(header.length + SECOND_BYTES * 120 + 44 <= MAX_FILE_BYTES)
+      await ensureRoot()
+      requireValid(!await read(id))
+      const handle = await open(path, 'wx', 0o600)
+      try {
+        await handle.writeFile(Buffer.concat([header, bytes]))
+        await handle.sync()
+      } finally { await handle.close() }
+      if (!owner.isDestroyed()) live.set(id, { owner, size: header.length + bytes.length, seconds: 1 })
+      return
+    }
+    const state = live.get(id)
+    requireValid(state && state.owner === owner && state.seconds === chunk.offset)
+    const info = await lstat(path)
+    requireValid(info.isFile() && info.nlink === 1 && info.size === state.size)
+    const handle = await open(path, 'a')
+    try {
+      await handle.writeFile(bytes.subarray(44))
+      await handle.sync()
+    } finally { await handle.close() }
+    state.seconds++
+    state.size += SECOND_BYTES
+  })
+}
+
+async function restoreJournal(id: string): Promise<void> {
+  if (live.has(id)) return
+  // The full WAV always wins if a crash occurred after rename but before journal cleanup.
+  if (!await read(id)) {
+    const path = journal(id)
+    const info = await lstat(path)
+    requireValid(info.isFile() && info.size <= MAX_FILE_BYTES)
+    const contents = await readFile(path)
+    const end = contents.indexOf(10)
+    requireValid(end > 0)
+    const meta = JSON.parse(contents.toString('utf8', 0, end))
+    requireValid(meta?.id === id && meta.input?.mimeType === 'audio/wav')
+    const wav = contents.subarray(end + 1)
+    validateSecond(wav.subarray(0, 44 + SECOND_BYTES))
+    // A process can be killed mid-append. Keep complete 16-bit samples only.
+    const audio = wav.subarray(0, wav.length - wav.length % 2)
+    requireValid(audio.length <= 44 + 120 * SECOND_BYTES)
+    audio.writeUInt32LE(audio.length - 8, 4)
+    audio.writeUInt32LE(audio.length - 44, 40)
+    const backup = cleanBackup({ ...meta, autoRecover: true, input: { ...meta.input, audio } })
+    await write({ backup })
+  }
+  await removeJournal(id)
+}
+
 export async function saveDictationBackup(value: DictationBackup): Promise<void> {
   const backup = cleanBackup(value)
   await serialize(backup.id, async () => {
@@ -196,6 +297,7 @@ export async function saveDictationBackup(value: DictationBackup): Promise<void>
       return
     }
     await write({ backup })
+    if (live.has(backup.id)) await removeJournal(backup.id)
   })
 }
 
@@ -207,19 +309,48 @@ export async function listDictationBackups(query: DictationBackupQuery): Promise
     throw error
   }
   const backups: DictationBackup[] = []
-  for (const name of names) {
-    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.json$/.test(name)) continue
+  const files = new Set(names)
+  const ids = new Set(names.filter(name => /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.(json|part)$/.test(name))
+    .map(name => name.slice(0, -5)))
+  for (const id of ids) {
     try {
-      const stored = await serialize(name.slice(0, -5), () => read(name.slice(0, -5)))
+      const stored = await serialize(id, async () => {
+        if (files.has(`${id}.part`)) await restoreJournal(id)
+        return read(id)
+      })
       if (stored?.backup.caseKey === caseKey) backups.push(stored.backup)
     } catch { /* Keep damaged backups on disk without hiding the other recoverable recordings. */ }
   }
   return backups.sort((a, b) => a.startedAt - b.startedAt)
 }
 
+// Resume only sessions created with automatic recovery enabled. Older recordings
+// require a matching hearing row or an explicit recovery action in the panel.
+export async function resumeInterruptedDictations(): Promise<void> {
+  let names: string[]
+  try { names = await readdir(root()) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  }
+  const ids = new Set(names.filter(name => /^capture-[A-Za-z0-9_-]{1,120}\.(json|part)$/.test(name))
+    .map(name => name.slice(0, -5)))
+  for (const id of ids) {
+    try {
+      const stored = await serialize(id, async () => {
+        if (live.has(id)) return null
+        if (names.includes(`${id}.part`)) await restoreJournal(id)
+        return read(id)
+      })
+      if (!stored?.backup.autoRecover || stored.result) continue
+      await transcribeWithBackup({ ...stored.backup.input, backupId: id })
+    } catch { /* Leave the audio on disk for recovery from the original hearing. */ }
+  }
+}
+
 export async function removeDictationBackup(id: string): Promise<void> {
   transcriptions.get(id)?.controller.abort()
   await serialize(id, async () => {
+    await removeJournal(id)
     await unlink(file(id)).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
   })
 }

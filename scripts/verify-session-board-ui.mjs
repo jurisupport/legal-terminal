@@ -20,6 +20,7 @@ const source = `
 import React, { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import SessionBoard from './src/renderer/src/dashboard/SessionBoard.tsx'
+import { DECK_BOARD_CONTROL_EVENT, DECK_BOARD_STATE_EVENT } from './src/shared/deckBridge.ts'
 
 const now = Date.now()
 const hour = 3600000
@@ -274,6 +275,8 @@ function App() {
   )
 }
 
+let deckBoard
+window.addEventListener(DECK_BOARD_STATE_EVENT, (e) => { deckBoard = e.detail })
 createRoot(document.getElementById('root')).render(<App />)
 
 window.uiCheck = async () => {
@@ -291,6 +294,25 @@ window.uiCheck = async () => {
   check(document.querySelectorAll('.sb-lane-running .sb-card').length === 1, '1 running card')
   check(document.querySelectorAll('.sb-lane-review .sb-card').length === 4, '4 review cards (question + live AI done + antigravity idle + unfinished)')
   check(document.querySelectorAll('.sb-lane-done .sb-card').length === 1, '1 done card')
+
+  // Both the deck long-press and key 7 send this command, even while cards are reloading.
+  const toggle = (card, done) => {
+    const { overrideKey, sessionId, tabId, lastTs } = card
+    const event = new CustomEvent(DECK_BOARD_CONTROL_EVENT, {
+      cancelable: true, detail: { toggleDone: { type: 'board_toggle_done', overrideKey, sessionId, tabId, lastTs, done } }
+    })
+    check(!window.dispatchEvent(event), 'open board consumed the deck action')
+  }
+  const question = () => deckBoard?.items.find((item) => item.sessionId === 'sess-q')
+  await wait(() => question()?.lane === 'review', 'deck received question')
+  toggle(question(), true)
+  await wait(() => question()?.lane === 'done' && deckBoard.counts.review === 3, 'deck marked old question done')
+  toggle({ overrideKey: 'session:office:loading', sessionId: 'loading', lastTs: now }, true)
+  const saved = JSON.parse(localStorage.getItem('lt:session-board:overrides:v1'))
+  check(saved['sid:loading']?.state === 'done', 'deck completion survives missing card during refresh')
+  check(saved['sid:sess-q']?.state === 'done' && saved['tab:tab-q']?.state === 'done', 'session and tab aliases saved')
+  toggle(question(), false)
+  await wait(() => question()?.lane === 'review' && deckBoard.counts.review === 4, 'deck reopened question')
 
   // 1-click "✓ 완료" moves card from 확인 필요 -> 완료
   document.querySelector('.sb-lane-review .sb-card-done-btn').click()

@@ -1927,6 +1927,7 @@ function startAssistant(session: AgentSession, messageId: string): void {
 function completeAssistant(session: AgentSession, messageId: string, transcriptId?: string): void {
   if (!session.assistantMessages.has(messageId)) return
   emit(session, { type: 'message:assistant_done', sessionId: session.id, messageId,
+    ...(session.remoteHistoricalRestore || session.remoteReplay ? { replay: true } : {}),
     ...(transcriptId ? { transcriptId } : {}) })
 }
 
