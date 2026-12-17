@@ -2085,7 +2085,7 @@ export default function App(): JSX.Element {
   const [workspaceSyncError, setWorkspaceSyncError] = useState('')
   const [sharedUiConflict, setSharedUiConflict] = useState('')
   const autoWorkspaceSaveChainRef = useRef<Promise<void>>(Promise.resolve())
-  const saveAllCaseWorkspacesRef = useRef<() => Promise<boolean>>(async () => true)
+  const saveAllCaseWorkspacesRef = useRef<(reason?: 'close') => Promise<boolean>>(async () => true)
   const agentAttachmentRequestsRef = useRef<Record<string, AgentAttachmentRequest[]>>({})
   const selectionAttachmentSeqRef = useRef(0)
   const rememberedSessionsRef = useRef<Set<string>>(new Set())
@@ -2655,7 +2655,7 @@ export default function App(): JSX.Element {
         }
       }
       await waitForSync(autoWorkspaceSaveChainRef.current, 500)
-      await waitForSync(saveAllCaseWorkspacesRef.current(), 1500)
+      await waitForSync(saveAllCaseWorkspacesRef.current('close'), 1500)
     }
     const docs = dirtyDocTargets()
     if (docs.some((doc) => !discard.some((approved) => approved.id === doc.id))) {
@@ -6307,7 +6307,9 @@ export default function App(): JSX.Element {
     else void saving.catch(() => {})
   }
 
-  const saveAllCaseWorkspaces = async (): Promise<boolean> => {
+  const saveAllCaseWorkspaces = async (reason?: 'close'): Promise<boolean> => {
+    // 종료 대기 중 타이머·포커스 변경으로 예약된 저장이 마지막 저장과 겹치지 않게 한다.
+    if (closingWindowRef.current && reason !== 'close') return false
     const results = await Promise.allSettled([
       ...caseTabsRef.current.map((tab) => saveCaseWorkspace(tab.id)),
       ...[...pendingCaseClosesRef.current.values()].map((save) => save())

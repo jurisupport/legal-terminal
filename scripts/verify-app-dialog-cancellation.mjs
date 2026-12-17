@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source = await readFile(new URL('../src/renderer/src/App.tsx', import.meta.url), 'utf8')
 const parsed = ts.createSourceFile('App.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
-const names = ['confirmCloseDirtyDocs', 'closeDoc', 'closeTermWithConfirm', 'closeDetachedDoc', 'closeDetachedTerm', 'deleteJsToken', 'deleteDictationKey', 'forceCloseWindow', 'saveDirtyDocsAndClose']
+const names = ['confirmCloseDirtyDocs', 'closeDoc', 'closeTermWithConfirm', 'closeDetachedDoc', 'closeDetachedTerm', 'deleteJsToken', 'deleteDictationKey', 'forceCloseWindow', 'saveDirtyDocsAndClose', 'saveAllCaseWorkspaces']
 const handlers = new Map()
 function visit(node) {
   if (ts.isVariableDeclaration(node) && names.includes(node.name.getText(parsed))) {
@@ -20,6 +20,32 @@ const code = ts.transpileModule(
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
 ).outputText
 const noop = () => {}
+
+// A pending 1200 ms autosave can fire while the final save waits up to 1500 ms.
+{
+  const calls = []
+  const saveAllCaseWorkspacesRef = {}
+  let finishSave
+  const blockedSave = new Promise(resolve => { finishSave = resolve })
+  const actual = vm.runInNewContext(code, {
+    docOnly: false, termOnly: false, autoWorkspaceSaveChainRef: { current: Promise.resolve() },
+    caseTabsRef: { current: [{ id: 'case' }] }, pendingCaseClosesRef: { current: new Map() },
+    saveCaseWorkspace: id => { calls.push(id); return blockedSave },
+    saveAllCaseWorkspacesRef, setWorkspaceSyncError: noop,
+    forceWindowCloseRef: { current: false }, closingWindowRef: { current: false },
+    dirtyDocTargets: () => [], setCloseWindowPrompt: noop,
+    window: { setTimeout, clearTimeout, lt: { app: { forceCloseWindow: () => calls.push('close') } } }
+  })
+  saveAllCaseWorkspacesRef.current = actual.saveAllCaseWorkspaces
+  const closing = actual.forceCloseWindow()
+  await new Promise(setImmediate)
+  assert.deepEqual(calls, ['case'])
+  const background = actual.saveAllCaseWorkspaces()
+  await actual.forceCloseWindow()
+  finishSave()
+  await Promise.all([closing, background])
+  assert.deepEqual(calls, ['case', 'close'], 'background sync cannot duplicate the final workspace save')
+}
 
 for (const mode of ['docOnly', 'termOnly']) {
   for (const blocked of ['queue', 'save']) {

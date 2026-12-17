@@ -457,7 +457,8 @@ body {
   background: var(--bg-subtle);
 }
 .shell.mode-default.general-chat {
-  grid-template-columns: 54px var(--side-pane-width, 220px) 4px minmax(0, 1fr);
+  /* 창을 줄일 때 ResizeObserver가 실행되기 전에도 대화 입력 영역을 확보한다. */
+  grid-template-columns: 54px minmax(160px, var(--side-pane-width, 220px)) 4px minmax(220px, 1fr);
   grid-template-areas:
     'todoheader todoheader todoheader todoheader'
     'activity side sidesplit chat'
@@ -466,6 +467,12 @@ body {
 .shell.mode-default.general-chat.explorer-hidden {
   grid-template-columns: 54px minmax(0, 1fr);
   grid-template-areas: 'todoheader todoheader' 'activity chat' 'status status';
+}
+@media (max-width: 980px) {
+  .shell.mode-default.general-chat:not(.explorer-hidden) {
+    grid-template-columns: 54px minmax(0, 1fr);
+    grid-template-areas: 'todoheader todoheader' 'activity chat' 'status status';
+  }
 }
 .shell.general-chat-right > .work-left,
 .shell.general-chat-left > .work-right,
