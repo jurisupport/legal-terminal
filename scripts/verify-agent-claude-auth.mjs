@@ -14,7 +14,7 @@ function handler(name) {
   assert.ok(source, `Missing handler: ${name}`)
   return source.replace(/^export /, '')
 }
-const events = [], launches = [], turns = []
+const events = [], launches = [], turns = [], usageChecks = []
 const sessions = new Map()
 class FakeProcess extends EventEmitter {
   stdout = new EventEmitter()
@@ -37,6 +37,7 @@ const context = vm.createContext({
   remoteClaudeAuthCommand: () => 'remote auth login', stopClaudeAuthCallbackForward() {},
   emitAuthOutput() {}, emitCurrentSessionStatus() {},
   handleAssistantMessage() {}, handleResultMessage() {}, emitProcessEvent() {},
+  refreshClaudeUsageSummary: session => usageChecks.push(session.id),
   rememberClaudeUsageSummary() {}, accumulateResultUsage() {}, recordTurnCost() {}, hasRunningClaudeTasks: () => false,
   maybeGenerateSessionTitle() {}, scheduleWorkSummary() {},
   projectSessionError() {}, isEmptyAgentInput: input => !input.text,
@@ -80,6 +81,7 @@ for (const platform of ['win32', 'darwin']) {
   launch.child.emit('close', 0)
   assert.equal(session.authStatus, 'authenticated')
 
+  assert.equal(usageChecks.at(-1), session.id, 'check both plan windows as soon as Claude login is confirmed')
   context.handleSdkMessage(session, { type: 'assistant', error: 'authentication_failed', message: { content: [] } })
   assert.equal(session.authStatus, 'unauthenticated', 'an expired live session must invalidate the old auth status')
   session.authStatus = 'authenticated'

@@ -62,6 +62,9 @@ function extractSessionIdFromOverrideKey(key: string): string | undefined {
   return undefined
 }
 
+// Up to three aliases per completion. 600 keys could evict results within a few days.
+export const MAX_BOARD_OVERRIDE_KEYS = 12000
+
 export function mergeSessionBoardOverrides(
   a?: SessionBoardOverrides | null,
   b?: SessionBoardOverrides | null
@@ -84,7 +87,7 @@ export function mergeSessionBoardOverrides(
   return Object.fromEntries(
     Object.entries(merged)
       .sort((x, y) => y[1].at - x[1].at)
-      .slice(0, 600)
+      .slice(0, MAX_BOARD_OVERRIDE_KEYS)
   )
 }
 
@@ -247,14 +250,15 @@ function buildCaseIdentity(input: {
 /**
  * 3단계 직관 분류 규칙:
  * 1. 진행 중 (running): 지금 AI가 실제로 작업 중인 세션 (수동 완료 여부와 무관하게 최우선)
- * 2. 확인 필요 (review): 진행 중이던 AI 응답이 끝났거나 / 질문·오류·중단됐거나 / 아직 완료 처리하지 않은 열린 세션
+ * 2. 확인 필요 (review): 새 결과·질문·오류·중단·명시적 재확인. 단순히 열린 탭은 제외
  * 3. 완료 (done): 사용자가 직접 '완료 처리'했거나, 작업을 마치고 닫아 둔 정상 종료 세션
  */
 function classifyLiveSession(
   live: LiveSessionSnapshot,
   lastTs: number,
-  override?: SessionBoardOverride
-): {
+  override: SessionBoardOverride | undefined,
+  log?: WorkLogItem
+): null | {
   lane: SessionBoardLane
   badge: string
   tone: SessionBoardItem['statusTone']
@@ -266,10 +270,20 @@ function classifyLiveSession(
     return { lane: 'running', badge: 'AI 작업 중', tone: 'running', attention: false, manuallyCompleted: false }
   }
 
-  // 이미 확인한 질문·오류도 완료할 수 있다. 새 알림에는 일반 결과의 시각 오차 허용을 적용하지 않는다.
-  const graceMs = live.status === 'question' || live.status === 'error' ? 0 : 2000
-  const doneOverrideActive = override?.state === 'done' && lastTs <= override.at + graceMs
+  // 탭을 복원하거나 작업공간을 저장한 시각으로는 새 결과를 판정할 수 없다.
+  // 대기 탭도 기록에 중단·미처리·실행 중 상태가 있으면 해당 상태를 유지한다.
+  if (live.status === 'idle' && !live.attention) {
+    if (log) return classifyWorkLogSession(log, override)
+    if (override?.state === 'review') {
+      return { lane: 'review', badge: '다시 확인', tone: 'review', attention: true, manuallyCompleted: false }
+    }
+    if (!override) return null
+    return { lane: 'done', badge: '완료', tone: 'done', attention: false, manuallyCompleted: true }
+  }
 
+  // 새 메시지·질문은 즉시 표시하되, 작업 기록의 시각 오차만 2초까지 허용한다.
+  const doneOverrideActive = override?.state === 'done' &&
+    (live.updatedAt ?? 0) <= override.at && lastTs <= override.at + 2000
   if (doneOverrideActive) {
     return { lane: 'done', badge: '완료', tone: 'done', attention: false, manuallyCompleted: true }
   }
@@ -289,8 +303,7 @@ function classifyLiveSession(
       manuallyCompleted: false
     }
   }
-  // 열려 있는 대기 세션(idle)은 아직 완료 처리하지 않았으므로 '확인 필요(작업 중)'에 둔다.
-  return { lane: 'review', badge: '열린 작업', tone: 'review', attention: false, manuallyCompleted: false }
+  return { lane: 'review', badge: '확인 대기', tone: 'attention', attention: true, manuallyCompleted: false }
 }
 
 function classifyWorkLogSession(
@@ -629,57 +642,66 @@ function statusUrgencyRank(status: LiveSessionSnapshot['status']): number {
   return 1
 }
 
+// 같은 프로필의 동일 대화는 탭·기기 수와 무관하게 한 장이다.
+// 세션 ID가 아직 없는 새 탭은 다른 기기의 동명 탭과 합치지 않는다.
 export function mergeLiveSessionSnapshots(
   local: readonly LiveSessionSnapshot[],
   remote: readonly LiveSessionSnapshot[]
 ): LiveSessionSnapshot[] {
-  if (!remote.length) return [...local]
-  const out = local.map((snap) => ({ ...snap }))
-  const bySessionId = new Map<string, number>()
-  const byTab = new Map<string, number>()
-  out.forEach((snap, idx) => {
-    if (snap.sessionId) bySessionId.set(`${snap.profileId ?? 'local'}:${snap.sessionId}`, idx)
-    byTab.set(`${snap.profileId ?? 'local'}:${snap.tabId}`, idx)
-  })
-  const remoteSeen = new Set<string>()
-  for (const rem of remote) {
-    const scope = rem.profileId ?? 'local'
-    const sidKey = rem.sessionId ? `${scope}:${rem.sessionId}` : undefined
-    const tabKey = `${scope}:${rem.tabId}`
-    const matchIdx = (sidKey !== undefined ? bySessionId.get(sidKey) : undefined) ?? byTab.get(tabKey)
-    if (matchIdx !== undefined) {
-      const cur = out[matchIdx]
-      // 동기화와 탭 복원은 대화 활동이 아니다. syncedAt은 데이터의 신선도 판단에만 쓴다.
-      const remTs = rem.updatedAt ?? 0
-      const curTs = cur.updatedAt ?? 0
-      const adoptStatus =
-        (remTs > curTs + 1000 && statusUrgencyRank(rem.status) >= statusUrgencyRank(cur.status)) ||
-        (cur.status === 'idle' && (rem.status === 'working' || rem.status === 'question' || rem.status === 'error'))
-      out[matchIdx] = {
-        ...cur,
-        ...(adoptStatus ? { status: rem.status, attention: rem.attention || cur.attention } : {}),
-        updatedAt: Math.max(curTs, remTs) || cur.updatedAt,
-        originDevice:
-          cur.originDevice === 'android' || rem.originDevice === 'android'
-            ? 'android'
-            : (cur.originDevice || rem.originDevice),
-        provider: cur.provider || rem.provider,
-        sessionTitle: cur.sessionTitle || rem.sessionTitle,
-        caseNumber: cur.caseNumber || rem.caseNumber,
-        caseName: cur.caseName || rem.caseName,
-        partyNames: cur.partyNames || rem.partyNames
-      }
-      continue
+  const byKey = new Map<string, LiveSessionSnapshot>()
+  const add = (next: LiveSessionSnapshot): void => {
+    const scope = next.profileId || 'local'
+    const key = next.sessionId
+      ? `session:${scope}:${next.sessionId}`
+      : `tab:${scope}:${next.deviceId ?? ''}:${next.tabId}`
+    const cur = byKey.get(key)
+    if (!cur) {
+      byKey.set(key, next)
+      return
     }
-    const dedupeKey = sidKey ?? `${scope}:${rem.deviceId ?? ''}:${rem.tabId}`
-    if (remoteSeen.has(dedupeKey)) continue
-    remoteSeen.add(dedupeKey)
-    const idx = out.length
-    out.push({ ...rem, remoteLive: true })
-    if (sidKey) bySessionId.set(sidKey, idx)
-    byTab.set(tabKey, idx)
+    // 실행 중인 탭을 우선하고, 단순 대기 탭은 최근 결과를 덮어쓰지 않는다.
+    const priority = (s: LiveSessionSnapshot): number =>
+      s.status === 'working' ? 2 : s.status === 'idle' && !s.attention ? 0 : 1
+    const preferNext = (priority(next) - priority(cur) ||
+      (next.updatedAt ?? 0) - (cur.updatedAt ?? 0) ||
+      statusUrgencyRank(next.status) - statusUrgencyRank(cur.status) ||
+      Number(next.attention) - Number(cur.attention)) > 0
+    const [active, other] = preferNext ? [next, cur] : [cur, next]
+    // 원격 상태를 채택해도 열기 동작은 로컬 탭으로 연결한다.
+    const target = active.remoteLive && !other.remoteLive ? other : active
+    byKey.set(key, {
+      ...target,
+      status: active.status,
+      attention: active.attention,
+      updatedAt: active.updatedAt,
+      originDevice: cur.originDevice === 'android' || next.originDevice === 'android'
+        ? 'android' : cur.originDevice || next.originDevice,
+      provider: active.provider || other.provider,
+      sessionTitle: active.sessionTitle || other.sessionTitle,
+      caseNumber: active.caseNumber || other.caseNumber,
+      caseName: active.caseName || other.caseName,
+      partyNames: active.partyNames || other.partyNames
+    })
   }
-  return out
+  for (const snap of local) add(snap)
+  for (const snap of remote) add({ ...snap, remoteLive: true })
+  return [...byKey.values()]
+}
+
+// 구형 덱이 브리지 연결을 잃으면 최상위 liveSnapshots를 읽는다.
+// 기기별 원본은 유지하고 이 호환 목록에서만 단순 대기 탭을 제외한다.
+export function legacyBoardSnapshots(
+  snapshots: LiveSessionSnapshot[],
+  overrides: SessionBoardOverrides
+): LiveSessionSnapshot[] {
+  return mergeLiveSessionSnapshots(snapshots, []).filter(s => {
+    if (s.status !== 'idle' || s.attention) return true
+    return !!resolveOverride(overrides, [
+      s.sessionId ? `session:${s.profileId || 'local'}:${s.sessionId}` : undefined,
+      s.sessionId ? `sid:${s.sessionId}` : undefined,
+      `tab:${s.tabId}`
+    ])
+  }).slice(0, 300)
 }
 
 export function buildSessionBoardItems(
@@ -719,7 +741,7 @@ export function buildSessionBoardItems(
   const matchedLogKeys = new Set<string>()
   const items: SessionBoardItem[] = []
 
-  for (const live of liveSessions) {
+  for (const live of mergeLiveSessionSnapshots(liveSessions, [])) {
     let matchedLog: WorkLogItem | undefined
     if (live.sessionId) {
       const exactKey = `${live.profileId ?? 'local'}:${live.sessionId}`
@@ -761,7 +783,8 @@ export function buildSessionBoardItems(
       `tab:${live.tabId}`
     ])
     const lastTs = activityTs || live.createdAt || override?.at || live.syncedAt || now
-    const classified = classifyLiveSession(live, activityTs, override)
+    const classified = classifyLiveSession(live, activityTs, override, matchedLog)
+    if (!classified) continue
     const displayTitle =
       live.sessionTitle?.trim() ||
       matchedLog?.title?.trim() ||

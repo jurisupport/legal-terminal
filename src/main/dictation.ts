@@ -157,7 +157,7 @@ export async function setKey(key: string, provider: DictationProvider): Promise<
   await setSettings({ [keyField(provider)]: value ? encodeSecret(value) : undefined })
 }
 
-function readKey(settings: Settings, provider: DictationProvider): { status: DictationKeyStatus; key?: string } {
+export function readKey(settings: Settings, provider: DictationProvider): { status: DictationKeyStatus; key?: string } {
   const enc = settings[keyField(provider)]
   if (!safeStorage.isEncryptionAvailable()) return { status: 'unavailable' }
   if (!enc) return { status: 'missing' }

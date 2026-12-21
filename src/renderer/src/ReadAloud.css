@@ -1,0 +1,32 @@
+.speech-panel {
+  position: fixed;
+  right: 16px;
+  bottom: 32px;
+  z-index: 1400;
+  max-width: min(510px, calc(100vw - 32px));
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  color: var(--fg);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-popover);
+  font-size: 12px;
+  -webkit-app-region: no-drag;
+}
+.speech-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.speech-controls strong, .speech-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.speech-controls strong { max-width: 140px; margin-right: auto; }
+.speech-controls button, .speech-controls select {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg-input);
+  cursor: pointer;
+}
+.speech-controls button:hover { border-color: var(--accent); }
+.speech-controls .speech-primary { background: var(--accent); color: var(--accent-fg); }
+.speech-panel p { margin: 7px 0 0; color: var(--fg-muted); line-height: 1.5; }
+.speech-panel .speech-preview, .speech-panel [role="alert"] { color: var(--fg-strong); }

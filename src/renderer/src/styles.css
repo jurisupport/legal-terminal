@@ -8373,6 +8373,19 @@ fieldset.todo-card { margin: 0; min-width: 0; max-width: 100%; box-sizing: borde
 .work-board-links button:hover, .work-board-window > header button:hover { background: #8996a830; }
 .work-board-links span { padding: 1px 5px; border-radius: 9px; background: #963841; color: white; font-size: 11px; }
 .work-board-links .work-board-unread { background: #315c86; }
+.workspace-reviews { position: relative; }
+.workspace-reviews summary { cursor: pointer; padding: 5px 8px; white-space: nowrap; }
+.workspace-reviews ul {
+  position: absolute; top: calc(100% + 6px); left: 0; z-index: 1001;
+  width: min(420px, calc(100vw - 150px)); max-height: min(60vh, 520px); overflow: auto;
+  margin: 0; padding: 4px; list-style: none; background: var(--bg-alt); color: var(--fg);
+  border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 28px #0006;
+}
+.workspace-reviews li button {
+  display: grid; gap: 4px; width: 100%; padding: 9px 10px;
+  text-align: left; white-space: normal; overflow-wrap: anywhere;
+}
+.workspace-reviews small { color: var(--fg-muted); }
 .work-board-window {
   position: fixed; inset: 0; margin: 0; padding: 0; border: 0; width: 100vw; height: 100vh;
   max-width: none; max-height: none; box-sizing: border-box; background: var(--bg-subtle); color: var(--fg);

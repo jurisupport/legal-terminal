@@ -12,6 +12,7 @@ import {
   filterSessionBoardItems,
   mergeLiveSessionSnapshots,
   mergeSessionBoardOverrides,
+  MAX_BOARD_OVERRIDE_KEYS,
   setSessionBoardOverride,
   REMOTE_LIVE_BUCKET_TTL_MS,
   REMOTE_WORKING_STALE_MS
@@ -280,7 +281,7 @@ const now = 1_800_000_000_000
         '\n({ remoteBoardMergeCommand, remoteActivityMergeCommand })',
       { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }
     ).outputText,
-    { exports: {} }
+    { exports: {}, MAX_BOARD_OVERRIDE_KEYS }
   )
 
   const boardPy = api.remoteBoardMergeCommand()
@@ -458,11 +459,12 @@ const now = 1_800_000_000_000
 {
   const tab = { tabId: 'deck-tab', sessionId: 'deck', title: '기존 사건', kind: 'agent',
     cwd: '/srv/c', status: 'idle', attention: false, createdAt: now - 60_000 }
-  const [card] = buildSessionBoardItems([tab], [], 'week', now)
+  const [card] = buildSessionBoardItems([{ ...tab, status: 'done' }], [], 'week', now)
   const previous = Object.fromEntries(Array.from({ length: 600 }, (_, i) =>
     ['sid:previous-' + i, { state: 'done', at: now - i - 1 }]))
   const completed = JSON.parse(JSON.stringify(setSessionBoardOverride(previous, card, 'done', now)))
-  assert.equal(Object.keys(completed).length, 600)
+  assert.equal(Object.keys(completed).length, 603)
+  assert.equal(completed['sid:previous-599'].state, 'done', 'previous completion survives key #601')
   for (const key of [card.overrideKey, 'sid:deck', 'tab:deck-tab', 'sid:previous-550']) {
     assert.equal(completed[key]?.state, 'done', 'deck and desktop must retain the same completion records')
   }
@@ -487,7 +489,8 @@ const now = 1_800_000_000_000
       assert.equal(lane([{ ...tab, status, updatedAt: now + 1 }], days), 'review', 'a fresh alert must appear immediately')
     }
     assert.equal(lane([{ ...tab, status: 'working' }], days), 'running')
-    assert.equal(lane([{ ...tab, updatedAt: now + 10_000 }], days), 'review')
+    assert.equal(lane([{ ...tab, updatedAt: now + 10_000 }], days), 'done', 'idle metadata is not a result')
+    assert.equal(lane([{ ...tab, status: 'done', updatedAt: now + 1 }], days), 'review')
   }
 }
 

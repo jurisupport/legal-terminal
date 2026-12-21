@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http'
-import type { BrowserWindow, IpcMain } from 'electron'
+import { BrowserWindow, type IpcMain, type IpcMainEvent } from 'electron'
 import {
   DECK_BRIDGE_DEFAULT_PORT,
   type DeckActionCommand,
@@ -15,7 +15,6 @@ const MAX_BODY_BYTES = 256 * 1024
 
 export interface DeckBridgeOptions {
   ipcMain: IpcMain
-  getMainWindow: () => BrowserWindow | null
   appVersion: string
   port?: number
 }
@@ -75,17 +74,61 @@ function bringWindowToFront(win: BrowserWindow | null): void {
 
 export function startDeckBridge(opts: DeckBridgeOptions): () => void {
   const port = resolvePort(opts.port)
-  let latestState: DeckStateSnapshot | null = null
-
-  const onState = (_event: unknown, snapshot: DeckStateSnapshot): void => {
-    if (!snapshot || typeof snapshot !== 'object') return
-    latestState = { ...snapshot, appVersion: opts.appVersion }
+  // Track the last focused workspace, including while another app has focus.
+  // Background refreshes must not steal the deck from that workspace.
+  const states = new Map<BrowserWindow, DeckStateSnapshot>()
+  const cleanups = new Map<BrowserWindow, () => void>()
+  let owner: BrowserWindow | undefined
+  const onState = (event: IpcMainEvent, snapshot: DeckStateSnapshot): void => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    if (!win || win.isDestroyed() || !snapshot?.board) return
+    if (!states.has(win)) {
+      const focus = (): void => { owner = win }
+      const close = (): void => {
+        win.removeListener('focus', focus)
+        win.removeListener('closed', close)
+        cleanups.delete(win)
+        states.delete(win)
+        if (owner === win) owner = states.keys().next().value
+      }
+      cleanups.set(win, close)
+      win.on('focus', focus)
+      win.once('closed', close)
+    }
+    states.set(win, { ...snapshot, windowId: win.id, appVersion: opts.appVersion })
+    if (!owner || win.isFocused()) owner = win
   }
   opts.ipcMain.on('deck:state', onState)
 
   const dispatchAction = (action: DeckActionCommand): { ok: boolean; error?: string } => {
     if (!action || typeof action !== 'object' || typeof action.type !== 'string') {
       return { ok: false, error: 'invalid action' }
+    }
+
+    const win = owner
+    const latestState = win && states.get(win)
+    if (!win || win.isDestroyed() || !latestState || win.webContents.isDestroyed()) {
+      return { ok: false, error: 'workspace unavailable' }
+    }
+    if (action.type === 'board_toggle_done') {
+      const { overrideKey } = action
+      const card = latestState.board.items.find(item => item.overrideKey === overrideKey)
+      if (action.windowId !== undefined && action.windowId !== win.id) {
+        return { ok: false, error: 'workspace changed' }
+      }
+      if (!card || card.lane !== (action.done ? 'review' : 'done') ||
+          (action.lastTs != null && action.lastTs !== card.lastTs)) {
+        return { ok: false, error: 'board card changed' }
+      }
+      if (action.activeOnly && (!action.done || !card.isLive || !card.tabId ||
+          action.tabId !== card.tabId || card.tabId !== latestState.activeSessionId ||
+          latestState.activeSessionStatus === 'working' || action.lastTs !== card.lastTs ||
+          action.windowId !== win.id)) {
+        return { ok: false, error: 'active agent changed' }
+      }
+      action = { type: 'board_toggle_done', done: action.done, overrideKey: card.overrideKey,
+        ...(action.activeOnly ? { activeOnly: true } : {}),
+        lastTs: card.lastTs, tabId: card.tabId, sessionId: card.sessionId }
     }
 
     if (action.type === 'approve_permission') {
@@ -113,11 +156,6 @@ export function startDeckBridge(opts: DeckBridgeOptions): () => void {
       return interruptAgentSession(targetId)
     }
 
-    const win = opts.getMainWindow()
-    if (!win || win.isDestroyed()) {
-      return { ok: false, error: 'main window unavailable' }
-    }
-
     const shouldFocusWindow =
       action.type === 'focus_window' ||
       action.type === 'focus_case' ||
@@ -143,6 +181,7 @@ export function startDeckBridge(opts: DeckBridgeOptions): () => void {
   }
 
   let server: Server | null = createServer((req, res) => {
+    const latestState = owner && states.get(owner)
     const method = req.method || 'GET'
     const url = (req.url || '/').split('?')[0]
 
@@ -151,8 +190,9 @@ export function startDeckBridge(opts: DeckBridgeOptions): () => void {
         ok: true,
         app: 'legal-terminal',
         version: opts.appVersion,
+        reviewSync: 3,
         port,
-        hasState: latestState !== null,
+        hasState: Boolean(latestState),
         updatedAt: latestState?.updatedAt ?? null
       })
       return
@@ -194,6 +234,7 @@ export function startDeckBridge(opts: DeckBridgeOptions): () => void {
 
   return () => {
     opts.ipcMain.removeListener('deck:state', onState)
+    for (const cleanup of cleanups.values()) cleanup()
     if (server) {
       try {
         server.close()

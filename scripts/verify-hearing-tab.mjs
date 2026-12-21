@@ -178,7 +178,7 @@ try {
       if (String(targetPath).startsWith(dashboardDrafts) && String(targetPath).endsWith('.hearing.json')) {
         return { ok: true, isDir: false, size: 512, mtimeMs: Date.now() }
       }
-      return { ok: false, error: 'missing' }
+      return { ok: false, error: '원격 경로를 찾을 수 없습니다', missing: true }
     })
     replace('fs:readText', (_event, targetPath) => {
       const text = globalThis.__hearingWrites?.findLast((write) => write.path === targetPath)?.content ?? JSON.stringify({

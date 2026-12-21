@@ -9,7 +9,10 @@ import { buildSshArgs, execPooledSsh } from './sshOptions'
 import {
   extractMobileWorkspaceLiveSnapshots,
   extractOtherDeviceLiveSnapshots,
+  legacyBoardSnapshots,
+  mergeLiveSessionSnapshots,
   mergeSessionBoardOverrides,
+  MAX_BOARD_OVERRIDE_KEYS,
   REMOTE_LIVE_BUCKET_TTL_MS,
   sanitizeLiveSnapshotsList,
   type DeviceLiveSnapshotsBucket,
@@ -2793,7 +2796,7 @@ function sanitizeBoardOverrides(raw: unknown): Record<string, { state: 'done' | 
       if (sid) put(`sid:${sid}`, entry)
     }
   }
-  return Object.fromEntries(Object.entries(out).sort((a, b) => b[1].at - a[1].at).slice(0, 600))
+  return Object.fromEntries(Object.entries(out).sort((a, b) => b[1].at - a[1].at).slice(0, MAX_BOARD_OVERRIDE_KEYS))
 }
 
 function mergeBoardOverridesMap(
@@ -2844,37 +2847,15 @@ function sanitizeDeviceBuckets(raw: unknown, now = Date.now()): Record<string, D
   return Object.fromEntries(entries.slice(0, 16))
 }
 
-function combineDeviceBucketsToLiveSnapshots(buckets: Record<string, DeviceLiveSnapshotsBucket>): LiveSessionSnapshot[] {
+function combineDeviceBucketsToLiveSnapshots(
+  buckets: Record<string, DeviceLiveSnapshotsBucket>, overrides: LocalBoardStateFile['overrides']
+): LiveSessionSnapshot[] {
   const ordered = Object.values(buckets).sort((a, b) => b.updatedAt - a.updatedAt)
-  const seen = new Set<string>()
-  const out: LiveSessionSnapshot[] = []
-  for (const bucket of ordered) {
-    for (const snap of bucket.snapshots) {
-      const key = snap.sessionId ? `sid:${snap.profileId ?? 'local'}:${snap.sessionId}` : `tab:${snap.deviceId ?? ''}:${snap.tabId}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      out.push(snap)
-      if (out.length >= 300) return out
-    }
-  }
-  return out
+  return legacyBoardSnapshots(ordered.flatMap(bucket => bucket.snapshots), overrides)
 }
 
 function dedupeRemoteLiveSnapshots(lists: LiveSessionSnapshot[][]): LiveSessionSnapshot[] {
-  const seen = new Set<string>()
-  const out: LiveSessionSnapshot[] = []
-  for (const list of lists) {
-    for (const snap of list) {
-      const key = snap.sessionId
-        ? `sid:${snap.profileId ?? 'local'}:${snap.sessionId}`
-        : `tab:${snap.profileId ?? 'local'}:${snap.deviceId ?? ''}:${snap.tabId}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      out.push(snap)
-      if (out.length >= 300) return out
-    }
-  }
-  return out
+  return mergeLiveSessionSnapshots([], lists.flat()).slice(0, 300)
 }
 
 interface LocalBoardStateFile {
@@ -3053,7 +3034,7 @@ function remoteBoardMergeCommand(): string {
     "            entry = {'state': st, 'at': int(at)}",
     '            put(k, entry)',
     "            if k.startswith('session:') and k.rfind(':') > 8: put('sid:' + k[k.rfind(':')+1:], entry)",
-    "    top = dict(sorted(merged.items(), key=lambda kv: kv[1]['at'], reverse=True)[:600])",
+    `    top = dict(sorted(merged.items(), key=lambda kv: kv[1]['at'], reverse=True)[:${MAX_BOARD_OVERRIDE_KEYS}])`,
     "    cur['version'] = 1",
     "    cur['updatedAt'] = now_ms",
     "    cur['overrides'] = top",
@@ -3617,7 +3598,7 @@ export function saveSharedBoardState(patch: {
           nextBuckets[deviceId] = { updatedAt: now, snapshots: nextOwnLive }
         }
         const combinedLocalLive = Object.keys(nextBuckets).length
-          ? combineDeviceBucketsToLiveSnapshots(nextBuckets)
+          ? combineDeviceBucketsToLiveSnapshots(nextBuckets, nextOverrides)
           : nextOwnLive
         await writeAtomicJson(file, {
           version: 1 as const,
@@ -3666,7 +3647,7 @@ export function saveSharedBoardState(patch: {
             nextOverrides = mergeBoardOverridesMap(latest.overrides, nextOverrides)
             const latestBuckets: Record<string, DeviceLiveSnapshotsBucket> = { ...(latest.liveSnapshotsByDevice ?? {}) }
             const combinedLocalLive = Object.keys(latestBuckets).length
-              ? combineDeviceBucketsToLiveSnapshots(latestBuckets)
+              ? combineDeviceBucketsToLiveSnapshots(latestBuckets, nextOverrides)
               : latest.liveSnapshots
             await writeAtomicJson(file, {
               version: 1 as const,

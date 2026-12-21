@@ -1,3 +1,4 @@
+import { ReadButton } from '../ReadAloud'
 import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { Decoration, EditorView, keymap, drawSelection, dropCursor, type DecorationSet } from '@codemirror/view'
 import {
@@ -1584,6 +1585,7 @@ export default function MarkdownEditor({
             <span className="tb-divider" />
           </>
         )}
+        <ReadButton label="문서 전체" markdown={!plainText} text={() => viewRef.current?.state.doc.toString() ?? ''} />
         <button className="tb-btn" title={`저장 (${saveShortcut})`} aria-label="저장" onClick={() => void saveNow()}>
           <IconSave size={14} />
         </button>

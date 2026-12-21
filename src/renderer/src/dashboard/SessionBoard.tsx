@@ -36,7 +36,7 @@ import WorkLogView from './WorkLogView'
 import {
   DECK_BOARD_CONTROL_EVENT,
   DECK_BOARD_STATE_EVENT,
-  type DeckBoardCard,
+  buildDeckBoardSnapshot,
   type DeckBoardControlDetail,
   type DeckBoardSnapshot
 } from '../../../shared/deckBridge'
@@ -68,7 +68,7 @@ const LANES: { key: SessionBoardLane; title: string; subtitle: string; empty: st
   {
     key: 'review',
     title: '확인 필요',
-    subtitle: '결과 확인 · 답변 대기 · 작업 중',
+    subtitle: '새 결과 · 답변 및 승인 대기 · 오류 및 중단',
     empty: '확인할 세션이 없습니다. 모두 정리되었습니다.',
     droppable: true
   },
@@ -195,6 +195,68 @@ function saveOverrides(next: SessionBoardOverrides): void {
   } catch {
     // Ignore storage quota errors in restricted contexts.
   }
+}
+
+// 보드를 닫아도 마지막 조회 기간과 작업 기록을 그대로 사용한다.
+// 화면을 전환하면 이전 요청이 보드에서 받은 최신 결과를 덮어쓰지 않도록 한다.
+export function useWorkspaceBoard(
+  live: LiveSessionSnapshot[],
+  enabled: boolean,
+  overrideRevision: number
+): DeckBoardSnapshot | null {
+  const [revision, refresh] = useState(0)
+  useEffect(() => {
+    if (!enabled) return
+    const changed = (event: StorageEvent): void => {
+      if (event.key === OVERRIDES_STORAGE_KEY) refresh(n => n + 1)
+    }
+    window.addEventListener('storage', changed)
+    return () => window.removeEventListener('storage', changed)
+  }, [enabled])
+  useEffect(() => {
+    if (!enabled || !window.lt?.sessions?.workLog) return
+    let disposed = false
+    let pending = false
+    const update = async (): Promise<void> => {
+      if (pending || document.hidden) return
+      pending = true
+      try {
+        const period = (cachedBoardUi ?? loadSavedBoardUi())?.period ?? 'week'
+        const days = Math.max(PERIOD_DAYS[period], cachedWindowDays)
+        const result = await window.lt.sessions.workLog(days)
+        if (disposed) return
+        cachedWindowDays = days
+        cachedWorkLogDays = result
+        refresh(n => n + 1)
+      } catch {
+        // Keep the last successful board during a temporary disconnect.
+      } finally {
+        pending = false
+      }
+    }
+    if (!cachedWorkLogDays) void update()
+    const timer = window.setInterval(update, 60_000)
+    document.addEventListener('visibilitychange', update)
+    return () => {
+      disposed = true
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', update)
+    }
+  }, [enabled])
+  return useMemo(() => {
+    if (!enabled) return null
+    const ui = cachedBoardUi ?? loadSavedBoardUi()
+    const items = buildSessionBoardItems(
+      live, cachedWorkLogDays ?? [], ui?.period ?? 'week', Date.now(), cachedCaseDirectory ?? [], loadOverrides()
+    )
+    const scoped = filterSessionBoardItems(items, {
+      query: cachedBoardUi?.query, source: ui?.sourceFilter, caseKey: ui?.caseFilter
+    })
+    return buildDeckBoardSnapshot(
+      scoped, summarizeSessionBoard(scoped), false, ui?.view ?? 'kanban', ui?.quickFilter ?? 'all',
+      cachedWorkLogDays !== null
+    )
+  }, [enabled, live, revision, overrideRevision])
 }
 
 function casePartySummary(c: JsCase): string {
@@ -1117,7 +1179,12 @@ export default function SessionBoard({
     [combinedLiveSessions, workLogDays, period, caseDirectory, overrides]
   )
 
-  const summary = useMemo(() => summarizeSessionBoard(allItems), [allItems])
+  // Apply the same search, case and source filters to the workspace, counts and deck.
+  // Quick filter only switches lanes. The deck has its own completed-items page.
+  const scopedItems = useMemo(() => filterSessionBoardItems(allItems, {
+    query, source: sourceFilter, caseKey: caseFilter || undefined
+  }), [allItems, query, sourceFilter, caseFilter])
+  const summary = useMemo(() => summarizeSessionBoard(scopedItems), [scopedItems])
 
   const caseOptions = useMemo(() => {
     const map = new Map<string, string>()
@@ -1128,14 +1195,8 @@ export default function SessionBoard({
   }, [allItems])
 
   const filteredItems = useMemo(
-    () =>
-      filterSessionBoardItems(allItems, {
-        query,
-        source: sourceFilter,
-        caseKey: caseFilter || undefined,
-        quickFilter
-      }),
-    [allItems, query, sourceFilter, caseFilter, quickFilter]
+    () => filterSessionBoardItems(scopedItems, { quickFilter }),
+    [scopedItems, quickFilter]
   )
 
   const caseGroups = useMemo(() => groupSessionBoardByCase(filteredItems), [filteredItems])
@@ -1144,6 +1205,17 @@ export default function SessionBoard({
     () => (selectedKey ? allItems.find((i) => i.key === selectedKey) ?? null : null),
     [allItems, selectedKey]
   )
+
+  useEffect(() => {
+    const changed = (event: StorageEvent): void => {
+      if (event.key !== OVERRIDES_STORAGE_KEY) return
+      const next = mergeSessionBoardOverrides(overridesRef.current, loadOverrides())
+      overridesRef.current = next
+      setOverrides(next)
+    }
+    window.addEventListener('storage', changed)
+    return () => window.removeEventListener('storage', changed)
+  }, [])
 
   const setItemState = (item: SessionBoardTarget, targetState: 'done' | 'review'): void => {
     const next = setSessionBoardOverride(overridesRef.current, item, targetState)
@@ -1192,40 +1264,9 @@ export default function SessionBoard({
   deckAllItemsRef.current = allItems
 
   useEffect(() => {
-    const cards: DeckBoardCard[] = allItems.slice(0, 40).map((item) => ({
-      key: item.key,
-      overrideKey: item.overrideKey,
-      lane: item.lane,
-      isLive: item.isLive,
-      isRemoteLive: item.isRemoteLive,
-      tabId: item.tabId,
-      sessionId: item.sessionId,
-      title: item.title,
-      caseLabel: item.caseLabel,
-      cwd: item.cwd,
-      profileId: item.profileId,
-      provider: item.provider,
-      originDevice: item.originDevice,
-      statusBadge: item.statusBadge,
-      statusTone: item.statusTone,
-      attention: item.attention,
-      manuallyCompleted: item.manuallyCompleted,
-      lastTs: item.lastTs
-    }))
-    const detail: DeckBoardSnapshot = {
-      open: true,
-      view,
-      quickFilter,
-      counts: {
-        running: summary.runningCount,
-        review: summary.reviewCount,
-        done: summary.doneCount,
-        total: summary.total
-      },
-      items: cards
-    }
+    const detail = buildDeckBoardSnapshot(scopedItems, summary, true, view, quickFilter, cachedWorkLogDays !== null)
     window.dispatchEvent(new CustomEvent<DeckBoardSnapshot>(DECK_BOARD_STATE_EVENT, { detail }))
-  }, [allItems, view, quickFilter, summary])
+  }, [scopedItems, view, quickFilter, summary])
 
   useEffect(() => {
     const onControl = (event: Event): void => {
@@ -1237,6 +1278,10 @@ export default function SessionBoard({
       if (target) {
         // 카드가 작업 기록에서 실시간 탭으로 바뀌거나 아직 로드 중이어도 덱의 식별자를 보존한다.
         const hit = deckAllItemsRef.current.find((item) => item.overrideKey === target.overrideKey)
+        if (hit && (hit.lane === 'running' || (target.lastTs != null && hit.lastTs !== target.lastTs))) {
+          event.preventDefault()
+          return
+        }
         deckSetItemStateRef.current(hit ?? target, target.done ? 'done' : 'review')
         event.preventDefault()
       }

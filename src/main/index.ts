@@ -1,4 +1,6 @@
 import { boardWorkLogCards, registerWorkBoards } from './workBoardIpc'
+import { synthesizeSpeech } from './geminiSpeech'
+import type { SpeechRequest, SpeechResult } from '../shared/readAloud'
 import { startDeckBridge } from './deckBridge'
 import { setBoardWorkLogReader } from './workBoard'
 import { dateKeyLocal, departmentDayDigest } from './workLogData'
@@ -13,7 +15,7 @@ import type { SendClaudeOptions } from '../shared/claudeAsk'
 import { GENERAL_CHAT_FOLDER } from '../shared/generalChat'
 import { MEDIA_SCHEME, copyCachedMedia, registerMediaIpc, registerMediaProtocol } from './media'
 import { normalizeMediaSelection, type MediaAskRequest } from '../shared/media'
-import { app, protocol, BrowserWindow, shell, ipcMain, dialog, screen, session, Menu, clipboard, Notification, powerMonitor, net, type WebContents } from 'electron'
+import { app, protocol, BrowserWindow, shell, ipcMain, dialog, screen, session, Menu, MenuItem, clipboard, Notification, powerMonitor, net, type WebContents } from 'electron'
 import { spawn } from 'child_process'
 import { createHash, randomUUID } from 'crypto'
 import { join, basename, dirname, extname, isAbsolute, resolve, sep, posix } from 'path'
@@ -34,6 +36,7 @@ import { checkUpdate, compareVersions, fetchLatestRelease } from './update'
 import { promptBundledSkillInstall } from './skillInstall'
 import { imageInfo } from './imageSize'
 import {
+  readKey as readSpeechKey,
   keyStatus as dictationKeyStatus,
   reviewSpeakers,
   setKey as setDictationKey,
@@ -87,6 +90,7 @@ import {
   rfsCreateFile,
   rfsMove,
   rfsRename,
+  RemotePathNotFound,
   rfsStat,
   rfsRealpath,
   rfsProjectWorkspace,
@@ -241,6 +245,50 @@ function recoverWindowInput(win: BrowserWindow | null): void {
   win.blur()
   win.focus()
   focusWindowInput(win)
+}
+
+// 울란지 4번은 Edit에서 이름이 일치하는 첫 항목을 누른다. macOS가 메뉴를
+// 펼칠 때 동적으로 추가하는 Start Dictation 항목에 의존하지 않는다.
+function macEditMenu(): MenuItem {
+  const edit = new MenuItem({ role: 'editMenu' })
+  edit.submenu!.insert(0, new MenuItem({
+    label: 'Mac 받아쓰기',
+    accelerator: 'Command+Control+Shift+M',
+    click: () => {
+      const win = BrowserWindow.getFocusedWindow()
+      if (win) void toggleMacDictation(win)
+    }
+  }))
+  edit.submenu!.insert(1, new MenuItem({ type: 'separator' }))
+  return edit
+}
+
+async function toggleMacDictation(win: BrowserWindow): Promise<void> {
+  const contents = win.webContents
+  const canDictate = () => !win.isDestroyed() && win.isFocused() && win.isEnabled() &&
+    !contents.isDestroyed() && !contents.isDevToolsFocused()
+  if (!canDictate()) return
+  try {
+    const ready = await contents.executeJavaScript(`(() => {
+      const active = document.activeElement
+      if (!document.hasFocus()) return false
+      if (active?.matches('input, textarea')) {
+        return !active.matches(':disabled, [readonly], input[type="password"]')
+      }
+      if (active?.isContentEditable) return true
+      if (document.querySelector('dialog[open], [aria-modal="true"], [role="dialog"]')) return false
+      const prompts = [...document.querySelectorAll('.term-pane .agent-composer > textarea')]
+        .filter(el => el.checkVisibility({ visibilityProperty: true }) && !el.disabled && !el.readOnly)
+      const prompt = prompts.find(el => el.closest('.term-pane')?.contains(active)) ??
+        (prompts.length === 1 ? prompts[0] : null)
+      if (!prompt) return false
+      prompt.focus({ preventScroll: true })
+      return document.activeElement === prompt
+    })()`)
+    if (ready && canDictate() && contents.isFocused()) Menu.sendActionToFirstResponder('startDictation:')
+  } catch (error) {
+    console.warn('Mac 받아쓰기 입력창 확인 실패', error)
+  }
 }
 
 function requestWindowAttention(win: BrowserWindow, reason?: 'done' | 'question'): void {
@@ -1224,6 +1272,25 @@ ipcMain.handle('settings:set', async (_e, patch: Partial<Settings>) => {
   }
   return publicSettings(await setSettings(safePatch))
 })
+// Each window has one player and at most one pending synthesis (including prefetch).
+const speechRequests = new WeakMap<WebContents, AbortController>()
+ipcMain.on('speech:cancel', ({ sender }) => speechRequests.get(sender)?.abort())
+ipcMain.handle('speech:synthesize', async ({ sender, senderFrame }, input: SpeechRequest): Promise<SpeechResult> => {
+  if (senderFrame !== sender.mainFrame) return { error: '문서 안에서는 음성을 요청할 수 없습니다.' }
+  speechRequests.get(sender)?.abort()
+  const controller = new AbortController()
+  const cancel = (): void => controller.abort()
+  speechRequests.set(sender, controller)
+  sender.once('destroyed', cancel)
+  try {
+    const { key } = readSpeechKey(await getSettings(), 'gemini')
+    return await synthesizeSpeech(input, key, controller.signal)
+  } finally {
+    sender.removeListener('destroyed', cancel)
+    if (speechRequests.get(sender) === controller) speechRequests.delete(sender)
+  }
+})
+
 ipcMain.handle('dictation:keyStatus', (_e, provider: DictationProvider) => dictationKeyStatus(provider))
 ipcMain.handle('dictation:setKey', (_e, key: string, provider: DictationProvider) => setDictationKey(key, provider))
 ipcMain.handle('dictation:reviewSpeakers', (_e, input: SpeakerReviewInput) => reviewSpeakers(input))
@@ -3232,7 +3299,10 @@ ipcMain.handle('fs:stat', async (_e, filePath: string) => {
     const st = await stat(filePath)
     return { ok: true, size: st.size, isDir: st.isDirectory(), mtimeMs: st.mtimeMs }
   } catch (e) {
-    return { ok: false, error: String(e) }
+    const missing = isRemote(filePath)
+      ? e instanceof RemotePathNotFound
+      : (e as NodeJS.ErrnoException)?.code === 'ENOENT'
+    return { ok: false, error: String(e), missing }
   }
 })
 
@@ -3314,7 +3384,6 @@ app.whenReady().then(() => {
   stopWorkBoards = registerWorkBoards()
   stopDeckBridge = startDeckBridge({
     ipcMain,
-    getMainWindow: () => mainWindow,
     appVersion: app.getVersion()
   })
   setDictationOnlineCheck(() => net.isOnline())
@@ -3345,7 +3414,7 @@ app.whenReady().then(() => {
     Menu.setApplicationMenu(
       Menu.buildFromTemplate([
         { role: 'appMenu' },
-        { role: 'editMenu' },
+        macEditMenu(),
         {
           label: '보기',
           submenu: [

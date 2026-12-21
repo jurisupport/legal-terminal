@@ -1058,6 +1058,7 @@ export interface LtApi {
     get: () => Promise<AppSettings>
     set: (patch: Partial<AppSettings>) => Promise<AppSettings>
   }
+  speech: import('../../shared/readAloud').SpeechApi
   dictation: {
     keyStatus: (provider: DictationProvider) => Promise<DictationKeyStatus>
     setKey: (key: string, provider: DictationProvider) => Promise<void>
@@ -1167,7 +1168,7 @@ export interface LtApi {
       filePath: string
     ) => Promise<
       | { ok: true; size: number; isDir: boolean; mtimeMs?: number }
-      | { ok: false; error: string }
+      | { ok: false; error: string; missing: boolean }
     >
     clipboardFiles: () => Promise<{ paths: string[]; formats: string[] }>
     saveClipboardImage: (data: Uint8Array, mimeType?: string) => Promise<{ path: string }>

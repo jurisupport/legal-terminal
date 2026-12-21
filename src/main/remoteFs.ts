@@ -936,12 +936,16 @@ function sftpLstat(sftp: SFTPWrapper, path: string): Promise<unknown> {
   return sftpRequest(sftp, (done) => sftp.lstat(path, done))
 }
 
+export class RemotePathNotFound extends Error {}
+
 async function resolveRemotePath(sftp: SFTPWrapper, requestedPath: string): Promise<string> {
+  let missing = false
   try {
     await sftpLstat(sftp, requestedPath)
     return requestedPath
-  } catch {
-    /* Try component-wise Unicode normalization fallback below. */
+  } catch (error) {
+    // SSH_FX_NO_SUCH_FILE alone is inconclusive on filesystems with different Unicode normalization.
+    missing = (error as { code?: number })?.code === 2
   }
   const absolute = requestedPath.startsWith('/')
   const parts = requestedPath.split('/').filter(Boolean)
@@ -949,7 +953,11 @@ async function resolveRemotePath(sftp: SFTPWrapper, requestedPath: string): Prom
   for (const part of parts) {
     const list = await sftpRequest<{ filename: string }[]>(sftp, (done) => sftp.readdir(current, done))
     const hit = list.find((e) => sameFsName(e.filename, part))
-    if (!hit) throw new Error('원격 경로를 찾을 수 없습니다: ' + requestedPath)
+    if (!hit) {
+      const message = '원격 경로를 찾을 수 없습니다: ' + requestedPath
+      if (missing) throw new RemotePathNotFound(message)
+      throw new Error(message)
+    }
     current = current === '/' ? '/' + hit.filename : posix.join(current, hit.filename)
   }
   return current

@@ -1,3 +1,4 @@
+import type { SpeechApi } from '../shared/readAloud'
 import type { BoardApi } from '../shared/workBoard'
 import type { SharedUiOperation, SharedUiResult } from '../shared/sharedUiState'
 import type { JsUpcomingHearing, TodoAssigneesParams } from '../main/jurisupport'
@@ -997,6 +998,10 @@ const api = {
     set: (patch: Partial<AppSettings>): Promise<AppSettings> =>
       ipcRenderer.invoke('settings:set', patch)
   },
+  speech: {
+    synthesize: input => ipcRenderer.invoke('speech:synthesize', input),
+    cancel: () => ipcRenderer.send('speech:cancel')
+  } satisfies SpeechApi,
   dictation: {
     keyStatus: (provider: DictationProvider): Promise<DictationKeyStatus> =>
       ipcRenderer.invoke('dictation:keyStatus', provider),
@@ -1198,7 +1203,7 @@ const api = {
       filePath: string
     ): Promise<
       | { ok: true; size: number; isDir: boolean; mtimeMs?: number }
-      | { ok: false; error: string }
+      | { ok: false; error: string; missing: boolean }
     > => ipcRenderer.invoke('fs:stat', filePath)
   },
   projects: {

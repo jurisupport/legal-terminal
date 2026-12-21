@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { buildDeckBoardSnapshot } from '../src/shared/deckBridge.ts'
 import {
   buildSessionBoardItems,
   filterSessionBoardItems,
   groupSessionBoardByCase,
+  legacyBoardSnapshots,
   summarizeSessionBoard
 } from '../src/shared/sessionBoard.ts'
 
@@ -193,3 +195,64 @@ assert.equal(groups[0].runningCount, 1)
 assert.equal(groups[0].reviewCount, 1)
 
 console.log('3-lane session board model, manual completion, auto-wakeup, party enrichment, and grouping ok')
+
+// A long review queue must remain actionable after closing the board.
+{
+  const logs = Array.from({ length: 52 }, (_, i) => ({
+    sessionId: 'log-' + i, cwd: '/work', lastTs: now - i, title: '작업 ' + i, status: 'unfinished'
+  }))
+  const finished = logs.map(row => ({ ...row, status: 'done', sessionId: 'done-' + row.sessionId }))
+  const items = buildSessionBoardItems(live, [{ items: [...logs, ...finished] }], 'week', now)
+  const summary = summarizeSessionBoard(items)
+  for (const open of [true, false]) {
+    const snapshot = buildDeckBoardSnapshot(items, summary, open, 'kanban', 'all', true)
+    const reviews = snapshot.items.filter(item => item.lane === 'review')
+    assert.equal(reviews.length, summary.reviewCount)
+    assert.deepEqual(reviews.map(c => c.key), items.filter(c => c.lane === 'review').map(c => c.key))
+    assert.equal(snapshot.items.filter(item => item.lane === 'running').length, summary.runningCount)
+    assert.equal(snapshot.items.filter(item => item.lane === 'done').length, summary.doneCount)
+    assert.ok(summary.doneCount >= 52)
+    assert.equal(snapshot.includesWorkLog, true)
+  }
+}
+
+// One result open in two tabs plus four unrelated idle remote tabs.
+{
+  const result = { ...live[2], updatedAt: now, status: 'done', attention: true }
+  const copy = { ...result, tabId: 'copy', attention: false }
+  const idle = Array.from({ length: 4 }, (_, n) => ({
+    ...result, tabId: 'other-' + n, sessionId: 'old-' + n, status: 'idle',
+    remoteLive: true, attention: false, updatedAt: now - 12 * day, syncedAt: now
+  }))
+  for (const pair of [[result, copy], [copy, result]]) {
+    const sessions = [...pair, ...idle]
+    assert.equal(legacyBoardSnapshots(sessions, {}).length, 1)
+    const cards = buildSessionBoardItems(sessions, [], 'week', now)
+    assert.equal(cards.length, 1)
+    assert.equal(cards[0].tabId, result.tabId)
+    assert.equal(cards[0].statusBadge, '새 결과 도착')
+    for (const open of [true, false]) {
+      const board = buildDeckBoardSnapshot(cards, summarizeSessionBoard(cards), open, 'kanban', 'all', true)
+      assert.deepEqual(board.counts, { running: 0, review: 1, done: 0, total: 1 })
+    }
+    const overrides = { [cards[0].overrideKey]: { state: 'done', at: now } }
+    const restored = { ...copy, status: 'idle', updatedAt: now + day }
+    const completed = buildSessionBoardItems([...sessions, restored], [], 'week', now + day, [], overrides)
+    assert.deepEqual(completed.map(c => c.lane), ['done'])
+    const working = { ...copy, status: 'working', updatedAt: now - 100 }
+    assert.deepEqual(buildSessionBoardItems([...sessions, working], []).map(c => c.lane), ['running'])
+  }
+  const plain = { ...idle[0], remoteLive: false }
+  assert.equal(buildSessionBoardItems([plain], []).length, 0)
+  assert.equal(buildSessionBoardItems([{ ...plain, attention: true }], [])[0].lane, 'review')
+  const reopened = { ['sid:' + plain.sessionId]: { state: 'review', at: now } }
+  assert.equal(buildSessionBoardItems([plain], [], 'week', now, [], reopened)[0].statusBadge, '다시 확인')
+  for (const status of ['pending', 'unfinished', 'running']) {
+    const log = { sessionId: plain.sessionId, status, lastTs: now - 100, cwd: plain.cwd }
+    const cards = buildSessionBoardItems([plain], [{ items: [log] }], 'week', now)
+    assert.deepEqual(cards.map(c => c.lane), [status === 'running' ? 'running' : 'review'])
+  }
+  assert.equal(buildSessionBoardItems([result, { ...copy, profileId: 'other-host' }], []).length, 2)
+  assert.equal(buildSessionBoardItems([result, copy].map(t => ({ ...t, sessionId: undefined })), []).length, 2)
+}
+console.log('Board, workspace and deck duplicate/idle regression checks passed')

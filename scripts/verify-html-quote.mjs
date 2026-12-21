@@ -72,7 +72,7 @@ async function electronCheck({ root, temp, output, channels }) {
       d.dispatchEvent(new d.defaultView.Event('selectionchange'));
       el.dispatchEvent(${keyboard} ? new d.defaultView.KeyboardEvent('keyup', { key: 'ArrowRight', shiftKey: true, bubbles: true }) : new d.defaultView.PointerEvent('pointerup', { bubbles: true, isPrimary: true, button: 0 }));
     `)
-    await wait("visible('.sel-actions button').length === 1", 'HTML selection action')
+    await wait("visible('.sel-actions button').length === 2", 'HTML selection action')
   }
   try {
     await w.loadFile(path.join(root, 'out/renderer/index.html'))
@@ -104,6 +104,22 @@ async function electronCheck({ root, temp, output, channels }) {
       d.getElementById('unsafe').click();
       check(!d.body.dataset.scriptRan && !d.body.dataset.handlerRan, 'Inline scripts and event handlers stay blocked');
     `)
+    await run(`click('.html-doc button[title="Gemini로 HTML 본문 읽어주기"]')`)
+    await wait("!!document.querySelector('.speech-preview')", 'HTML read aloud preview')
+    await run(`
+      const preview = document.querySelector('.speech-preview').textContent;
+      check(preview.includes('대금은 계약일로부터') && !preview.includes('scriptRan'), 'Read aloud uses rendered body only');
+      click('.speech-controls button:last-child');
+    `)
+    await select('keyboard', true)
+    await run("click('.sel-actions button:last-child')")
+    await wait("!!document.querySelector('.speech-preview')", 'Selection read aloud preview')
+    await run(`
+      check(document.querySelector('.speech-preview').textContent === '지연이자는 연 5퍼센트로 한다.', 'Read aloud limits speech to selected text');
+      click('.speech-controls button:last-child');
+      frame().contentDocument.getSelection().removeAllRanges();
+    `)
+    assert.equal(calls.some(call => call.channel === 'speech:synthesize'), false, 'No text sent before confirmation')
     // Aim inside the boundary glyphs; paragraph edges have platform-dependent hit testing.
     const drag = await run(`
       const frame = document.querySelector('.html-frame'), d = frame.contentDocument, r = d.createRange();
@@ -120,7 +136,7 @@ async function electronCheck({ root, temp, output, channels }) {
       assert.equal(await run("return visible('.sel-actions').length"), 0, 'HTML selection action stays hidden throughout native drag')
     }
     w.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, x: drag.endX, y: drag.endY })
-    await wait("visible('.sel-actions button').length === 1", 'Real pointer drag creates HTML selection action')
+    await wait("visible('.sel-actions button').length === 2", 'Real pointer drag creates HTML selection action')
     await run(`
       const selected = document.querySelector('.html-frame').contentDocument.getSelection().toString();
       if (selected !== '대금은 계약일로부터 30일 이내에 지급한다.') throw Error('Real pointer drag selects the HTML passage: ' + JSON.stringify({ selected, drag: ${JSON.stringify(drag)} }));
@@ -209,7 +225,7 @@ async function electronCheck({ root, temp, output, channels }) {
       getSelection().removeAllRanges(); getSelection().addRange(r);
       document.dispatchEvent(new Event('selectionchange'));
     `)
-    await wait("visible('.sel-actions button').length === 1", 'Source mode selection action')
+    await wait("visible('.sel-actions button').length === 2", 'Source mode selection action')
     await run("click('.sel-actions button')")
     await wait("!!popup() && CSS.highlights.get('inline-command-source')?.size === 1", 'Source mode inline command')
     await run("check(popup().querySelector('.inline-selection-source').title.includes('계약서.html') && popup().querySelector('.inline-selection-source').title.includes('대금은 계약일로부터'), 'HTML source mode keeps the existing inline command'); click('[aria-label=\"지시창 닫기\"]')")

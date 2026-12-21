@@ -157,7 +157,7 @@ interface AgentSession {
   commandProbe?: AbortController
   slashCommands?: AgentSlashCommand[]
   antigravityQuotaProbe?: AbortController
-  claudeUsageProbeRunning?: boolean
+  claudeUsageProbe?: ChildProcessWithoutNullStreams
   claudeUsageProbeLastAt?: number
   claudeUsageSummaryLastContextTokens?: number
   usageHydration?: Promise<void>
@@ -918,14 +918,14 @@ function remoteClaudeSlashProbeCommand(session: AgentSession): string {
   return `exec $SHELL -ilc ${shq(inner)}`
 }
 
-function remoteClaudeUsageCommand(): string {
+function remoteClaudeUsageCommand(args: string[]): string {
   const inner = [
     REMOTE_FALLBACK_PATH,
     unsetClaudeAuthEnvCommand(),
     'cd "${TMPDIR:-/tmp}" || exit',
     'claude_bin=$(command -v claude 2>/dev/null || true)',
     'if [ -z "$claude_bin" ]; then echo "claude command not found on remote PATH" >&2; exit 127; fi',
-    `exec "$claude_bin" -p --verbose --output-format stream-json --no-session-persistence ${shq('/usage')}`
+    `exec "$claude_bin" ${args.map(shq).join(' ')}`
   ].join('; ')
   return `exec $SHELL -ilc ${shq(inner)}`
 }
@@ -1210,6 +1210,7 @@ function emitAuthOutput(session: AgentSession, chunk: Buffer | string, stream: '
 function emitAuthStatus(session: AgentSession, state: AgentAuthStatus, message?: string): void {
   session.authStatus = state
   emit(session, { type: 'auth:status', sessionId: session.id, state, message })
+  if (session.provider === 'claude' && state === 'authenticated') refreshClaudeUsageSummary(session)
   if ((state === 'authenticated' || state === 'error') && session.queue.length > 0) {
     queueMicrotask(() => {
       if (session.authStatus === 'authenticated' || session.authStatus === 'error') startNextQueuedMessage(session)
@@ -2119,7 +2120,8 @@ export function shouldRefreshClaudeUsageSummaryForRateLimit(
 ): boolean {
   if (provider !== 'claude' || rateLimit.rateLimitType === 'overage') return false
   if (rateLimit.remainingPercent === undefined) return true
-  return !Array.from(knownRateLimitTypes).includes('five_hour')
+  const known = new Set(knownRateLimitTypes)
+  return !known.has('five_hour') || !known.has('seven_day')
 }
 
 export function shouldRefreshClaudeUsageSummaryForContextUsage(
@@ -2333,13 +2335,48 @@ function parseClaudeUsageResetTime(value: string | undefined): number | undefine
 }
 
 export function claudeUsageRateLimitType(label: string): string | undefined {
-  const normalized = label.toLowerCase()
+  const normalized = label.trim().toLowerCase().replace(/\s+/g, ' ')
   if (normalized === 'session') return 'five_hour'
-  if (normalized === 'week (all models)') return 'seven_day'
+  if (normalized === 'week' || normalized === 'week (all models)') return 'seven_day'
   if (normalized.includes('fable')) return 'seven_day_fable'
   if (normalized.includes('sonnet')) return 'seven_day_sonnet'
   if (normalized.includes('opus')) return 'seven_day_opus'
   return undefined
+}
+
+function storeClaudeWindow(session: AgentSession, rateLimitType: string, used: number, resetsAt?: number): void {
+  // get_usage and /usage use percentages, unlike the fractional rate_limit_event.
+  const utilization = Math.min(100, Math.max(0, used))
+  storeRateLimitUsage(session, {
+    status: utilization >= 100 ? 'rejected' : utilization >= 85 ? 'allowed_warning' : 'allowed',
+    rateLimitType,
+    utilization,
+    remainingPercent: 100 - utilization,
+    resetsAt,
+    isUsingOverage: false,
+    updatedAt: Date.now()
+  })
+}
+
+function rememberClaudePlanLimits(session: AgentSession, limits: Record<string, unknown>): boolean {
+  const updated = new Set<string>()
+  const store = (key: string | undefined, value: unknown): void => {
+    const window = asRecord(value)
+    const used = numberValue(window?.utilization)
+    if (!key || used === undefined || updated.has(key)) return
+    const reset = Date.parse(stringValue(window?.resets_at) ?? '')
+    storeClaudeWindow(session, key, used, Number.isFinite(reset) ? reset : undefined)
+    updated.add(key)
+  }
+  for (const key of RATE_LIMIT_TYPE_ORDER) {
+    if (key !== 'overage') store(key, limits[key])
+  }
+  for (const item of unknownArray(limits.model_scoped)) {
+    const name = stringValue(asRecord(item)?.display_name)
+    if (name) store(claudeUsageRateLimitType(`Week (${name})`), item)
+  }
+  if (updated.size) emitUsageUpdate(session)
+  return updated.has('five_hour') && updated.has('seven_day')
 }
 
 function rememberClaudeUsageSummary(session: AgentSession, text: string | undefined): boolean {
@@ -2352,17 +2389,9 @@ function rememberClaudeUsageSummary(session: AgentSession, text: string | undefi
     if (!match) continue
     const rateLimitType = claudeUsageRateLimitType(match[1])
     if (!rateLimitType) continue
-    const usedPercent = Math.min(100, Math.max(0, Number.parseFloat(match[2])))
+    const usedPercent = Number.parseFloat(match[2])
     if (!Number.isFinite(usedPercent)) continue
-    storeRateLimitUsage(session, {
-      status: usedPercent >= 100 ? 'rejected' : usedPercent >= 85 ? 'allowed_warning' : 'allowed',
-      rateLimitType,
-      utilization: usedPercent,
-      remainingPercent: Math.max(0, 100 - usedPercent),
-      resetsAt: parseClaudeUsageResetTime(match[3]),
-      isUsingOverage: false,
-      updatedAt: Date.now()
-    })
+    storeClaudeWindow(session, rateLimitType, usedPercent, parseClaudeUsageResetTime(match[3]))
     updated = true
   }
   if (updated) emitUsageUpdate(session)
@@ -2389,60 +2418,72 @@ function sdkTextContent(value: unknown): string | undefined {
 }
 
 function refreshClaudeUsageSummary(session: AgentSession): boolean {
-  if (session.provider !== 'claude' || session.claudeUsageProbeRunning) return false
+  if (session.provider !== 'claude' || session.claudeUsageProbe || session.detached || session.authProcess) return false
+  if (session.source === 'ssh' && !session.ssh) return false
   const now = Date.now()
   if (session.claudeUsageProbeLastAt && now - session.claudeUsageProbeLastAt < CLAUDE_USAGE_PROBE_COOLDOWN_MS) return false
-  session.claudeUsageProbeRunning = true
   session.claudeUsageProbeLastAt = now
+  return startClaudeUsageProbe(session, true)
+}
 
+function startClaudeUsageProbe(session: AgentSession, structured: boolean): boolean {
+  const args = ['-p', '--verbose', '--output-format', 'stream-json', '--no-session-persistence']
+  if (structured) args.push('--input-format', 'stream-json')
+  else args.push('/usage')
+  const requestId = randomUUID()
   let proc: ChildProcessWithoutNullStreams
   try {
-    proc =
-      session.source === 'ssh' && session.ssh
-        ? spawn(sshBin, [...sshArgs(session.ssh), remoteClaudeUsageCommand()], {
-            windowsHide: true,
-            env: cleanEnv()
-          })
-        : spawn(
-            packagedClaudeAgentSdkExecutable() ?? CLAUDE_AGENT_SDK_BINARY_BY_PLATFORM[process.platform] ?? 'claude',
-            ['-p', '--verbose', '--output-format', 'stream-json', '--no-session-persistence', '/usage'],
-            {
-              cwd: tmpdir(),
-              windowsHide: true,
-              env: cleanEnv()
-            }
-          )
+    const options = { windowsHide: true, env: cleanEnv(), timeout: 15_000 }
+    proc = session.source === 'ssh' && session.ssh
+      ? spawn(sshBin, [...sshArgs(session.ssh), remoteClaudeUsageCommand(args)], options)
+      : spawn(localClaudeAuthExecutable(), args, { ...options, cwd: tmpdir() })
   } catch {
-    session.claudeUsageProbeRunning = false
     return false
   }
-
+  session.claudeUsageProbe = proc
   let stdoutBuffer = ''
+  let needsFallback = structured
   const handleLine = (line: string): void => {
-    if (!line.trim()) return
+    if (!line.trim() || session.claudeUsageProbe !== proc) return
     try {
-      const text = sdkTextContent(JSON.parse(line) as unknown)
-      if (text) rememberClaudeUsageSummary(session, text)
+      const message = asRecord(JSON.parse(line))
+      if (!structured) {
+        rememberClaudeUsageSummary(session, sdkTextContent(message))
+        return
+      }
+      if (message?.type !== 'control_response') return
+      const response = asRecord(message.response)
+      if (response?.request_id !== requestId || response.subtype !== 'success') return
+      const body = asRecord(response.response)
+      const limits = asRecord(body?.rate_limits)
+      if (limits) needsFallback = !rememberClaudePlanLimits(session, limits)
+      else if (body?.rate_limits_available === false) needsFallback = false
     } catch {
-      rememberClaudeUsageSummary(session, line)
+      if (!structured) rememberClaudeUsageSummary(session, line)
     }
   }
-  proc.stdout.on('data', (chunk: Buffer) => {
-    stdoutBuffer += chunk.toString('utf8')
+  proc.stdout.setEncoding('utf8')
+  proc.stdout.on('data', (chunk: string) => {
+    stdoutBuffer += chunk
     const lines = stdoutBuffer.split(/\r?\n/)
     stdoutBuffer = lines.pop() ?? ''
     for (const line of lines) handleLine(line)
   })
-  proc.stderr.on('data', () => {
-    /* Usage probing is best-effort; visible runs surface their own errors. */
-  })
+  proc.stderr.resume()
+  proc.stdin.on('error', () => { /* Older CLIs may exit before reading the request. */ })
   proc.on('error', () => {
-    session.claudeUsageProbeRunning = false
+    if (session.claudeUsageProbe === proc) session.claudeUsageProbe = undefined
   })
   proc.on('close', () => {
+    if (session.claudeUsageProbe !== proc) return
     if (stdoutBuffer.trim()) handleLine(stdoutBuffer)
-    session.claudeUsageProbeRunning = false
+    session.claudeUsageProbe = undefined
+    // Older remote CLIs may only support the text command.
+    if (needsFallback && !session.detached) startClaudeUsageProbe(session, false)
   })
+  proc.stdin.end(structured ? JSON.stringify({
+    type: 'control_request', request_id: requestId, request: { subtype: 'get_usage', skip_behaviors: true }
+  }) + '\n' : undefined)
   return true
 }
 
@@ -2478,7 +2519,11 @@ function rememberRateLimitUsage(session: AgentSession, value: unknown): AgentRat
     shouldRefreshClaudeUsageSummaryForRateLimit(
       session.provider,
       rateLimit,
-      Array.from(session.rateLimitUsages?.values() ?? []).map((usage) => usage.rateLimitType)
+      Array.from(session.rateLimitUsages?.values() ?? [])
+        .filter(usage => usage.remainingPercent !== undefined &&
+          (!usage.resetsAt || usage.resetsAt > rateLimit.updatedAt) &&
+          rateLimit.updatedAt - usage.updatedAt < CLAUDE_USAGE_PROBE_COOLDOWN_MS)
+        .map(usage => usage.rateLimitType)
     )
   ) {
     refreshClaudeUsageSummary(session)
@@ -5240,6 +5285,16 @@ export function startAgentAuthLogin(sessionId: string): AgentCommandResult {
     return { ok: false, error: error instanceof Error ? sshErrorMessage(error) : String(error) }
   }
 
+  if (session.provider === 'claude') {
+    session.claudeUsageProbe?.kill()
+    session.claudeUsageProbe = undefined
+    session.claudeUsageProbeLastAt = undefined
+    if (session.rateLimitUsages?.size) {
+      session.rateLimitUsages.clear()
+      session.rateLimitUsage = undefined
+      emitUsageUpdate(session)
+    }
+  }
   session.authProcess = proc
   session.authRemotePid = undefined
   session.authStdoutBuffer = undefined
@@ -5714,7 +5769,10 @@ export function createAgentSession(opts: AgentCreateOptions, webContents: WebCon
     emitCurrentSessionStatus(existing)
     emitUsageUpdate(existing)
     if (existing.provider === 'antigravity') refreshAntigravityQuota(existing)
-    if (existing.provider === 'claude') prefetchClaudeSlashCommands(existing)
+    if (existing.provider === 'claude') {
+      if (existing.authStatus === 'authenticated') refreshClaudeUsageSummary(existing)
+      prefetchClaudeSlashCommands(existing)
+    }
     return { ok: true }
   }
   if (!opts.cwd) return { ok: false, error: 'Agent 세션 cwd가 필요합니다.' }
@@ -7023,6 +7081,8 @@ export function closeAgentSession(sessionId: string, webContents?: WebContents):
   flushWorkSummary(session)
   clearTimeout(session.remoteRestoreTimer)
   session.antigravityQuotaProbe?.abort()
+  session.claudeUsageProbe?.kill()
+  session.claudeUsageProbe = undefined
   session.commandProbe?.abort()
   if (session.source === 'ssh' && !remoteProject) {
     // Closing the app/tab detaches; only the Stop action cancels remote work.

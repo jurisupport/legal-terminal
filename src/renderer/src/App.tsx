@@ -1,3 +1,4 @@
+import { ReadButton, readAloud } from './ReadAloud'
 import type { DictationProvider, DictationKeyStatus } from '../../shared/dictation'
 import DOMPurify from 'dompurify'
 import { mediaMimeType, mediaSelectionKey, formatMediaTime, normalizeMediaSelection, type MediaAskRequest, type MediaSelection, type MediaViewState } from '../../shared/media'
@@ -20,14 +21,13 @@ import {
 } from 'react'
 import Terminal from './terminal/Terminal'
 import NotificationHistory from './NotificationHistory'
-import SessionBoard from './dashboard/SessionBoard'
+import SessionBoard, { useWorkspaceBoard } from './dashboard/SessionBoard'
+import WorkspaceReviews from './dashboard/WorkspaceReviews'
 import {
-  buildSessionBoardItems,
   mergeLiveSessionSnapshots,
   mergeSessionBoardOverrides,
   sanitizeLiveSnapshotsList,
   setSessionBoardOverride,
-  summarizeSessionBoard,
   type LiveSessionSnapshot,
   type SessionBoardOverrides,
   type SessionBoardQuickFilter,
@@ -37,7 +37,6 @@ import {
   DECK_BOARD_CONTROL_EVENT,
   DECK_BOARD_STATE_EVENT,
   type DeckActionCommand,
-  type DeckBoardCard,
   type DeckBoardControlDetail,
   type DeckBoardSnapshot,
   type DeckCaseItem,
@@ -1886,6 +1885,7 @@ export default function App(): JSX.Element {
     try { localStorage.setItem(CASE_ORDER_KEY, JSON.stringify(caseOrder)) } catch { /* Keep the order for this window. */ }
   }, [caseOrder])
   const activityHydratedRef = useRef(false)
+  const [overrideRevision, refreshOverrides] = useState(0)
   const [remoteLiveBoardSessions, setRemoteLiveBoardSessions] = useState<LiveSessionSnapshot[]>([])
   useEffect(() => {
     let alive = true
@@ -1913,6 +1913,7 @@ export default function App(): JSX.Element {
                 const localParsed = raw ? JSON.parse(raw) : {}
                 const merged = mergeSessionBoardOverrides(localParsed, remote.overrides)
                 window.localStorage.setItem('lt:session-board:overrides:v1', JSON.stringify(merged))
+                refreshOverrides(n => n + 1)
               } catch {
                 // ignore storage errors
               }
@@ -11645,6 +11646,7 @@ export default function App(): JSX.Element {
   )
 
   const liveBoardSessions: LiveSessionSnapshot[] = useMemo(() => {
+    const awaitingInput = new Set([...deckPendingPermissions, ...deckPendingDialogs].map(req => req.sessionId))
     return termTabs.map((t) => {
       const matchedCase = t.caseTabId ? caseTabs.find((c) => c.id === t.caseTabId) : undefined
       const uri = parseRemoteUri(t.cwd)
@@ -11668,21 +11670,28 @@ export default function App(): JSX.Element {
         sshLabel: t.sshLabel ?? sshProfile?.label,
         originDevice: t.originDevice,
         contextKind: t.contextKind,
-        status: termStatus.get(t.id) ?? 'idle',
-        attention: termAttention.has(t.id),
+        status: awaitingInput.has(t.id) ? 'question' : termStatus.get(t.id) ?? 'idle',
+        attention: awaitingInput.has(t.id) || termAttention.has(t.id),
         createdAt: t.createdAt,
         updatedAt: t.updatedAt
       }
     })
-  }, [termTabs, caseTabs, sshProfiles, termStatus, termAttention])
+  }, [termTabs, caseTabs, sshProfiles, termStatus, termAttention, deckPendingPermissions, deckPendingDialogs])
 
   const combinedBoardLiveSessions = useMemo(
     () => mergeLiveSessionSnapshots(liveBoardSessions, remoteLiveBoardSessions),
     [liveBoardSessions, remoteLiveBoardSessions]
   )
-  const boardRunningCount = combinedBoardLiveSessions.filter((s) => s.status === 'working').length
-  const boardAttentionCount = combinedBoardLiveSessions.filter((s) => s.status === 'question' || s.status === 'error').length
-  const boardBadgeCount = boardRunningCount + boardAttentionCount
+  const workspaceBoard = useWorkspaceBoard(
+    combinedBoardLiveSessions, !docOnly && !termOnly && !boardOpen, overrideRevision
+  )
+  const currentBoard = boardOpen ? deckBoardDetail : workspaceBoard
+  useEffect(() => {
+    if (!boardOpen) setDeckBoardDetail(null)
+  }, [boardOpen])
+  const boardRunningCount = currentBoard?.counts.running ?? 0
+  const boardAttentionCount = currentBoard?.counts.review ?? 0
+  const boardBadgeCount = boardAttentionCount || boardRunningCount
 
   // PC 실시간 세션 보드 현황과 로컬 오버라이드를 ~/.claude/legal-terminal-board-state.json에 동기화해 모바일과 일치시킨다.
   // 앱 재시작 직후 워크스페이스 복원이 끝나기 전 빈 배열([])로 저장된 현황을 덮어쓰지 않도록 보호한다.
@@ -11720,6 +11729,7 @@ export default function App(): JSX.Element {
             const cur = raw ? JSON.parse(raw) : {}
             const merged = mergeSessionBoardOverrides(cur, res.state.overrides)
             window.localStorage.setItem('lt:session-board:overrides:v1', JSON.stringify(merged))
+            refreshOverrides(n => n + 1)
           } catch {
             // ignore
           }
@@ -11752,16 +11762,7 @@ export default function App(): JSX.Element {
   const deckPublishRef = useRef<() => void>(() => {})
   deckPublishRef.current = () => {
     if (docOnly || termOnly || !window.lt?.deck?.publishState) return
-    let localOverrides: SessionBoardOverrides = {}
-    try {
-      const raw = window.localStorage.getItem('lt:session-board:overrides:v1')
-      if (raw) {
-        const parsed = JSON.parse(raw)
-        if (parsed && typeof parsed === 'object') localOverrides = parsed as SessionBoardOverrides
-      }
-    } catch {
-      // ignore
-    }
+    if (!currentBoard) return
 
     const sortedSidebarCases = sortSidebarCases(
       sidebarCases,
@@ -11823,45 +11824,7 @@ export default function App(): JSX.Element {
     const activeCaseSessions = activeCase?.tasks?.length ? activeCase.tasks : allLiveSessions
     const liveActiveTerm = termTabs.find((t) => t.id === activeTerm)
 
-    let boardSnapshot: DeckBoardSnapshot
-    if (boardOpen && deckBoardDetail) {
-      boardSnapshot = { ...deckBoardDetail, open: true }
-    } else {
-      const liveItems = buildSessionBoardItems(combinedBoardLiveSessions, [], 'week', Date.now(), [], localOverrides)
-      const summary = summarizeSessionBoard(liveItems)
-      const cards: DeckBoardCard[] = liveItems.slice(0, 40).map((item) => ({
-        key: item.key,
-        overrideKey: item.overrideKey,
-        lane: item.lane,
-        isLive: item.isLive,
-        isRemoteLive: item.isRemoteLive,
-        tabId: item.tabId,
-        sessionId: item.sessionId,
-        title: item.title,
-        caseLabel: item.caseLabel,
-        cwd: item.cwd,
-        profileId: item.profileId,
-        provider: item.provider,
-        originDevice: item.originDevice,
-        statusBadge: item.statusBadge,
-        statusTone: item.statusTone,
-        attention: item.attention,
-        manuallyCompleted: item.manuallyCompleted,
-        lastTs: item.lastTs
-      }))
-      boardSnapshot = {
-        open: boardOpen,
-        view: sessionBoardView ?? deckBoardDetail?.view ?? 'kanban',
-        quickFilter: deckBoardQuickFilter,
-        counts: {
-          running: summary.runningCount,
-          review: summary.reviewCount,
-          done: summary.doneCount,
-          total: summary.total
-        },
-        items: cards
-      }
-    }
+    const boardSnapshot = { ...currentBoard, open: boardOpen, quickFilter: deckBoardQuickFilter }
 
     const todoModel = buildCaseManagement([], todoSnapshot.todos ?? [], caseUi.state?.ui ?? emptyCaseManagementUi())
     const attentionIdSet = new Set(todoModel.attentionTasks.map((t) => t.id))
@@ -11872,7 +11835,7 @@ export default function App(): JSX.Element {
     let todayTodoCount = 0
     let inProgressTodoCount = 0
     let currentCaseTodoCount = 0
-    const todoItems: DeckTodoItem[] = todoModel.openTasks.slice(0, 120).map((todo) => {
+    const todoItems: DeckTodoItem[] = todoModel.openTasks.map((todo) => {
       const dueKey = kstDateKey(todo.dueDate)
       const reviewKey = kstDateKey(todo.reviewAt)
       const isOverdue = Boolean(dueKey && dueKey < todayKey)
@@ -11969,7 +11932,7 @@ export default function App(): JSX.Element {
     totalCaseNoticeCount,
     boardOpen,
     sessionBoardView,
-    deckBoardDetail,
+    currentBoard,
     deckBoardQuickFilter,
     sidebarCases,
     combinedBoardLiveSessions,
@@ -12091,6 +12054,13 @@ export default function App(): JSX.Element {
         return
       }
       case 'board_toggle_done': {
+        const current = currentBoard?.items.find(item => item.overrideKey === action.overrideKey)
+        if (!current || current.lane === 'running' ||
+            (action.lastTs != null && action.lastTs !== current.lastTs)) return
+        if (action.activeOnly && (!action.done || current.lane !== 'review' || !current.isLive ||
+            !activeTerm || activeTerm !== current.tabId || activeTerm !== action.tabId ||
+            termStatus.get(activeTerm) === 'working' ||
+            !termTabs.some(t => t.id === activeTerm && isAgentTab(t)))) return
         // 보드를 여닫는 도중 리스너가 없으면 앱에서 직접 저장한다.
         const handled = boardOpen && !window.dispatchEvent(
           new CustomEvent<DeckBoardControlDetail>(DECK_BOARD_CONTROL_EVENT, {
@@ -12104,6 +12074,7 @@ export default function App(): JSX.Element {
             const cur = raw ? (JSON.parse(raw) as SessionBoardOverrides) : {}
             const next = setSessionBoardOverride(cur, action, action.done ? 'done' : 'review')
             window.localStorage.setItem('lt:session-board:overrides:v1', JSON.stringify(next))
+            refreshOverrides(n => n + 1)
             void window.lt?.sessions?.saveBoardState?.({ overrides: next }).catch(() => {})
           } catch {
             // ignore
@@ -12218,13 +12189,21 @@ export default function App(): JSX.Element {
         onClick={() => openSessionBoard('kanban')}
       >
         세션 보드
-        {boardAttentionCount > 0 && <span aria-label={`확인 필요 ${boardAttentionCount}건`}>{boardAttentionCount}</span>}
         {boardAttentionCount === 0 && boardRunningCount > 0 && (
           <span className="work-board-unread" aria-label={`진행 중 ${boardRunningCount}건`}>
             {boardRunningCount}
           </span>
         )}
       </button>
+      {boardAttentionCount > 0 && currentBoard && (
+        <WorkspaceReviews
+          items={currentBoard.items}
+          onSelect={({ tabId, sessionId, cwd, title, profileId, provider, originDevice }) => {
+            if (!tabId && !(sessionId && cwd)) return openSessionBoard('kanban')
+            deckActionHandlerRef.current({ type: 'focus_session', tabId, sessionId, cwd, title, profileId, provider, originDevice })
+          }}
+        />
+      )}
     </nav>
   )
 
@@ -13673,7 +13652,7 @@ function SelectionAsk({ onAsk, onInline, inlineOpen = false, selectionDocument =
   return (
     <div
       className="sel-actions"
-      style={{ left: box.x, top: box.y }}
+      style={{ left: `clamp(min(176px, 50vw), ${box.x}px, max(50vw, 100vw - 176px))`, top: Math.max(48, box.y) }}
       onPointerDown={(e) => {
         e.preventDefault()
         e.stopPropagation()
@@ -13708,6 +13687,10 @@ function SelectionAsk({ onAsk, onInline, inlineOpen = false, selectionDocument =
       >
         {onInline && box.askOpts?.selectionSource?.docId ? '이 부분에 지시 · ⌘/Ctrl+J' : '✳ Claude에 묻기'}
       </button>
+      <button type="button" title="선택한 부분만 Gemini로 읽어주기" onClick={() => {
+        readAloud(box.markdown ?? box.text, '선택 영역', !!box.markdown)
+        setBox(null)
+      }}>읽어주기</button>
     </div>
   )
 }
@@ -15310,6 +15293,7 @@ function TextDoc({
           <IconSearch size={14} />
           <span className="sr-only">문서에서 찾기</span>
         </button>
+        {language !== 'html' && <ReadButton text={() => text} label={note ? '표시된 본문' : '문서 전체'} />}
         {actions && (
           <>
             <span className="tb-divider" />
@@ -15589,6 +15573,7 @@ function HtmlView({ path, onAsk, onInline, inlineOpen, scrollKey = path, initial
           코드
         </button>
         <span className="tb-divider" />
+        <ReadButton label={state.truncated ? '표시된 본문' : 'HTML 본문'} text={() => frameRef.current?.contentDocument?.body?.innerText ?? ''} />
         <DocDownloadButton path={path} />
         {!boardPreview && !path.startsWith('ssh://') && (
           <>
@@ -15846,6 +15831,7 @@ function CsvView({
           색상
         </button>
         <span className="tb-divider" />
+        <ReadButton label="표 전체" text={() => state.rows.map(row => row.join(', ')).join('\n')} />
         <DocDownloadButton path={path} />
         <span className="tb-sep-text">{state.rows.length}행</span>
       </div>
@@ -16503,6 +16489,11 @@ function SettingsView(): JSX.Element {
         <p className="muted small">녹음과 화자 비교용 음성은 녹음을 시작할 때 선택한 서비스로 전송되며 API 사용료가 발생할 수 있습니다. 재시도와 복구도 같은 서비스를 사용합니다.</p>
       </section>
       {loaded && <DictationKeySetting key={dictationProvider} provider={dictationProvider} />}
+      <section className="setting-row">
+        <div className="setting-label">읽어주기 · Gemini 3.8 Flash TTS</div>
+        <p className="muted small">Gemini API 키를 음성인식과 함께 사용합니다. 답변이나 문서에서 읽어주기를 누르면 목소리와 속도를 선택할 수 있습니다. 재생하면 읽을 본문이 Google에 전송되며 API 사용료가 발생할 수 있습니다.</p>
+      </section>
+      {loaded && dictationProvider !== 'gemini' && <DictationKeySetting key="gemini" provider="gemini" />}
 
       <section className="setting-row">
         <div className="setting-label">
@@ -16925,7 +16916,7 @@ function SettingsView(): JSX.Element {
         { id: 'general', label: '일반 · 폴더', keywords: '버전 업데이트 작성서류 소송기록 루트 다운로드 폴더 경로 저장 사건 기본 열기 로컬 원격', content: <>{versionRow}{folderRows}</> },
         { id: 'appearance', label: '화면 · 알림', keywords: '테마 다크 라이트 세피아 알림음 볼륨 완료 알림 터미널 폰트 글자 크기', content: appearanceRows },
         { id: 'ai', label: 'AI · 에이전트', keywords: 'Claude Codex Antigravity Agent 답변 글자 크기 기본 AI 홈 폴더 사건 대화 세션 정리 작업폴더 옮기기', content: aiRows },
-        { id: 'integrations', label: '연동 · 음성', keywords: 'Gemini 4 Hydrogen 제미나이 하이드로젠 OpenAI API 키 음성인식 받아쓰기 전사 JuriSupport 토큰 MCP', content: integrationRows },
+        { id: 'integrations', label: '연동 · 음성', keywords: 'Gemini 4 Hydrogen 제미나이 하이드로젠 읽어주기 낭독 TTS 목소리 OpenAI API 키 음성인식 받아쓰기 전사 JuriSupport 토큰 MCP', content: integrationRows },
         { id: 'drafting', label: '서면 · 출력', keywords: '사무실 정보 상호 로고 푸터 HWPX PDF 배율 마크다운 폰트 글자 크기', content: draftingRows },
         { id: 'remote', label: '원격 · SSH', keywords: 'SSH 접속 프로필 원격 캐시', content: remoteRows }
       ]}

@@ -1,3 +1,4 @@
+import { ReadButton } from '../ReadAloud'
 import type { DictationProvider } from '../../../shared/dictation'
 import { normalizeMediaSelection, mediaSelectionKey } from '../../../shared/media'
 import type { AgentWorkspaceContext } from '../../../shared/agentWorkspaceContext'
@@ -4707,6 +4708,7 @@ export default function AgentPanel({
                   {cancelled && <div className="agent-msg-cancelled">중지됨</div>}
                   {item.text && item.status !== 'streaming' && (
                     <div className="agent-msg-tools" aria-label="출력 작업">
+                      <ReadButton className="agent-read" text={() => item.text!} label="답변 전체" markdown />
                       <button
                         type="button"
                         data-agent-quote=""
@@ -5833,6 +5835,10 @@ export default function AgentPanel({
             {limitLabels.map(({ label, tone }) => (
               <span key={label} className={tone}>{label}</span>
             ))}
+            {provider === 'claude' && authStatus === 'authenticated' &&
+              !visibleRateLimits.some(limit => limit.rateLimitType === 'seven_day') && (
+                <span>7일 한도 잔여율 확인 불가</span>
+              )}
             {isAntigravity && limitLabels.length === 0 && <span>잔여 한도 확인 불가</span>}
             {provider === 'codex' && usage.tokens.totalCostUsd !== undefined && (
               <span>{costFormatter.format(usage.tokens.totalCostUsd)}</span>

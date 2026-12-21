@@ -19,7 +19,8 @@ await fs.writeFile(path.join(temp, 'app.css'), stylesCss)
 const source = `
 import React, { useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import SessionBoard from './src/renderer/src/dashboard/SessionBoard.tsx'
+import SessionBoard, { useWorkspaceBoard } from './src/renderer/src/dashboard/SessionBoard.tsx'
+import WorkspaceReviews from './src/renderer/src/dashboard/WorkspaceReviews.tsx'
 import { DECK_BOARD_CONTROL_EVENT, DECK_BOARD_STATE_EVENT } from './src/shared/deckBridge.ts'
 
 const now = Date.now()
@@ -79,12 +80,16 @@ const liveSessions = [
     caseName: '임대차보증금',
     profileId: 'office',
     sshLabel: '사무실 맥미니',
-    status: 'idle',
+    status: 'done',
     attention: false,
     createdAt: now - 15 * 60000
   }
 ]
 
+liveSessions.push(
+  { ...liveSessions[3], tabId: 'tab-ag-copy' },
+  { ...liveSessions[3], tabId: 'idle-tab', sessionId: 'idle-sid', status: 'idle', remoteLive: true }
+)
 const workLogDays = [
   {
     date: new Date(now).toISOString().slice(0, 10),
@@ -256,7 +261,8 @@ window.lt = {
 
 function App() {
   const [closed, setClosed] = useState(false)
-  if (closed) return <div className="closed-marker">closed</div>
+  const workspace = useWorkspaceBoard(liveSessions, closed, 0)
+  if (closed) return <WorkspaceReviews items={workspace.items} onSelect={item => window.events.push(['pick', item.sessionId])} />
   return (
     <div style={{ height: '100vh', width: '100vw' }}>
       <SessionBoard
@@ -292,10 +298,20 @@ window.uiCheck = async () => {
   await wait(() => document.querySelector('.sb-lane-running .sb-card-case')?.textContent?.includes('김철수 / 박영희'), 'party names shown next to case number and case name')
   check(document.querySelectorAll('.sb-lane').length === 3, '3 intuitive lanes (진행 중 / 확인 필요 / 완료)')
   check(document.querySelectorAll('.sb-lane-running .sb-card').length === 1, '1 running card')
-  check(document.querySelectorAll('.sb-lane-review .sb-card').length === 4, '4 review cards (question + live AI done + antigravity idle + unfinished)')
+  check(document.querySelectorAll('.sb-lane-review .sb-card').length === 4, '4 review cards (question + live AI done + antigravity result + unfinished)')
   check(document.querySelectorAll('.sb-lane-done .sb-card').length === 1, '1 done card')
 
-  // Both the deck long-press and key 7 send this command, even while cards are reloading.
+  const search = document.querySelector('.sb-search')
+  const setSearch = value => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(search, value)
+    search.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  setSearch('증거설명서 정리')
+  await wait(() => deckBoard?.counts.review === 1 && document.querySelectorAll('.sb-lane-review .sb-card').length === 1, 'deck matches filtered lane')
+  check(deckBoard.items[0].sessionId === 'sess-unfinished', 'same review after search')
+  setSearch('')
+  await wait(() => deckBoard?.counts.review === 4, 'reset search restores reviews')
+  // The deck sends this command on a long press of a review card.
   const toggle = (card, done) => {
     const { overrideKey, sessionId, tabId, lastTs } = card
     const event = new CustomEvent(DECK_BOARD_CONTROL_EVENT, {
@@ -391,7 +407,16 @@ window.uiCheck = async () => {
   document.querySelector('.sb-lane-running .sb-card-jump').click()
   check(window.events.some((e) => e[0] === 'focus' && e[1] === 'tab-run'), 'live card jump focuses tab')
 
-  return { ok: true, cards: document.querySelectorAll('.sb-card').length }
+  await wait(() => document.querySelectorAll('.workspace-reviews li').length === 4, 'all reviews survive return to workspace')
+  const menu = document.querySelector('.workspace-reviews')
+  check(menu.querySelector('summary span').textContent === '4', 'workspace review count')
+  menu.querySelector('summary').click()
+  const rows = [...menu.querySelectorAll('li button')]
+  const expected = deckBoard.items.filter(item => item.lane === 'review')
+  check(rows.every((row, i) => row.querySelector('strong').textContent === expected[i].title), 'same titles and order as board')
+  rows.find(row => row.textContent.includes('증거설명서 정리')).click()
+  check(window.events.at(-1)[1] === 'sess-unfinished' && !menu.open, 'select a work-log session')
+  return { ok: true, reviews: rows.length }
 }
 `
 

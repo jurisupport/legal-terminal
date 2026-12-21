@@ -267,7 +267,7 @@ export async function resolveHearingRecordPath(
   if (draftsDir.startsWith('ssh://')) return preferred
   const stat = await window.lt.fs
     .stat(preferred)
-    .catch(() => ({ ok: false as const, error: 'stat failed' }))
+    .catch(() => ({ ok: false as const, error: 'stat failed', missing: false }))
   if (stat.ok && !stat.isDir) return preferred
   try {
     const suffix = `_${safeFilePart(caseContext?.caseNumber || caseContext?.title)}.hearing.json`
@@ -1506,11 +1506,11 @@ export default function HearingRecordPanel({
   const ensureRecordDir = useCallback(async (): Promise<string> => {
     if (!draftsDir) throw new Error('사건 폴더가 없어 저장할 수 없습니다.')
     const dir = buildHearingRecordDir(draftsDir)
-    const stat = await window.lt.fs.stat(dir).catch(() => ({ ok: false as const, error: 'stat failed' }))
+    const stat = await window.lt.fs.stat(dir).catch(() => ({ ok: false as const, error: 'stat failed', missing: false }))
     if (stat.ok && stat.isDir) return dir
     const made = await window.lt.fs.mkdir(draftsDir, '.hearings')
     if (made.ok && made.path) return made.path
-    const retry = await window.lt.fs.stat(dir).catch(() => ({ ok: false as const, error: 'stat failed' }))
+    const retry = await window.lt.fs.stat(dir).catch(() => ({ ok: false as const, error: 'stat failed', missing: false }))
     if (retry.ok && retry.isDir) return dir
     throw new Error(made.error || '기일 기록 폴더를 만들 수 없습니다.')
   }, [draftsDir])
@@ -1582,15 +1582,17 @@ export default function HearingRecordPanel({
       updateLoadState('loading')
       const stat = await window.lt.fs
         .stat(path)
-        .catch(() => ({ ok: false as const, error: 'stat failed' }))
+        .catch(() => ({ ok: false as const, error: 'stat failed', missing: false }))
       if (loadedPathRef.current !== path) return
       if (!stat.ok) {
-        // A disconnected SSH host must never be treated as an empty hearing.
-        if (path.startsWith('ssh://') && !/ENOENT|no such file|file not found|^missing$/i.test(stat.error ?? '')) {
+        // Only an explicit absence from fs:stat permits initializing a blank record.
+        if (!stat.missing) {
           setRecordPath(path)
           updateLoadState('error')
           setSaveStatus('error')
-          setSaveMessage('원격 기록 확인 실패 · 재연결 후 다시 불러옵니다.')
+          setSaveMessage(path.startsWith('ssh://')
+            ? '원격 기록 확인 실패 · 재연결 후 다시 불러옵니다.'
+            : '기록 확인 실패 · 경로와 접근 권한을 확인해 주세요.')
           return
         }
         // 파일이 아직 없다 → 새 기록으로 시작
@@ -1696,7 +1698,11 @@ export default function HearingRecordPanel({
       window.clearTimeout(saveTimer.current)
       saveTimer.current = null
     }
-    if (loadStateRef.current !== 'idle') return true
+    if (loadStateRef.current !== 'idle') {
+      // Switching records must not discard input waiting for a failed or slow read.
+      return !recordHasContent(latestRecordRef.current) && latestRecordRef.current.memo === undefined &&
+        deletedEntryIdsRef.current.size === 0 && renamedSpeakerLabelsRef.current.size === 0
+    }
     if ((!hasContentRef.current && latestRecordRef.current.memo === undefined && deletedEntryIdsRef.current.size === 0 && renamedSpeakerLabelsRef.current.size === 0) || (!draftsDir && !recordPath)) return true
     // 변경 없으면 다시 쓰지 않는다 (렌더마다 flush가 호출되어도 무해하도록)
     try {
@@ -1826,11 +1832,16 @@ export default function HearingRecordPanel({
       const date = ymd(dateFromHearing(next.hearing))
       const caseNo = safeFilePart(next.case.caseNumber || next.case.title)
       nextPath = pathJoin(dir, `${date}_${caseNo}.hearing.json`)
-      for (let seq = 2; seq <= 99; seq += 1) {
+      for (let seq = 2; ; seq += 1) {
         const stat = await window.lt.fs
           .stat(nextPath)
-          .catch(() => ({ ok: false as const, error: 'stat failed' }))
-        if (!stat.ok) break
+          .catch(() => ({ ok: false as const, error: 'stat failed', missing: false }))
+        if (!stat.ok && stat.missing) break
+        if (!stat.ok || seq > 99) {
+          setSaveStatus('error')
+          setSaveMessage(stat.ok ? '새 기록에 사용할 빈 파일명이 없습니다.' : '새 기록 경로 확인 실패 · 기존 기록을 유지합니다.')
+          return
+        }
         nextPath = pathJoin(dir, `${date}-${seq}_${caseNo}.hearing.json`)
       }
     }

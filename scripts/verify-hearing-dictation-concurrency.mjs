@@ -70,14 +70,14 @@ function harness() {
     extractSpeakerReferences: async () => [],
     shouldKeepPendingRecord, selectSpeakerReferences: () => { referenceSelections.push(true); return [] },
     flushAutoSave: async () => true,
-    setRecordPath() {}, updateLoadState() {}, setSaveStatus() {}, setSaveMessage() {},
+    setRecordPath() {}, updateLoadState(state) { context.loadStateRef.current = state }, setSaveStatus() {}, setSaveMessage() {},
     setLastSavedAt() {}, setJsStatus() {}, setJsMessage() {},
     newId: () => `entry-${++sequence}`, insertDictationText,
     setDraft(value) { drafts.push(value) }, releaseDictationMedia() {}, setDictationState() {},
     setDictationMessage() {}, focusInput() {},
     window: {
       requestAnimationFrame() {},
-      lt: { fs: { stat: async () => ({ ok: false }), writeText: async () => ({ ok: true }) }, dictation: {
+      lt: { fs: { stat: async () => ({ ok: false, missing: true }), writeText: async () => ({ ok: true }) }, dictation: {
         backup: async (backup) => { if (!backups.has(backup.id)) backups.set(backup.id, structuredClone(backup)) },
         removeBackup: async (id) => { backups.delete(id) },
         transcribe: (payload) => new Promise((resolve, reject) => {
@@ -486,4 +486,26 @@ await test('SSH connection failure cannot create an empty record or replace an e
   h.flush()
   assert.equal(h.record.id, 'record-1')
   assert.equal(h.record.case.caseNumber, undefined)
+})
+
+await test('A confirmed missing remote hearing saves the pending transcript after reconnecting', async () => {
+  const h = harness()
+  const path = 'ssh://server/case/.hearings/오늘.hearing.json'
+  const { loadStateRef, loadedPathRef, latestRecordRef, window } = h.context
+  loadedPathRef.current = path
+  latestRecordRef.current.entries.push({ id: 'live', text: '현장 메모' })
+  window.lt.fs.stat = async () => ({ ok: false, error: 'SSH key file not found', missing: false })
+  await h.loadFromPath(path)
+  assert.equal(loadStateRef.current, 'error')
+  await assert.rejects(h.saveRecord(), /저장을 차단/)
+  window.lt.fs.stat = async () => ({ ok: false, error: '원격 경로를 찾을 수 없습니다: /오늘', missing: true })
+  await h.loadFromPath(path)
+  h.flush()
+  assert.equal(h.record.case.caseNumber, 'new-case')
+  assert.equal(h.record.entries[0].text, '현장 메모')
+  assert.equal(loadStateRef.current, 'idle')
+  let saved
+  window.lt.fs.writeText = async (_path, json) => { saved = JSON.parse(json); return { ok: true } }
+  await h.saveRecord()
+  assert.equal(saved.entries[0].text, '현장 메모')
 })

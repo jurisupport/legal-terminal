@@ -478,7 +478,7 @@ for (const exists of [true, false]) {
   callbacks.renameSpeaker('court', '김 재판장')
   context.autosave()
   assert.equal(context.timer, undefined, 'A rename must wait for the file read before saving')
-  finishStat({ ok: exists })
+  finishStat({ ok: exists, missing: !exists })
   await loading
   assert.equal(context.record.speakers.find(({ id }) => id === 'court').label, '김 재판장',
     `A name-only edit must survive a delayed initial ${exists ? 'read' : 'missing-file result'}`)

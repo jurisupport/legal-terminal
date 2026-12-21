@@ -1,4 +1,4 @@
-import type { SessionBoardLane, SessionBoardQuickFilter, SessionBoardTarget, SessionBoardView } from './sessionBoard'
+import type { SessionBoardItem, SessionBoardSummary, SessionBoardLane, SessionBoardQuickFilter, SessionBoardTarget, SessionBoardView } from './sessionBoard'
 import type { TodoFilter } from './todoSummary'
 
 export const DECK_BRIDGE_DEFAULT_PORT = 17420
@@ -87,6 +87,8 @@ export interface DeckBoardCard {
 }
 
 export interface DeckBoardSnapshot {
+  includesWorkLog?: boolean
+  unified?: boolean
   open: boolean
   view: SessionBoardView
   quickFilter: SessionBoardQuickFilter
@@ -97,6 +99,51 @@ export interface DeckBoardSnapshot {
     total: number
   }
   items: DeckBoardCard[]
+}
+
+export function buildDeckBoardSnapshot(
+  items: SessionBoardItem[],
+  summary: SessionBoardSummary,
+  open: boolean,
+  view: SessionBoardView,
+  quickFilter: SessionBoardQuickFilter,
+  includesWorkLog: boolean
+): DeckBoardSnapshot {
+  // 덱에서 완료 목록도 페이지 단위로 조회하므로 세 상태 모두 전달한다.
+  const cards = items.map((item) => ({
+    key: item.key,
+    overrideKey: item.overrideKey,
+    lane: item.lane,
+    isLive: item.isLive,
+    isRemoteLive: item.isRemoteLive,
+    tabId: item.tabId,
+    sessionId: item.sessionId,
+    title: item.title,
+    caseLabel: item.caseLabel,
+    cwd: item.cwd,
+    profileId: item.profileId,
+    provider: item.provider,
+    originDevice: item.originDevice,
+    statusBadge: item.statusBadge,
+    statusTone: item.statusTone,
+    attention: item.attention,
+    manuallyCompleted: item.manuallyCompleted,
+    lastTs: item.lastTs
+  }))
+  return {
+    open,
+    unified: true,
+    includesWorkLog,
+    view,
+    quickFilter,
+    counts: {
+      running: summary.runningCount,
+      review: summary.reviewCount,
+      done: summary.doneCount,
+      total: summary.total
+    },
+    items: cards
+  }
 }
 
 export interface DeckTodoItem {
@@ -141,6 +188,7 @@ export interface DeckStateSnapshot {
   version: 1
   updatedAt: number
   appVersion?: string
+  windowId?: number
   mode: string
   sidebarView: string
   activeCaseId: string | null
@@ -200,7 +248,7 @@ export type DeckActionCommand =
   | { type: 'close_board' }
   | { type: 'toggle_board'; view?: SessionBoardView }
   | { type: 'board_set_filter'; quickFilter: SessionBoardQuickFilter }
-  | (SessionBoardTarget & { type: 'board_toggle_done'; done: boolean })
+  | (SessionBoardTarget & { type: 'board_toggle_done'; done: boolean; windowId?: number; activeOnly?: boolean })
   | { type: 'todo_start'; todoId: string }
   | { type: 'todo_set_status'; todoId: string; status: 'pending' | 'in_progress' | 'completed' }
   | { type: 'todo_manual_next'; todoId: string }
