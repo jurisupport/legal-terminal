@@ -332,7 +332,14 @@ function runApp({ root, temp, screenshotDir, provider, mode, remote, restart }) 
     await wait(() => evaluate(`document.querySelectorAll('.work-board-window[open] .sb-lane').length === 3`), 'unified session board opens with 3 lanes')
     assert.equal(calls.some(x => x.channel === 'dialog:pickFolder'), false, 'session board opens without folder picker')
     if (!fromPicker) {
-      await wait(() => evaluate(`document.querySelectorAll('.work-board-window[open] .sb-card.is-live').length >= 1`), 'live remote general-chat session visible on board')
+      const sessionId = [...agents.values()].find(agent => agent.id !== 'mobile-shared' && agent.source === 'ssh').id
+      const cards = lane => evaluate(`document.querySelectorAll('.work-board-window[open] .sb-lane-${lane} .sb-card.is-live').length`)
+      assert.equal(await cards('review'), 0, 'idle remote sessions do not require review')
+      win.webContents.send('agent:event', { type: 'status', sessionId, status: 'working' })
+      await wait(async () => (await cards('running')) === 1, 'live remote general-chat session visible on board')
+      assert.equal(await cards('review'), 0, 'running work does not also appear under review')
+      win.webContents.send('agent:event', { type: 'status', sessionId, status: 'idle' })
+      await wait(async () => (await cards('running')) === 0, 'returning to idle clears the running card')
     }
     await evaluate(`[...document.querySelectorAll('.work-board-window .sb-view-tabs button')].find(b => b.textContent.trim() === '사건별 보기').click()`)
     await wait(() => evaluate(`!!document.querySelector('.work-board-window .sb-cases-view')`), 'cases view renders')
