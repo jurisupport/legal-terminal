@@ -66,6 +66,7 @@ function runApp({ root, temp, screenshotDir }) {
     if (channel === 'fs:stat') return { ok: true, isDir: true, size: 0 }
     if (channel === 'case:pairingsForCase') return []
     if (channel === 'sessions:saveBoardState') return { ok: true }
+    if (channel === 'sessions:workLog') return []
     if (channel === 'sessions:loadBoardState') return { version: 1, updatedAt: 0, overrides: {} }
     if (channel === 'sessions:saveActivityState') return { ok: true }
     if (channel === 'sessions:loadActivityState') return { version: 1, updatedAt: 0, sidebarActivity: { cases: {}, tasks: {} } }

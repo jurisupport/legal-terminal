@@ -228,7 +228,7 @@ function run({ root, workspace, board, temp, home, profile, screenshot, bulk, fo
     if (key === 'agent:snapshot') return { ok: true, session: sessions.get(args[0]) }
     if (key === 'agent:models') return { ok: true, models: [] }
     if (key === 'fs:listDocumentDrafts') return { ok: true, entries: [] }
-    if (['fs:list', 'fs:listPdfs', 'sessions:list', 'projects:list'].includes(key)) return []
+    if (['fs:list', 'fs:listPdfs', 'sessions:list', 'sessions:workLog', 'projects:list'].includes(key)) return []
     return null
   })
   app.whenReady().then(() => session.defaultSession.webRequest.onBeforeRequest({ urls: ['https://*/*', 'http://*/*'] }, (request, reply) => {

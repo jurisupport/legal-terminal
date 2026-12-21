@@ -147,6 +147,7 @@ function runApp({ root, temp, workFolder }) {
     if (channel === 'case:history' || channel === 'case:pairingsForCase' || channel === 'fs:list' || channel === 'fs:listPdfs' || channel === 'sessions:list') return []
     if (channel === 'fs:listDocumentDrafts') return { ok: true, entries: [] }
     if (channel === 'sessions:saveBoardState') return { ok: true }
+    if (channel === 'sessions:workLog') return []
     if (channel === 'sessions:loadBoardState') return { version: 1, updatedAt: 0, overrides: {} }
     if (channel === 'sessions:saveActivityState') return { ok: true }
     if (channel === 'sessions:loadActivityState') return { version: 1, updatedAt: 0, sidebarActivity: { cases: {}, tasks: {} } }

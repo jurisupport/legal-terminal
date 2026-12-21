@@ -51,6 +51,7 @@ function runApp({ root, temp, screenshot }) {
     if (channel === 'todo:list') return { ok: true, todos: [] }
     if (channel === 'workBoard:counts') return {}
     if (['case:history', 'case:pairingsForCase', 'case:addHistory', 'fs:list', 'fs:listPdfs', 'sessions:list', 'sessions:recent', 'sessions:saveBoardState'].includes(channel)) return []
+    if (channel === 'sessions:workLog') return []
     if (channel === 'sessions:loadBoardState') return { version: 1, updatedAt: 0, overrides: {} }
     if (channel === 'sessions:saveActivityState') return { ok: true }
     if (channel === 'sessions:loadActivityState') return { version: 1, updatedAt: 0, sidebarActivity: { cases: {}, tasks: {} } }

@@ -20,6 +20,7 @@ assert.equal(declarations.includes('function HtmlView'), true)
 const source = String.raw`
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import DOMPurify from 'dompurify'
+import { ReadButton } from './src/renderer/src/ReadAloud'
 import { createRoot } from 'react-dom/client'
 import './src/renderer/src/styles.css'
 const isRemotePath = path => path?.startsWith('ssh://')

@@ -146,6 +146,7 @@ try {
     replace('case:history', () => [recent])
     replace('case:addHistory', () => [recent])
     replace('sessions:list', () => [])
+    replace('sessions:workLog', () => [])
     replace('sessions:byCase', () => ({}))
     replace('sessions:byFolder', () => [])
     replace('workspace:autoList', () => ({ ok: true, snapshots: [] }))

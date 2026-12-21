@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import vm from 'node:vm'
 import ts from 'typescript'
+import { mergeDepartment } from '../src/main/workLogData.ts'
 import {
   computeSearchText,
   fromRemoteLocalForm,
@@ -159,7 +160,7 @@ console.log('session creator preservation: OK')
 {
   const source = readFileSync(new URL('../src/main/sessions.ts', import.meta.url), 'utf8')
   const parsed = ts.createSourceFile('sessions.ts', source, ts.ScriptTarget.Latest, true)
-  const names = ['shq', 'buildSessionMeta', 'rememberSessionMeta', 'decorateSession', 'remoteIndexMergeCommand']
+  const names = ['addCost', 'shq', 'buildSessionMeta', 'rememberSessionMeta', 'decorateSession', 'remoteIndexMergeCommand']
   const declarations = parsed.statements.filter((node) => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   assert.equal(declarations.length, names.length)
   let entries = []
@@ -167,7 +168,7 @@ console.log('session creator preservation: OK')
     '\n({ rememberSessionMeta, decorateSession, remoteIndexMergeCommand })', {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
   }).outputText, {
-    exports: {}, computeSearchText, pathLeaf: (path) => path.split('/').at(-1),
+    exports: {}, mergeDepartment, computeSearchText, pathLeaf: (path) => path.split('/').at(-1),
     sessionKey: (id) => `local:${id}`, sourceKey: () => 'local', sessionIndexPath: () => '',
     mergeLegacyIndexOnce: async () => {}, withIndexLock: (fn) => fn(),
     readIndexFile: async () => entries, writeSessionIndex: async (next) => { entries = next },

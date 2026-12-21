@@ -75,6 +75,7 @@ function runApp({ root, temp, chosenDir, screenshot }) {
     if (channel === 'dialog:pickFolder') { if (picker==='cancel') return null; if(picker==='hold') await new Promise(resolve=>{releasePicker=resolve}); return {path:chosenDir,name:'existing-work'} }
     if (channel === 'dialog:message') return true
     if (channel === 'sessions:saveBoardState') return { ok: true }
+    if (channel === 'sessions:workLog') return []
     if (channel === 'sessions:loadBoardState') return { version: 1, updatedAt: 0, overrides: {} }
     if (channel === 'sessions:saveActivityState') return { ok: true }
     if (channel === 'sessions:loadActivityState') return { version: 1, updatedAt: 0, sidebarActivity: { cases: {}, tasks: {} } }
