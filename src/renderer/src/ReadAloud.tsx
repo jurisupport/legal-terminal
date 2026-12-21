@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
-import { speechChunks, voices, type SpeechResult, type SpeechVoice } from '../../shared/readAloud'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { speechChunks, speechTimeline, voices, type SpeechVoice } from '../../shared/readAloud'
 import { markdownToPlainText } from './markdownClipboard'
+import { SpeechTrack } from './speechTrack'
 import './ReadAloud.css'
 
 type Reading = { label: string; chunks: string[] }
@@ -24,28 +25,21 @@ export function ReadButton({ text, label, markdown, className = 'tb-btn' }: {
   )
 }
 
-type Phase = 'confirm' | 'loading' | 'playing' | 'paused' | 'error'
+// A slider targets a fraction. A timed skip crossing a boundary carries
+// seconds from the start (positive) or end (negative) of the next clip.
+type Target = { index: number; fraction: number; seconds?: number }
+type Phase = 'confirm' | 'loading' | 'playing' | 'paused' | 'ended' | 'error'
+
+function clock(seconds: number): string {
+  const n = Math.floor(seconds)
+  return [Math.floor(n / 60), n % 60].map(v => String(v).padStart(2, '0')).join(':')
+}
 
 export function ReadAloudPlayer(): JSX.Element | null {
-  const [reading, setReading] = useState<Reading | null>(null)
-  const [phase, setPhase] = useState<Phase>('confirm')
-  const [error, setError] = useState('')
-  const [index, setIndex] = useState(0)
-  const [voice, setVoice] = useState<SpeechVoice>(() =>
-    voices.find(v => v === localStorage.getItem('speech.voice')) ?? 'Kore')
-  const [rate, setRate] = useState(() => rates.find(r => r === Number(localStorage.getItem('speech.rate'))) ?? 1)
-  const audio = useRef<HTMLAudioElement>(null)
-  const session = useRef(0)
-  const active = phase !== 'confirm' && phase !== 'error'
-
+  const [reading, setReading] = useState<(Reading & { id: number }) | null>(null)
   useEffect(() => {
-    const open = (e: Event): void => {
-      const detail = (e as CustomEvent<Reading>).detail
-      setReading(detail)
-      setIndex(0)
-      setError(detail.chunks.length ? '' : '읽을 수 있는 본문이 없습니다.')
-      setPhase(detail.chunks.length ? 'confirm' : 'error')
-    }
+    let id = 0
+    const open = (e: Event): void => setReading({ ...(e as CustomEvent<Reading>).detail, id: ++id })
     const close = (): void => setReading(null)
     window.addEventListener(eventName, open)
     window.addEventListener('pagehide', close)
@@ -54,119 +48,265 @@ export function ReadAloudPlayer(): JSX.Element | null {
       window.removeEventListener('pagehide', close)
     }
   }, [])
+  return reading && <ReadingPanel key={reading.id} {...reading} close={() => setReading(null)} />
+}
 
-  // index and rate can change without restarting the current request.
-  // Keep the current WAV and just one upcoming passage in memory. Discard late replies on stop/switch.
+function ReadingPanel({ chunks, label, close }: Reading & { close: () => void }): JSX.Element {
+  const [phase, setPhase] = useState<Phase>(chunks.length ? 'confirm' : 'error')
+  const [error, setError] = useState(chunks.length ? '' : '읽을 수 있는 본문이 없습니다.')
+  const [voice, setVoice] = useState<SpeechVoice>(() =>
+    voices.find(v => v === localStorage.getItem('speech.voice')) ?? 'Kore')
+  const [rate, setRate] = useState(() => rates.find(r => r === Number(localStorage.getItem('speech.rate'))) ?? 1)
+  const [target, setTarget] = useState<Target>({ index: 0, fraction: 0 })
+  const [elapsed, setElapsed] = useState(0)
+  const [drag, setDrag] = useState<number | null>(null)
+  const [durations, setDurations] = useState<number[]>([])
+  const [saving, setSaving] = useState(false)
+  const [notice, setNotice] = useState('')
+  const audio = useRef<HTMLAudioElement>(null)
+  const track = useRef<SpeechTrack | null>(null)
+  const closed = useRef(false)
+  const autoplay = useRef(true)
+  const dragging = useRef(false)
+  const active = !!track.current
+  const { index } = target
+  const timeline = useMemo(() => speechTimeline(chunks, durations), [chunks, durations])
+  const position = phase === 'ended' ? timeline.total : timeline.starts[index] +
+    (phase === 'loading' ? target.fraction * timeline.lengths[index] : elapsed)
+
+  useEffect(() => () => {
+    closed.current = true
+    track.current?.dispose()
+  }, [])
+
+  useEffect(() => {
+    const player = audio.current!
+    player.defaultPlaybackRate = player.playbackRate = rate
+  }, [rate])
+
+  function start(play: boolean): SpeechTrack {
+    localStorage.setItem('speech.voice', voice)
+    const session = new SpeechTrack(chunks, voice, window.lt.speech, () => setDurations([...session.durations]))
+    track.current = session
+    autoplay.current = play
+    setPhase('loading')
+    return session
+  }
+
   useEffect(() => {
     const player = audio.current
-    if (!reading || !active || !player) return
-    player.defaultPlaybackRate = rate
-    const { chunks } = reading
-    const current = session.current
+    const session = track.current
+    if (!active || !session || !player) return
+    const controller = new AbortController()
+    const { signal } = controller
     let url = ''
-    const release = (): void => {
-      if (url) URL.revokeObjectURL(url)
-      url = ''
-    }
     const fail = (message: string): void => {
-      if (session.current !== current) return
+      if (signal.aborted) return
       setError(message)
       setPhase('error')
     }
-    const load = (i: number): Promise<SpeechResult> =>
-      window.lt.speech.synthesize({ text: chunks[i], voice })
-        .catch(() => ({ error: '읽어주기 요청에 실패했습니다.' }))
-    const play = async (i: number, pending: Promise<SpeechResult>): Promise<void> => {
-      setPhase('loading')
-      setIndex(i)
-      player.onended = null
-      const result = await pending
-      if (session.current !== current) return
-      if ('error' in result) return fail(result.error)
-      release()
-      url = URL.createObjectURL(new Blob([result.audio], { type: 'audio/wav' }))
-      player.src = url
-      player.playbackRate = player.defaultPlaybackRate
-      try {
-        await player.play()
-      } catch {
-        return fail('음성을 재생할 수 없습니다. 출력 장치를 확인해 주세요.')
+    const load = async (): Promise<void> => {
+      const clip = await session.get(index, signal)
+      if (signal.aborted) return
+      url = URL.createObjectURL(clip)
+      player.onerror = () => fail('생성된 음성을 재생할 수 없습니다.')
+      player.onloadedmetadata = () => {
+        const skip = target.seconds
+        const offset = skip === undefined ? player.duration * target.fraction :
+          skip < 0 ? player.duration + skip : skip
+        if (offset < 0 && index > 0) {
+          setTarget({ index: index - 1, fraction: 1, seconds: offset })
+          return
+        }
+        if (offset >= player.duration && index + 1 < chunks.length) {
+          setTarget({ index: index + 1, fraction: 0, seconds: offset - player.duration })
+          return
+        }
+        if (offset >= player.duration) {
+          autoplay.current = false
+          player.currentTime = player.duration
+          setPhase('ended')
+          return
+        }
+        player.currentTime = Math.max(0, offset)
+        setElapsed(player.currentTime)
+        player.playbackRate = player.defaultPlaybackRate
+        if (autoplay.current) {
+          void player.play().catch(() => {
+            if (autoplay.current) fail('음성을 재생할 수 없습니다. 출력 장치를 확인해 주세요.')
+          })
+        } else setPhase('paused')
       }
-      if (session.current !== current) return
-      setPhase('playing')
-      const next = i + 1 < chunks.length ? load(i + 1) : null
+      player.onplaying = () => {
+        setPhase('playing')
+        if (index + 1 < chunks.length) void session.get(index + 1, signal).catch(() => {})
+      }
+      player.ontimeupdate = () => setElapsed(player.currentTime)
       player.onended = () => {
-        if (next) void play(i + 1, next)
-        else setReading(null)
+        if (index + 1 < chunks.length) {
+          setPhase('loading')
+          setTarget({ index: index + 1, fraction: 0 })
+        } else {
+          autoplay.current = false
+          setPhase('ended')
+        }
       }
+      player.src = url
     }
-    player.onerror = () => fail('생성된 음성을 재생할 수 없습니다.')
-    void play(index, load(index))
+    void load().catch(err => fail(err.message))
     return () => {
-      session.current++
-      window.lt.speech.cancel()
-      player.onended = player.onerror = null
+      controller.abort()
+      player.onplaying = player.onloadedmetadata = player.ontimeupdate = player.onended = player.onerror = null
       player.pause()
       player.removeAttribute('src')
       player.load()
-      release()
+      if (url) URL.revokeObjectURL(url)
     }
-  }, [reading, active, voice])
+  }, [active, chunks, target, index])
 
-  if (!reading) return null
-  const { label, chunks } = reading
-  const start = (): void => {
-    localStorage.setItem('speech.voice', voice)
-    setPhase('loading')
-  }
-  const toggle = (): void => {
+  function seek(time: number): void {
+    const next = timeline.locate(time)
     const player = audio.current!
-    if (player.paused) {
-      const current = session.current
-      void player.play().then(() => {
-        if (session.current === current && !player.paused) setPhase('playing')
-      }, () => {
-        if (session.current !== current) return
+    if (time >= timeline.total && phase !== 'loading' && index === chunks.length - 1 && player.readyState >= 1) {
+      autoplay.current = false
+      player.pause()
+      player.currentTime = player.duration
+      setPhase('ended')
+    } else if (next.index === index && player.readyState >= 1 && phase !== 'error' && phase !== 'loading') {
+      player.currentTime = next.fraction * player.duration
+      setElapsed(player.currentTime)
+      if (phase === 'ended') setPhase('paused')
+    } else {
+      setPhase('loading')
+      setTarget(next)
+    }
+  }
+
+  function skip(seconds: number): void {
+    if (phase === 'loading' || phase === 'error') return
+    const player = audio.current!
+    const offset = player.currentTime + seconds
+    if (offset < 0 && index > 0) {
+      setPhase('loading')
+      setTarget({ index: index - 1, fraction: 1, seconds: offset })
+    } else if (offset >= player.duration && index + 1 < chunks.length) {
+      setPhase('loading')
+      setTarget({ index: index + 1, fraction: 0, seconds: offset - player.duration })
+    } else {
+      seek(timeline.starts[index] + offset)
+    }
+  }
+
+  function toggle(): void {
+    const player = audio.current!
+    if (phase === 'ended') {
+      autoplay.current = true
+      setPhase('loading')
+      setTarget({ index: 0, fraction: 0 })
+    } else if (phase === 'playing') {
+      autoplay.current = false
+      player.pause()
+      setPhase('paused')
+    } else {
+      autoplay.current = true
+      const src = player.src
+      void player.play().catch(() => {
+        if (player.src !== src || !autoplay.current) return
         setError('음성 재생을 재개하지 못했습니다.')
         setPhase('error')
       })
-    } else {
-      player.pause()
-      setPhase('paused')
     }
   }
 
+  async function save(): Promise<void> {
+    setSaving(true)
+    setNotice('')
+    try {
+      const { token, error } = await window.lt.speech.chooseMp3()
+      if (closed.current) return
+      if (!token) return setNotice(error ?? '')
+      const session = track.current ?? start(false)
+      setNotice('MP3 준비 중…')
+      const bytes = await session.mp3(done => setNotice(`MP3 변환 중 · ${done} / ${chunks.length}`))
+      if (closed.current) return
+      const result = await window.lt.speech.saveMp3(token, bytes)
+      setNotice(result.error ?? (result.name ? `저장 완료 · ${result.name}` : ''))
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'MP3 저장에 실패했습니다.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const shown = drag ?? position
+  const canSkip = phase !== 'loading' && phase !== 'error'
   return (
     <aside className="speech-panel" aria-label="Gemini 읽어주기">
       <audio ref={audio} />
       <div className="speech-controls">
         <strong title={label}>{label}</strong>
         {phase === 'confirm' ? (
-          <select aria-label="목소리" value={voice} onChange={e => setVoice(e.target.value as SpeechVoice)}>
+          <select aria-label="목소리" disabled={saving} value={voice} onChange={e => setVoice(e.target.value as SpeechVoice)}>
             {voices.map(v => <option key={v} value={v}>{tones[v]} {v}</option>)}
           </select>
-        ) : <span role="status">{phase === 'loading' ? '음성 준비 중… ' : ''}{chunks.length > 0 && `${index + 1} / ${chunks.length}`}</span>}
+        ) : active && <span role="status">{phase === 'loading' ? '음성 준비 중 · ' : ''}{index + 1} / {chunks.length}</span>}
         <select aria-label="재생 속도" value={rate} onChange={e => {
           const speed = Number(e.target.value)
           localStorage.setItem('speech.rate', String(speed))
           setRate(speed)
-          audio.current!.defaultPlaybackRate = audio.current!.playbackRate = speed
         }}>
           {rates.map(r => <option key={r} value={r}>{r}배</option>)}
         </select>
-        {phase === 'confirm' && <button className="speech-primary" onClick={start}>재생</button>}
-        {phase === 'error' && !!chunks.length && <button onClick={start}>다시 시도</button>}
-        {(phase === 'playing' || phase === 'paused') && <>
-          <button onClick={() => { const a = audio.current!; a.currentTime = Math.max(0, a.currentTime - 10) }}>10초 뒤로</button>
-          <button className="speech-primary" onClick={toggle}>{phase === 'playing' ? '일시정지' : '계속'}</button>
-        </>}
-        <button onClick={() => setReading(null)}>{active ? '중지' : '닫기'}</button>
+        {phase === 'confirm' && <button className="speech-primary" disabled={saving} onClick={() => start(true)}>재생</button>}
+        {!!chunks.length && <button disabled={saving} onClick={save}
+          title="지정한 본문 전체를 기본 속도 MP3 한 파일로 저장합니다. 남은 구간도 Gemini로 생성합니다.&#10;MP3 인코더 · LAME (LGPL-3.0) https://lame.sourceforge.net">
+          {saving ? '저장 중…' : 'MP3 저장'}
+        </button>}
+        <button onClick={close}>{saving ? '취소 및 닫기' : active && phase !== 'ended' ? '중지' : '닫기'}</button>
       </div>
+      {active && <>
+        <div className="speech-timeline">
+          <time>{clock(shown)}</time>
+          <input type="range" min={0} max={timeline.total} step="any" value={shown}
+            aria-label="재생 위치" aria-valuetext={clock(shown)}
+            onPointerDown={e => {
+              dragging.current = true
+              e.currentTarget.setPointerCapture(e.pointerId)
+            }}
+            onChange={e => {
+              const time = e.currentTarget.valueAsNumber
+              if (dragging.current) setDrag(time)
+              else seek(time)
+            }}
+            onPointerUp={e => {
+              dragging.current = false
+              setDrag(null)
+              seek(e.currentTarget.valueAsNumber)
+            }}
+            onPointerCancel={() => { dragging.current = false; setDrag(null) }}
+            onKeyDown={e => {
+              if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                e.preventDefault()
+                skip(e.key === 'ArrowLeft' ? -5 : 5)
+              }
+            }} />
+          <time>{timeline.estimated ? '약 ' : ''}{clock(timeline.total)}</time>
+        </div>
+        <div className="speech-controls speech-transport">
+          <button disabled={!canSkip} onClick={() => skip(-10)}>10초 뒤로</button>
+          {phase === 'error' ? <button onClick={() => { setPhase('loading'); setTarget({ ...target }) }}>다시 시도</button> :
+            <button className="speech-primary" disabled={phase === 'loading'} onClick={toggle}>
+              {phase === 'playing' ? '일시정지' : phase === 'ended' ? '다시 재생' : phase === 'loading' ? '준비 중…' : '재생'}
+            </button>}
+          <button disabled={!canSkip} onClick={() => skip(10)}>10초 앞으로</button>
+        </div>
+      </>}
       {phase === 'confirm' && <>
         <p className="speech-preview">{chunks[0]}</p>
-        <p>재생하면 본문 {chunks.reduce((n, s) => n + s.length, 0).toLocaleString()}자를 Google Gemini에 보냅니다. API 사용료가 발생할 수 있습니다.</p>
+        <p>재생하거나 MP3로 저장하면 본문 {chunks.reduce((n, s) => n + s.length, 0).toLocaleString()}자를 Google Gemini에 보냅니다. API 사용료가 발생할 수 있습니다.</p>
       </>}
       {phase === 'error' && <p role="alert">{error}</p>}
+      {notice && <p role="status">{notice}</p>}
     </aside>
   )
 }

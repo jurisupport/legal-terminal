@@ -1,0 +1,143 @@
+// Exercise the actual renderer, preload, MP3 worker and file writer offline.
+// Only the native file picker and Gemini responses are substituted.
+import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { build } from 'vite'
+import { build as bundle } from 'esbuild'
+import electron from 'electron'
+
+const temp = await mkdtemp(path.resolve('.speech-test-'))
+const fixture = String.raw`
+import { createRoot } from 'react-dom/client'
+import { ReadAloudPlayer, readAloud } from '../src/renderer/src/ReadAloud'
+localStorage.setItem('speech.rate', '1.5')
+createRoot(document.getElementById('root')).render(<ReadAloudPlayer />)
+const text = () => document.body.innerText
+const button = name => [...document.querySelectorAll('button')].find(b => b.innerText === name)
+const wait = async fn => {
+  for (let i = 0; i < 300; i++) {
+    if (fn()) return
+    await new Promise(r => setTimeout(r, 25))
+  }
+  throw Error('Timeout: ' + fn + ' ' + text())
+}
+const check = (ok, msg) => { if (!ok) throw Error(msg + ' ' + text()) }
+window.run = async () => {
+  await new Promise(r => setTimeout(r, 80))
+  readAloud('가'.repeat(140) + '나'.repeat(480) + '다'.repeat(240), '선택 영역')
+  await wait(() => button('MP3 저장'))
+  button('MP3 저장').click()
+  await new Promise(r => setTimeout(r, 30))
+  await wait(() => button('MP3 저장'))
+  check(!document.querySelector('input'), 'cancellation must not start speech')
+  button('재생').click()
+  await wait(() => button('일시정지'))
+  const audio = document.querySelector('audio')
+  check(audio.playbackRate === 1.5, 'remembered playback rate')
+  button('일시정지').click()
+  await wait(() => button('재생'))
+  button('10초 앞으로').click()
+  await wait(() => text().includes('2 / 3') && button('재생'))
+  check(audio.paused, 'must stay paused when seeking')
+  check(Math.abs(audio.currentTime - 4) < 0.5, 'timed skip must use actual clip durations')
+  button('MP3 저장').click()
+  await new Promise(r => setTimeout(r, 30))
+  await wait(() => text().includes('저장 완료'))
+  const bar = document.querySelector('input')
+  check(+bar.max === 18, 'wrong total duration')
+  const seek = time => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(bar, time)
+    bar.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  seek(16)
+  await wait(() => text().includes('3 / 3') && button('재생'))
+  check(Math.abs(audio.currentTime - 2) < 0.1, 'slider position in last passage')
+  button('10초 뒤로').click()
+  await wait(() => text().includes('2 / 3') && button('재생'))
+  check(audio.currentTime < 0.1, 'back across boundary')
+  seek(17.8)
+  await wait(() => text().includes('3 / 3') && button('재생'))
+  button('재생').click()
+  await wait(() => button('다시 재생'))
+  button('다시 재생').click()
+  await wait(() => text().includes('1 / 3') && button('일시정지'))
+  button('중지').click()
+  await wait(() => !document.querySelector('audio'))
+}
+window.saveDirect = async () => {
+  readAloud('가'.repeat(140) + '나'.repeat(480) + '다'.repeat(240), '문서 전체')
+  await wait(() => button('MP3 저장'))
+  button('MP3 저장').click()
+  await wait(() => text().includes('저장 완료'))
+  check(document.querySelector('audio').paused, 'direct export must stay silent')
+  button('중지').click()
+  await wait(() => !document.querySelector('audio'))
+}
+window.checkMp3 = async base64 => {
+  const pcm = await new OfflineAudioContext(1, 1, 24000).decodeAudioData(Uint8Array.fromBase64(base64).buffer)
+  check(Math.abs(pcm.duration - 18) < 0.15, 'MP3 duration ' + pcm.duration)
+  const samples = pcm.getChannelData(0)
+  for (const [second, hz] of [[2, 300], [9, 500], [15, 700]]) {
+    let peaks = 0
+    for (let i = 24000 * second; i < 24000 * (second + 1); i++) {
+      if (samples[i] < 0 && samples[i + 1] >= 0) peaks++
+    }
+    check(Math.abs(peaks - hz) < 3, 'MP3 segment order ' + peaks)
+  }
+  return pcm.duration
+}
+`
+const main = String.raw`
+const { app, BrowserWindow, ipcMain, dialog } = require('electron')
+const fs = require('node:fs')
+const path = require('node:path')
+const assert = require('node:assert/strict')
+const { cancelSpeechSave } = require('./speechSave.cjs')
+const filePath = path.join(__dirname, '음성.mp3')
+app.setPath('userData', path.join(__dirname, 'profile'))
+let dialogs = 0
+dialog.showSaveDialog = async () => ++dialogs === 1 ? { canceled: true } : { filePath }
+const calls = []
+ipcMain.on('speech:cancel', e => cancelSpeechSave(e.sender))
+ipcMain.handle('speech:synthesize', async (_, input) => {
+  const char = input.text[0]
+  calls.push(char)
+  const [seconds, hz] = { 가: [6, 300], 나: [8, 500], 다: [4, 700] }[char]
+  const length = seconds * 24000
+  const wav = Buffer.alloc(44 + length * 2)
+  wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8)
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22)
+  wav.writeUInt32LE(24000, 24); wav.writeUInt32LE(48000, 28)
+  wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36)
+  wav.writeUInt32LE(length * 2, 40)
+  for (let i = 0; i < length; i++) wav.writeInt16LE(12000 * Math.sin(2 * Math.PI * hz * i / 24000), 44 + i * 2)
+  return { audio: wav.buffer }
+})
+app.whenReady().then(async () => {
+  const win = new BrowserWindow({ show: false, webPreferences: { preload: path.join(__dirname, 'preload.cjs'), backgroundThrottling: false } })
+  win.webContents.setAudioMuted(true)
+  await win.loadFile(path.join(__dirname, 'dist/index.html'))
+  await win.webContents.executeJavaScript('window.run()', true)
+  assert.deepEqual(calls, ['가','나','다'])
+  const duration = await win.webContents.executeJavaScript('window.checkMp3("' + fs.readFileSync(filePath).toString('base64') + '")')
+  await win.webContents.executeJavaScript('window.saveDirect()', true)
+  assert.deepEqual(calls, ['가','나','다','가','나','다'])
+  await win.webContents.executeJavaScript('window.checkMp3("' + fs.readFileSync(filePath).toString('base64') + '")')
+  console.log('PASS direct export, seek, pause, replay, cancel, one synthesis per passage, MP3 order and duration', duration)
+  app.exit(0)
+}).catch(e => { console.error(e); app.exit(1) })
+`
+try {
+  await writeFile(path.join(temp, 'index.html'), '<meta charset="utf-8"><div id="root"></div><script type="module" src="./ui.tsx"></script>')
+  await writeFile(path.join(temp, 'ui.tsx'), fixture)
+  await writeFile(path.join(temp, 'main.cjs'), main)
+  await build({ root: temp, configFile: false, base: './', logLevel: 'error', esbuild: { jsx: 'automatic' } })
+  await bundle({ entryPoints: { speechSave: 'src/main/speechSave.ts', preload: 'src/preload/index.ts' },
+    outdir: temp, outExtension: { '.js': '.cjs' }, bundle: true, platform: 'node', external: ['electron'] })
+  const env = { ...process.env }
+  delete env.ELECTRON_RUN_AS_NODE
+  execFileSync(electron, [path.join(temp, 'main.cjs')], { env, stdio: 'inherit', timeout: 35000 })
+} finally {
+  await rm(temp, { recursive: true, force: true })
+}

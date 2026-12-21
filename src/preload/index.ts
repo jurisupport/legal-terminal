@@ -1000,6 +1000,8 @@ const api = {
   },
   speech: {
     synthesize: input => ipcRenderer.invoke('speech:synthesize', input),
+    chooseMp3: () => ipcRenderer.invoke('speech:chooseMp3'),
+    saveMp3: (token, audio) => ipcRenderer.invoke('speech:saveMp3', token, audio),
     cancel: () => ipcRenderer.send('speech:cancel')
   } satisfies SpeechApi,
   dictation: {

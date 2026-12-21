@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { speechChunks, speechLimit } from '../src/shared/readAloud.ts'
+import { speechChunks, speechLimit, speechTimeline } from '../src/shared/readAloud.ts'
 import { synthesizeSpeech } from '../src/main/geminiSpeech.ts'
 
 test('Korean clauses, long documents and surrogate pairs stay in order', () => {
@@ -58,4 +58,19 @@ test('Failure, malformed audio and cancellation do not leak service data', async
   const pending = send()
   control.abort()
   assert.match((await pending).error, /중지/)
+})
+
+test('document timeline uses estimates only until WAV durations arrive and crosses boundaries', () => {
+  const chunks = ['가'.repeat(100), '나'.repeat(200), '다'.repeat(50)]
+  const partial = speechTimeline(chunks, [20, undefined, 10])
+  assert.equal(partial.estimated, true)
+  assert.equal(partial.total, 70)
+  assert.deepEqual(partial.locate(40), { index: 1, fraction: 0.5 })
+  const ready = speechTimeline(chunks, [20, 30, 12])
+  assert.equal(ready.estimated, false)
+  assert.equal(ready.total, 62)
+  assert.deepEqual(ready.locate(-10), { index: 0, fraction: 0 })
+  assert.deepEqual(ready.locate(20), { index: 1, fraction: 0 })
+  assert.deepEqual(ready.locate(35), { index: 1, fraction: 0.5 })
+  assert.deepEqual(ready.locate(90), { index: 2, fraction: 1 })
 })

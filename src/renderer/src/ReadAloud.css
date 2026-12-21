@@ -3,7 +3,8 @@
   right: 16px;
   bottom: 32px;
   z-index: 1400;
-  max-width: min(510px, calc(100vw - 32px));
+  width: min(460px, calc(100vw - 32px));
+  box-sizing: border-box;
   padding: 10px 12px;
   border: 1px solid var(--border-strong);
   border-radius: 10px;
@@ -30,3 +31,10 @@
 .speech-controls .speech-primary { background: var(--accent); color: var(--accent-fg); }
 .speech-panel p { margin: 7px 0 0; color: var(--fg-muted); line-height: 1.5; }
 .speech-panel .speech-preview, .speech-panel [role="alert"] { color: var(--fg-strong); }
+.speech-controls button:disabled { opacity: 0.65; cursor: default; }
+.speech-timeline { display: flex; gap: 10px; align-items: center; margin: 9px 0; }
+.speech-timeline time { font-variant-numeric: tabular-nums; color: var(--fg-muted); }
+.speech-timeline input { flex: 1; min-width: 0; cursor: pointer; accent-color: var(--statusbar); }
+.speech-transport { justify-content: center; }
+.speech-transport button { min-width: 84px; }
+.speech-panel [role="status"] { overflow-wrap: anywhere; }

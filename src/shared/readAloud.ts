@@ -4,6 +4,8 @@ export type SpeechRequest = { text: string; voice: SpeechVoice }
 export type SpeechResult = { audio: ArrayBuffer } | { error: string }
 export type SpeechApi = {
   synthesize: (input: SpeechRequest) => Promise<SpeechResult>
+  chooseMp3: () => Promise<{ token?: string; error?: string }>
+  saveMp3: (token: string, audio: ArrayBuffer) => Promise<{ name?: string; error?: string }>
   cancel: () => void
 }
 
@@ -31,4 +33,33 @@ export function speechChunks(source: string): string[] {
     start = end
   }
   return chunks
+}
+
+// Map the document-wide slider to a passage. For ungenerated passages preserve
+// the relative position when the real duration becomes available.
+export function speechTimeline(chunks: string[], durations: (number | undefined)[]) {
+  let seconds = 0, chars = 0
+  chunks.forEach((text, i) => {
+    const duration = durations[i]
+    if (duration) {
+      seconds += duration
+      chars += text.length
+    }
+  })
+  const perChar = chars ? seconds / chars : 0.2
+  const starts: number[] = []
+  let total = 0
+  const lengths = chunks.map((text, i) => {
+    starts.push(total)
+    const length = durations[i] ?? text.length * perChar
+    total += length
+    return length
+  })
+  function locate(time: number) {
+    const at = Math.max(0, Math.min(time, total))
+    let index = 0
+    while (index + 1 < starts.length && starts[index + 1] <= at) index++
+    return { index, fraction: (at - starts[index]) / lengths[index] }
+  }
+  return { starts, lengths, total, locate, estimated: chunks.some((_, i) => !durations[i]) }
 }

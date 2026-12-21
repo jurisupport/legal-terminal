@@ -1,6 +1,6 @@
 {
   "name": "legal-terminal",
-  "version": "0.1.413",
+  "version": "0.1.414",
   "description": "대한민국 송무 변호사를 위한 AI 통합 작업환경 — Claude Code + 준비서면 에디터 + 전자소송기록 뷰어 + 사건 대시보드 + 원격(SSH) 작업",
   "main": "./out/main/index.js",
   "author": "lawpid",
@@ -97,6 +97,7 @@
     "verify:remotion-preview": "node scripts/verify-remotion-preview.mjs",
     "verify:media-ui": "node scripts/verify-media-ui.mjs",
     "verify:remotion-render": "node scripts/verify-remotion-render.mjs",
+    "verify:read-aloud-ui": "node scripts/verify-read-aloud-ui.mjs",
     "verify:read-aloud": "node --experimental-strip-types --no-warnings scripts/verify-read-aloud.mjs",
     "verify:html-quote": "node scripts/verify-html-quote.mjs",
     "verify:agent-handover": "node --experimental-strip-types --no-warnings scripts/verify-agent-tab-handover.mjs",
@@ -140,7 +141,7 @@
     "verify:claude-remote-control-ui": "node scripts/verify-claude-remote-control-ui.mjs",
     "verify:hearing-dictation-concurrency": "node --experimental-strip-types --no-warnings scripts/verify-hearing-dictation-concurrency.mjs",
     "verify:markdown-outline": "node scripts/verify-markdown-outline.mjs",
-    "verify:release-new-ui": "npm run verify:agent-browser-removal && npm run verify:sidebar-navigation && npm run verify:html-scroll && npm run verify:agent-media && npm run verify:claude-remote-control && npm run verify:claude-remote-control-ui && npm run verify:markdown-outline && npm run verify:hearing-dictation-concurrency && npm run verify:project-agent-remote-runtime && npm run verify:project-remote-transport && npm run verify:agent-panel-width && npm run verify:agent-interaction && npm run verify:agent-links && npm run verify:agent-queue-ui",
+    "verify:release-new-ui": "npm run verify:read-aloud && npm run verify:read-aloud-ui && npm run verify:agent-browser-removal && npm run verify:sidebar-navigation && npm run verify:html-scroll && npm run verify:agent-media && npm run verify:claude-remote-control && npm run verify:claude-remote-control-ui && npm run verify:markdown-outline && npm run verify:hearing-dictation-concurrency && npm run verify:project-agent-remote-runtime && npm run verify:project-remote-transport && npm run verify:agent-panel-width && npm run verify:agent-interaction && npm run verify:agent-links && npm run verify:agent-queue-ui",
     "verify:dictation-recovery": "node scripts/verify-dictation-recovery.mjs",
     "verify:segmented-recorder": "node scripts/verify-segmented-recorder.mjs",
     "verify:transcription-safety": "npm run verify:agent-dictation && npm run verify:dictation-recovery && npm run verify:segmented-recorder",
@@ -180,6 +181,7 @@
     "ssh2": "^1.17.0"
   },
   "devDependencies": {
+    "@breezystack/lamejs": "1.2.7",
     "@types/node": "^22.10.0",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",

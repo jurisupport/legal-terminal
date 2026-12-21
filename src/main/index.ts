@@ -1,3 +1,4 @@
+import { cancelSpeechSave } from './speechSave'
 import { boardWorkLogCards, registerWorkBoards } from './workBoardIpc'
 import { synthesizeSpeech } from './geminiSpeech'
 import type { SpeechRequest, SpeechResult } from '../shared/readAloud'
@@ -1274,7 +1275,11 @@ ipcMain.handle('settings:set', async (_e, patch: Partial<Settings>) => {
 })
 // Each window has one player and at most one pending synthesis (including prefetch).
 const speechRequests = new WeakMap<WebContents, AbortController>()
-ipcMain.on('speech:cancel', ({ sender }) => speechRequests.get(sender)?.abort())
+ipcMain.on('speech:cancel', ({ sender, senderFrame }) => {
+  if (senderFrame !== sender.mainFrame) return
+  speechRequests.get(sender)?.abort()
+  cancelSpeechSave(sender)
+})
 ipcMain.handle('speech:synthesize', async ({ sender, senderFrame }, input: SpeechRequest): Promise<SpeechResult> => {
   if (senderFrame !== sender.mainFrame) return { error: '문서 안에서는 음성을 요청할 수 없습니다.' }
   speechRequests.get(sender)?.abort()
