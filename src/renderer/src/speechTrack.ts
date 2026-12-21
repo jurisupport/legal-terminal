@@ -1,4 +1,4 @@
-import type { SpeechApi, SpeechVoice } from '../../shared/readAloud'
+import { speechWordTimes, type SpeechApi, type SpeechVoice } from '../../shared/readAloud'
 
 // Synthesis IPC permits one request at a time per window. Share the in-flight
 // result between playback, lookahead and export, even when the user seeks.
@@ -7,6 +7,7 @@ export class SpeechTrack {
   private pending?: { index: number; promise: Promise<Blob> }
   private decoder = new OfflineAudioContext(1, 1, 24000)
   private lifetime = new AbortController()
+  readonly wordTimes: number[][] = []
   readonly durations: number[] = []
 
   constructor(
@@ -32,6 +33,7 @@ export class SpeechTrack {
       .catch(() => { throw new Error('생성된 음성을 재생할 수 없습니다.') })
     this.lifetime.signal.throwIfAborted()
     this.clips.set(index, clip)
+    this.wordTimes[index] = speechWordTimes(this.chunks[index], decoded.getChannelData(0), decoded.sampleRate)
     this.durations[index] = decoded.duration
     this.onDuration()
     return clip

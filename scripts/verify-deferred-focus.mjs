@@ -120,9 +120,9 @@ async function checkMarkdown({ name, moveDuring, canceledDuring, newDocument = f
     EditorState: { create: (state) => state }, keymap: { of: noop },
     history: noop, drawSelection: noop, dropCursor: noop, makeTheme: noop,
     markdown: noop, syntaxHighlighting: noop, GFM: {}, defaultHighlightStyle: {},
-    defaultKeymap: [], historyKeymap: [], indentWithTab: {}, findHighlightField: {},
+    defaultKeymap: [], historyKeymap: [], indentWithTab: {}, findHighlightField: {}, speechHighlightField: {},
     DEFAULT_MD_FONT: 'monospace', fileSignatureOf: (value) => value,
-    draftIdentity: () => ({}), applyRevealRequest: noop, reportScrollPosition: noop,
+    draftIdentity: () => ({}), applyRevealRequest: noop, reportScrollPosition: noop, refreshHeadings: noop, measureActiveHeading: noop,
     setDirtyState: noop, setDraftSaved: noop, setHasDraftHistory: noop, setSavedState: noop,
     setErr: (error) => { if (error) errors.push(error) },
     window: { lt: {

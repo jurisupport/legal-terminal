@@ -13688,7 +13688,9 @@ function SelectionAsk({ onAsk, onInline, inlineOpen = false, selectionDocument =
         {onInline && box.askOpts?.selectionSource?.docId ? '이 부분에 지시 · ⌘/Ctrl+J' : '✳ Claude에 묻기'}
       </button>
       <button type="button" title="선택한 부분만 Gemini로 읽어주기" onClick={() => {
-        readAloud(box.markdown ?? box.text, '선택 영역', !!box.markdown)
+        readAloud(box.markdown ?? box.text, '선택 영역', !!box.markdown,
+          box.editorView ? { editor: box.editorView, selected: true } : box.domRange)
+        if (!box.editorView) selectionDocument.getSelection()?.removeAllRanges()
         setBox(null)
       }}>읽어주기</button>
     </div>
@@ -15293,7 +15295,7 @@ function TextDoc({
           <IconSearch size={14} />
           <span className="sr-only">문서에서 찾기</span>
         </button>
-        {language !== 'html' && <ReadButton text={() => text} label={note ? '표시된 본문' : '문서 전체'} />}
+        {language !== 'html' && <ReadButton source={() => scrollRef.current} text={() => text} label={note ? '표시된 본문' : '문서 전체'} />}
         {actions && (
           <>
             <span className="tb-divider" />
@@ -15408,6 +15410,7 @@ function localFileBaseHref(path: string): string | undefined {
 
 const HTML_VIEWER_DEFAULT_STYLE = `<style data-lt-html-viewer-defaults>
 :root { color-scheme: light; }
+::highlight(speech-word) { background-color: #ffda66; color: #271d08; }
 ::highlight(inline-command-source) { background-color: rgba(98, 170, 245, 0.35); }
 html {
   min-height: 100%;
@@ -15573,7 +15576,7 @@ function HtmlView({ path, onAsk, onInline, inlineOpen, scrollKey = path, initial
           코드
         </button>
         <span className="tb-divider" />
-        <ReadButton label={state.truncated ? '표시된 본문' : 'HTML 본문'} text={() => frameRef.current?.contentDocument?.body?.innerText ?? ''} />
+        <ReadButton source={() => frameRef.current?.contentDocument?.body} label={state.truncated ? '표시된 본문' : 'HTML 본문'} text={() => frameRef.current?.contentDocument?.body?.innerText ?? ''} />
         <DocDownloadButton path={path} />
         {!boardPreview && !path.startsWith('ssh://') && (
           <>
@@ -15831,7 +15834,7 @@ function CsvView({
           색상
         </button>
         <span className="tb-divider" />
-        <ReadButton label="표 전체" text={() => state.rows.map(row => row.join(', ')).join('\n')} />
+        <ReadButton source={() => scrollRef.current} label="표 전체" text={() => state.rows.map(row => row.join(', ')).join('\n')} />
         <DocDownloadButton path={path} />
         <span className="tb-sep-text">{state.rows.length}행</span>
       </div>

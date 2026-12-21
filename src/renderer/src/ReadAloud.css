@@ -38,3 +38,26 @@
 .speech-transport { justify-content: center; }
 .speech-transport button { min-width: 84px; }
 .speech-panel [role="status"] { overflow-wrap: anywhere; }
+
+::highlight(speech-word) { background-color: #ffda66; color: #271d08; }
+.textLayer span::highlight(speech-word) { background-color: rgba(255, 202, 38, 0.56); color: transparent; }
+.cm-editor .speech-word, .cm-editor .speech-word *, .speech-caption .speech-word {
+  background-color: #ffda66;
+  color: #271d08;
+  border-radius: 3px;
+}
+.speech-caption {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 4px;
+  margin-top: 9px;
+  overflow: hidden;
+  white-space: pre;
+  color: var(--fg-muted);
+  font-size: 14px;
+  line-height: 1.65;
+}
+.speech-caption span { overflow: hidden; white-space: nowrap; }
+.speech-caption span:first-child { width: max-content; justify-self: end; overflow: visible; }
+.speech-caption .speech-word { padding: 0 4px; font-weight: 600; }

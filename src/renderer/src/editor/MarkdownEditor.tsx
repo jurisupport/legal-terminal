@@ -1,4 +1,5 @@
 import { ReadButton } from '../ReadAloud'
+import { speechHighlightField } from '../speechFollow'
 import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { Decoration, EditorView, keymap, drawSelection, dropCursor, type DecorationSet } from '@codemirror/view'
 import {
@@ -66,6 +67,7 @@ export interface TextSelectionOverlayDetail {
   domRange?: Range
   text: string
   markdown?: string
+  editorView?: EditorView
   editorDraftId?: string
   range?: MarkdownSelectionRange
   count: number
@@ -307,6 +309,7 @@ function editorSelectionOverlay(view: EditorView, editorDraftId: string): TextSe
     domRange: domRange && view.contentDOM.contains(domRange.commonAncestorContainer) ? domRange.cloneRange() : undefined,
     text,
     markdown: text,
+    editorView: view,
     editorDraftId,
     range: selectionRange(view.state, from, to),
     count: Array.from(visibleText).length
@@ -1185,6 +1188,7 @@ export default function MarkdownEditor({
             ...(plainText ? [] : [markdown({ extensions: GFM }), syntaxHighlighting(defaultHighlightStyle)]),
             EditorView.lineWrapping,
             findHighlightField,
+            speechHighlightField,
             makeTheme(family, size),
             previewComp.current.of(!plainText && preview ? livePreview : []),
             EditorView.domEventHandlers({
@@ -1223,7 +1227,7 @@ export default function MarkdownEditor({
                 refreshHeadings(docTextNow, !immediateHeadings)
               }
               if (u.docChanged || u.geometryChanged) measureActiveHeading(u.view)
-              if (u.selectionSet || u.docChanged || u.viewportChanged) emitEditorSelectionOverlay(u.view, draftId)
+              if (u.selectionSet || u.docChanged || (u.viewportChanged && u.view.hasFocus)) emitEditorSelectionOverlay(u.view, draftId)
               if (docTextNow !== undefined) {
                 if (applyingRemoteRef.current) {
                   savedContentRef.current = docTextNow
@@ -1585,7 +1589,8 @@ export default function MarkdownEditor({
             <span className="tb-divider" />
           </>
         )}
-        <ReadButton label="문서 전체" markdown={!plainText} text={() => viewRef.current?.state.doc.toString() ?? ''} />
+        <ReadButton label="문서 전체" markdown={!plainText} text={() => viewRef.current?.state.doc.toString() ?? ''}
+          source={() => viewRef.current && { editor: viewRef.current }} />
         <button className="tb-btn" title={`저장 (${saveShortcut})`} aria-label="저장" onClick={() => void saveNow()}>
           <IconSave size={14} />
         </button>

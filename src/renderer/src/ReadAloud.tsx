@@ -1,25 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { speechChunks, speechTimeline, voices, type SpeechVoice } from '../../shared/readAloud'
+import { speechChunks, speechTimeline, speechWords, voices, type SpeechVoice } from '../../shared/readAloud'
 import { markdownToPlainText } from './markdownClipboard'
 import { SpeechTrack } from './speechTrack'
+import { speechFollow, type SpeechFollow, type SpeechSource } from './speechFollow'
 import './ReadAloud.css'
 
-type Reading = { label: string; chunks: string[] }
+type Reading = { label: string; chunks: string[]; follow?: SpeechFollow }
 const eventName = 'lt:read-aloud'
 const tones = { Kore: '단정한', Charon: '설명하는', Sulafat: '따뜻한', Puck: '경쾌한' }
 const rates = [0.8, 1, 1.2, 1.5, 1.8, 2]
 
-export function readAloud(text: string, label: string, markdown = false): void {
+export function readAloud(text: string, label: string, markdown = false, source?: SpeechSource | null): void {
   const chunks = speechChunks(markdown ? markdownToPlainText(text) : text)
-  window.dispatchEvent(new CustomEvent<Reading>(eventName, { detail: { label, chunks } }))
+  window.dispatchEvent(new CustomEvent<Reading>(eventName, { detail: { label, chunks, follow: speechFollow(chunks, source) } }))
 }
 
-export function ReadButton({ text, label, markdown, className = 'tb-btn' }: {
-  text: () => string; label: string; markdown?: boolean; className?: string
+export function ReadButton({ text, label, markdown, source, className = 'tb-btn' }: {
+  text: () => string; label: string; markdown?: boolean; source?: () => SpeechSource | null | undefined; className?: string
 }): JSX.Element {
   return (
     <button type="button" className={className} title={`Gemini로 ${label} 읽어주기`}
-      onMouseDown={event => event.preventDefault()} onClick={() => readAloud(text(), label, markdown)}>
+      onMouseDown={event => event.preventDefault()} onClick={() => readAloud(text(), label, markdown, source?.())}>
       읽어주기
     </button>
   )
@@ -51,7 +52,7 @@ export function ReadAloudPlayer(): JSX.Element | null {
   return reading && <ReadingPanel key={reading.id} {...reading} close={() => setReading(null)} />
 }
 
-function ReadingPanel({ chunks, label, close }: Reading & { close: () => void }): JSX.Element {
+function ReadingPanel({ chunks, label, follow, close }: Reading & { close: () => void }): JSX.Element {
   const [phase, setPhase] = useState<Phase>(chunks.length ? 'confirm' : 'error')
   const [error, setError] = useState(chunks.length ? '' : '읽을 수 있는 본문이 없습니다.')
   const [voice, setVoice] = useState<SpeechVoice>(() =>
@@ -59,6 +60,7 @@ function ReadingPanel({ chunks, label, close }: Reading & { close: () => void })
   const [rate, setRate] = useState(() => rates.find(r => r === Number(localStorage.getItem('speech.rate'))) ?? 1)
   const [target, setTarget] = useState<Target>({ index: 0, fraction: 0 })
   const [elapsed, setElapsed] = useState(0)
+  const [started, setStarted] = useState(false)
   const [drag, setDrag] = useState<number | null>(null)
   const [durations, setDurations] = useState<number[]>([])
   const [saving, setSaving] = useState(false)
@@ -74,10 +76,31 @@ function ReadingPanel({ chunks, label, close }: Reading & { close: () => void })
   const position = phase === 'ended' ? timeline.total : timeline.starts[index] +
     (phase === 'loading' ? target.fraction * timeline.lengths[index] : elapsed)
 
+  const words = useMemo(() => speechWords(chunks[index] ?? ''), [chunks, index])
+  const times = track.current?.wordTimes[index] ?? []
+  const showWord = started && (phase === 'playing' || phase === 'paused')
+  let wordIndex = showWord ? times.length - 1 : -1
+  while (wordIndex > 0 && times[wordIndex] > elapsed) wordIndex--
+  const word = words[wordIndex]
+  // timeupdate alone can skip short words at double speed.
+  const nextWord = times[wordIndex + 1]
+  useEffect(() => {
+    const player = audio.current
+    if (!player || phase !== 'playing' || nextWord === undefined) return
+    const delay = (nextWord - player.currentTime) * 1000 / rate
+    const timer = window.setTimeout(() => setElapsed(player.currentTime), Math.max(12, delay))
+    return () => window.clearTimeout(timer)
+  }, [phase, index, nextWord, elapsed, rate])
+
+  useEffect(() => {
+    follow?.(index, wordIndex)
+  }, [follow, index, wordIndex])
+
   useEffect(() => () => {
+    follow?.(-1, -1)
     closed.current = true
     track.current?.dispose()
-  }, [])
+  }, [follow])
 
   useEffect(() => {
     const player = audio.current!
@@ -138,6 +161,7 @@ function ReadingPanel({ chunks, label, close }: Reading & { close: () => void })
         } else setPhase('paused')
       }
       player.onplaying = () => {
+        setStarted(true)
         setPhase('playing')
         if (index + 1 < chunks.length) void session.get(index + 1, signal).catch(() => {})
       }
@@ -265,6 +289,11 @@ function ReadingPanel({ chunks, label, close }: Reading & { close: () => void })
         <button onClick={close}>{saving ? '취소 및 닫기' : active && phase !== 'ended' ? '중지' : '닫기'}</button>
       </div>
       {active && <>
+        {word && <div className="speech-caption" title="음성의 길이와 쉼을 바탕으로 추정한 읽기 위치">
+          <span>{chunks[index].slice(0, word.from)}</span>
+          <mark className="speech-word">{chunks[index].slice(word.from, word.to)}</mark>
+          <span>{chunks[index].slice(word.to)}</span>
+        </div>}
         <div className="speech-timeline">
           <time>{clock(shown)}</time>
           <input type="range" min={0} max={timeline.total} step="any" value={shown}

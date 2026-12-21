@@ -10,6 +10,8 @@ import electron from 'electron'
 const temp = await mkdtemp(path.resolve('.speech-test-'))
 const fixture = String.raw`
 import { createRoot } from 'react-dom/client'
+import { EditorView } from '@codemirror/view'
+import { speechFollow, speechHighlightField } from '../src/renderer/src/speechFollow'
 import { ReadAloudPlayer, readAloud } from '../src/renderer/src/ReadAloud'
 localStorage.setItem('speech.rate', '1.5')
 createRoot(document.getElementById('root')).render(<ReadAloudPlayer />)
@@ -25,7 +27,16 @@ const wait = async fn => {
 const check = (ok, msg) => { if (!ok) throw Error(msg + ' ' + text()) }
 window.run = async () => {
   await new Promise(r => setTimeout(r, 80))
-  readAloud('가'.repeat(140) + '나'.repeat(480) + '다'.repeat(240), '선택 영역')
+  const pane = document.createElement('pre')
+  pane.style.cssText = 'height:110px;width:220px;line-height:26px;overflow:auto;white-space:pre-wrap;word-break:break-all'
+  document.body.prepend(pane)
+  const selected = '가'.repeat(140) + '나'.repeat(480) + '다'.repeat(240)
+  pane.textContent = selected + selected
+  const range = document.createRange()
+  range.setStart(pane.firstChild, selected.length)
+  range.setEnd(pane.firstChild, selected.length * 2)
+  const current = () => [...(CSS.highlights.get('speech-word') ?? [])][0]
+  readAloud(selected, '선택 영역', false, range)
   await wait(() => button('MP3 저장'))
   button('MP3 저장').click()
   await new Promise(r => setTimeout(r, 30))
@@ -33,12 +44,16 @@ window.run = async () => {
   check(!document.querySelector('input'), 'cancellation must not start speech')
   button('재생').click()
   await wait(() => button('일시정지'))
+  await wait(() => current()?.startOffset === selected.length && pane.scrollTop > 0)
+  const firstTop = pane.scrollTop
   const audio = document.querySelector('audio')
   check(audio.playbackRate === 1.5, 'remembered playback rate')
   button('일시정지').click()
   await wait(() => button('재생'))
   button('10초 앞으로').click()
   await wait(() => text().includes('2 / 3') && button('재생'))
+  await wait(() => current()?.toString().startsWith('나') && pane.scrollTop > firstTop)
+  check(document.querySelector('.speech-caption mark').textContent === current().toString(), 'caption and source must agree')
   check(audio.paused, 'must stay paused when seeking')
   check(Math.abs(audio.currentTime - 4) < 0.5, 'timed skip must use actual clip durations')
   button('MP3 저장').click()
@@ -53,24 +68,57 @@ window.run = async () => {
   seek(16)
   await wait(() => text().includes('3 / 3') && button('재생'))
   check(Math.abs(audio.currentTime - 2) < 0.1, 'slider position in last passage')
+  await wait(() => current()?.toString().startsWith('다'))
+  const lastTop = pane.scrollTop
   button('10초 뒤로').click()
   await wait(() => text().includes('2 / 3') && button('재생'))
+  await wait(() => current()?.toString().startsWith('나') && pane.scrollTop < lastTop)
   check(audio.currentTime < 0.1, 'back across boundary')
   seek(17.8)
   await wait(() => text().includes('3 / 3') && button('재생'))
   button('재생').click()
   await wait(() => button('다시 재생'))
+  await wait(() => !current())
   button('다시 재생').click()
   await wait(() => text().includes('1 / 3') && button('일시정지'))
+  await wait(() => current()?.toString().startsWith('가'))
   button('중지').click()
-  await wait(() => !document.querySelector('audio'))
+  await wait(() => !document.querySelector('audio') && !current())
+  pane.remove()
+}
+window.checkFollow = async () => {
+  const frame = document.createElement('iframe')
+  frame.height = '110'
+  document.body.appendChild(frame)
+  const d = frame.contentDocument
+  d.body.innerHTML = '<p>처음</p><p style="margin-top:900px">제<b>일</b> 끝</p>'
+  const follow = speechFollow(['처음 제일 끝'], d.body)
+  follow(0, 1)
+  await wait(() => frame.contentWindow.scrollY > 0)
+  check([...frame.contentWindow.CSS.highlights.get('speech-word')][0].toString() === '제일', 'iframe and inline markup')
+  follow(-1, -1)
+  frame.remove()
+  const prefix = '계약 체결\n'.repeat(280)
+  const doc = prefix + '**계약** 체결'
+  const editor = new EditorView({ doc, selection: { anchor: prefix.length, head: doc.length }, parent: document.body,
+    extensions: [speechHighlightField, EditorView.theme({ '&': { height: '130px' }, '.cm-scroller': { overflow: 'auto' } })] })
+  const selected = speechFollow(['계약 체결'], { editor, selected: true })
+  selected(0, 0)
+  await wait(() => editor.scrollDOM.scrollTop > 0 && editor.dom.querySelector('.speech-word')?.textContent === '계약')
+  check(editor.state.selection.main.from === prefix.length && editor.state.doc.toString() === doc, 'preserve editor selection and text')
+  selected(0, 1)
+  check(editor.dom.querySelector('.speech-word')?.textContent === '체결', 'Markdown syntax skipped')
+  editor.dispatch({ changes: { from: 0, insert: '수정' } })
+  selected(0, 0)
+  check(!editor.dom.querySelector('.speech-word'), 'stale editor highlight after edit')
+  editor.destroy()
 }
 window.saveDirect = async () => {
   readAloud('가'.repeat(140) + '나'.repeat(480) + '다'.repeat(240), '문서 전체')
   await wait(() => button('MP3 저장'))
   button('MP3 저장').click()
   await wait(() => text().includes('저장 완료'))
-  check(document.querySelector('audio').paused, 'direct export must stay silent')
+  check(document.querySelector('audio').paused && !document.querySelector('.speech-caption'), 'direct export must stay silent')
   button('중지').click()
   await wait(() => !document.querySelector('audio'))
 }
@@ -119,6 +167,7 @@ app.whenReady().then(async () => {
   win.webContents.setAudioMuted(true)
   await win.loadFile(path.join(__dirname, 'dist/index.html'))
   await win.webContents.executeJavaScript('window.run()', true)
+  await win.webContents.executeJavaScript('window.checkFollow()', true)
   assert.deepEqual(calls, ['가','나','다'])
   const duration = await win.webContents.executeJavaScript('window.checkMp3("' + fs.readFileSync(filePath).toString('base64') + '")')
   await win.webContents.executeJavaScript('window.saveDirect()', true)

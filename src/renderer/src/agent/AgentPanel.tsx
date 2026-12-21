@@ -4708,7 +4708,8 @@ export default function AgentPanel({
                   {cancelled && <div className="agent-msg-cancelled">중지됨</div>}
                   {item.text && item.status !== 'streaming' && (
                     <div className="agent-msg-tools" aria-label="출력 작업">
-                      <ReadButton className="agent-read" text={() => item.text!} label="답변 전체" markdown />
+                      <ReadButton className="agent-read" text={() => item.text!} label="답변 전체" markdown
+                        source={() => document.getElementById(`agent-message-${id}-${item.id}`)?.querySelector<HTMLElement>('.agent-md-body')} />
                       <button
                         type="button"
                         data-agent-quote=""

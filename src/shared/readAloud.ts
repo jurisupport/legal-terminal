@@ -63,3 +63,47 @@ export function speechTimeline(chunks: string[], durations: (number | undefined)
   }
   return { starts, lengths, total, locate, estimated: chunks.some((_, i) => !durations[i]) }
 }
+
+// Keep short Korean words together with their punctuation. Bound unspaced
+// runs so the highlight can still move through OCR text and long numbers.
+export function speechWords(text: string): { from: number; to: number }[] {
+  const words: { from: number; to: number }[] = []
+  for (const match of text.matchAll(/\S{1,12}/gu)) {
+    const from = match.index, to = from + match[0].length
+    const last = words.at(-1)
+    if (last && !/[\p{L}\p{N}\p{S}]/u.test(match[0]) && to - last.from <= 14) last.to = to
+    else words.push({ from, to })
+  }
+  return words
+}
+
+// The WAV has no word timestamps. Distribute syllable weights over voiced
+// 20 ms frames, excluding pauses and padding. All times are media seconds.
+export function speechWordTimes(text: string, samples: Float32Array, sampleRate: number): number[] {
+  const frame = Math.max(1, Math.round(sampleRate / 50))
+  const energy: number[] = []
+  let peak = 0
+  for (let i = 0; i < samples.length; i += frame) {
+    let sum = 0
+    const end = Math.min(i + frame, samples.length)
+    for (let j = i; j < end; j++) sum += samples[j] * samples[j]
+    energy.push(sum)
+    peak = Math.max(peak, sum)
+  }
+  const voiced: number[] = []
+  energy.forEach((value, i) => {
+    if (value >= peak * 0.001) voiced.push(i * frame / sampleRate)
+  })
+  let total = 0
+  const starts = speechWords(text).map(({ from, to }) => {
+    const start = total
+    let weight = 0
+    for (const char of text.slice(from, to)) {
+      if (/[a-z]/i.test(char)) weight += 0.45
+      else if (/[\p{L}\p{N}\p{S}]/u.test(char)) weight++
+    }
+    total += Math.max(weight, 0.4)
+    return start
+  })
+  return starts.map(start => voiced[Math.floor(start / total * voiced.length)] ?? 0)
+}
