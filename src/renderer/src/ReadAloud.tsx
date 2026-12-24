@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { speechChunks, speechTimeline, speechWords, voices, type SpeechVoice } from '../../shared/readAloud'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { speechChunks, speechTimeline, speechWordAt, speechWords, voices, type SpeechVoice } from '../../shared/readAloud'
 import { markdownToPlainText } from './markdownClipboard'
 import { SpeechTrack } from './speechTrack'
 import { speechFollow, type SpeechFollow, type SpeechSource } from './speechFollow'
@@ -77,22 +77,31 @@ function ReadingPanel({ chunks, label, follow, close }: Reading & { close: () =>
     (phase === 'loading' ? target.fraction * timeline.lengths[index] : elapsed)
 
   const words = useMemo(() => speechWords(chunks[index] ?? ''), [chunks, index])
-  const times = track.current?.wordTimes[index] ?? []
+  const times = track.current?.wordTimes[index]
   const showWord = started && (phase === 'playing' || phase === 'paused')
-  let wordIndex = showWord ? times.length - 1 : -1
-  while (wordIndex > 0 && times[wordIndex] > elapsed) wordIndex--
+  const wordIndex = showWord && times ? speechWordAt(times, elapsed) : -1
   const word = words[wordIndex]
-  // timeupdate alone can skip short words at double speed.
-  const nextWord = times[wordIndex + 1]
+
+  // Sample the actual media clock, including after a rate change or a stall.
+  // Update React only on word transitions. timeupdate still drives the slider.
   useEffect(() => {
     const player = audio.current
-    if (!player || phase !== 'playing' || nextWord === undefined) return
-    const delay = (nextWord - player.currentTime) * 1000 / rate
-    const timer = window.setTimeout(() => setElapsed(player.currentTime), Math.max(12, delay))
-    return () => window.clearTimeout(timer)
-  }, [phase, index, nextWord, elapsed, rate])
+    if (!player || phase !== 'playing' || !times) return
+    let last = -1, frame = 0
+    const tick = (): void => {
+      const now = player.currentTime
+      const current = speechWordAt(times, now)
+      if (current !== last) {
+        last = current
+        setElapsed(now)
+      }
+      frame = requestAnimationFrame(tick)
+    }
+    frame = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(frame)
+  }, [phase, times])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     follow?.(index, wordIndex)
   }, [follow, index, wordIndex])
 
@@ -161,11 +170,12 @@ function ReadingPanel({ chunks, label, follow, close }: Reading & { close: () =>
         } else setPhase('paused')
       }
       player.onplaying = () => {
+        setElapsed(player.currentTime)
         setStarted(true)
         setPhase('playing')
         if (index + 1 < chunks.length) void session.get(index + 1, signal).catch(() => {})
       }
-      player.ontimeupdate = () => setElapsed(player.currentTime)
+      player.ontimeupdate = player.onseeked = player.onratechange = () => setElapsed(player.currentTime)
       player.onended = () => {
         if (index + 1 < chunks.length) {
           setPhase('loading')
@@ -180,7 +190,8 @@ function ReadingPanel({ chunks, label, follow, close }: Reading & { close: () =>
     void load().catch(err => fail(err.message))
     return () => {
       controller.abort()
-      player.onplaying = player.onloadedmetadata = player.ontimeupdate = player.onended = player.onerror = null
+      player.onplaying = player.onloadedmetadata = player.onended = player.onerror = null
+      player.ontimeupdate = player.onseeked = player.onratechange = null
       player.pause()
       player.removeAttribute('src')
       player.load()
@@ -230,6 +241,7 @@ function ReadingPanel({ chunks, label, follow, close }: Reading & { close: () =>
     } else if (phase === 'playing') {
       autoplay.current = false
       player.pause()
+      setElapsed(player.currentTime)
       setPhase('paused')
     } else {
       autoplay.current = true

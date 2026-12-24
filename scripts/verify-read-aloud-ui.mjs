@@ -65,6 +65,26 @@ window.run = async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(bar, time)
     bar.dispatchEvent(new Event('input', { bubbles: true }))
   }
+  // The second clip has 40 equal words over 8 seconds. Seeking while
+  // paused and switching speed during playback must use the media clock.
+  const speed = document.querySelector('select[aria-label="재생 속도"]')
+  const rate = value => {
+    speed.value = String(value)
+    speed.dispatchEvent(new Event('change', { bubbles: true }))
+  }
+  const secondStart = selected.length + 140
+  seek(7.1)
+  await wait(() => current()?.startOffset === secondStart + 5 * 12)
+  rate(2)
+  button('재생').click()
+  await wait(() => audio.playbackRate === 2 && audio.currentTime > 1.6 && current()?.startOffset >= secondStart + 8 * 12)
+  rate(0.8)
+  await wait(() => audio.playbackRate === 0.8 && audio.currentTime > 1.85)
+  button('일시정지').click()
+  await wait(() => audio.paused && button('재생'))
+  const expectedOffset = secondStart + Math.floor(audio.currentTime / 0.2) * 12
+  await wait(() => current()?.startOffset === expectedOffset)
+  rate(1.5)
   seek(16)
   await wait(() => text().includes('3 / 3') && button('재생'))
   check(Math.abs(audio.currentTime - 2) < 0.1, 'slider position in last passage')

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { speechChunks, speechLimit, speechTimeline, speechWords, speechWordTimes } from '../src/shared/readAloud.ts'
+import { speechChunks, speechLimit, speechTimeline, speechWords, speechWordAt, speechWordTimes } from '../src/shared/readAloud.ts'
 import { synthesizeSpeech } from '../src/main/geminiSpeech.ts'
 
 test('Korean clauses, long documents and surrogate pairs stay in order', () => {
@@ -161,4 +161,42 @@ test('DOM follow stays within the selected copy and scrolls down, back, then cle
   assert.ok(pane.scrollTop < 20)
   follow(-1, -1)
   assert.equal(highlights.size, 0)
+})
+
+test('a sentence starts after its real pause even when adjacent sentences run at different speeds', () => {
+  const pcm = new Float32Array(5000)
+  pcm.fill(0.5, 200, 1400)
+  pcm.fill(0.5, 2200, 4600)
+  const source = '계약 체결. 대금 지급.'
+  const times = speechWordTimes(source, pcm, 1000)
+  assert.deepEqual(times, [0.2, 0.8, 2.2, 3.4])
+  assert.deepEqual(speechWordTimes(source, pcm.reverse(), 1000), [0.4, 1.6, 3.6, 4.2])
+  assert.equal(speechWordAt(times, 0.19), -1)
+  assert.equal(speechWordAt(times, 2.19), 1)
+  assert.equal(speechWordAt(times, 2.2), 2)
+  assert.equal(speechWordAt(times, 3.7), 3)
+  assert.equal(speechWordAt(times, 0.3), 0)
+})
+
+test('sentence anchors ignore extra breaths and allow missing punctuation pauses', () => {
+  const pcm = new Float32Array(6800)
+  pcm.fill(0.5, 0, 700)
+  pcm.fill(0.5, 900, 1600)
+  pcm.fill(0.5, 2300, 4900)
+  pcm.fill(0.5, 5400, 6800)
+  const times = speechWordTimes('계약 체결. 대금, 지급. 소유 이전.', pcm, 1000)
+  assert.equal(times[2], 2.3)
+  assert.equal(times[4], 5.4)
+  assert.ok(times.every((t, i) => i === 0 || t > times[i - 1]))
+  assert.equal(speechWordTimes('의무 이행 합의 완료', pcm.subarray(0, 1600), 1000)[2], 0.9)
+})
+
+test('Korean amounts, article numbers and percentages reflect spoken length', () => {
+  const pcm = new Float32Array(3500).fill(0.5)
+  assert.equal(speechWordTimes('100,000,000원 지급한다.', pcm, 1000)[1], 1.5)
+  assert.equal(speechWordTimes('100000000원 지급한다.', pcm, 1000)[1], 1.5)
+  for (const [written, spoken] of [['제123조', '제백이십삼조'], ['5%', '오퍼센트'], ['3.5%', '삼점오퍼센트'],
+    ['1,000,000,000원', '십억원'], ['2026년', '이천이십육년']]) {
+    assert.deepEqual(speechWordTimes(written + ' 적용', pcm, 1000), speechWordTimes(spoken + ' 적용', pcm, 1000))
+  }
 })
