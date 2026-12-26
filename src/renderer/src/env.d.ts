@@ -952,6 +952,8 @@ export interface LtApi {
   }
   media: MediaApi
   js: {
+    workspaceStatus: () => Promise<{ running: boolean; state: string }>
+    workspaceSet: (value: boolean) => Promise<{ running: boolean; state: string }>
     onTokenChanged: (cb: () => void) => () => void
     upcomingHearings: () => Promise<{ ok: boolean; hearings?: JsUpcomingHearing[]; fetchedAt?: string; error?: string; complete?: boolean }>
     setToken: (token: string) => Promise<void>

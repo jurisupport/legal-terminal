@@ -1250,6 +1250,8 @@ const api = {
       ipcRenderer.invoke('case:addHistory', entry)
   },
   js: {
+    workspaceStatus: () => ipcRenderer.invoke('workspace:status'),
+    workspaceSet: (value: boolean) => ipcRenderer.invoke('workspace:set', value),
     onTokenChanged: (cb: () => void): (() => void) => {
       const listener = (): void => cb()
       ipcRenderer.on('js:tokenChanged', listener)

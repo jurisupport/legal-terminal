@@ -1,3 +1,4 @@
+import { registerWorkspaceSync } from './workspaceSync'
 import { cancelSpeechSave } from './speechSave'
 import { boardWorkLogCards, registerWorkBoards } from './workBoardIpc'
 import { synthesizeSpeech } from './geminiSpeech'
@@ -1359,7 +1360,7 @@ ipcMain.handle('caseManagement:update', async (_e, input: Parameters<typeof upda
   catch (error) { return { ok: false, error: String(error instanceof Error ? error.message : error) } }
 })
 const publicSettings = ({
-  jurisupportTokenEnc: _js, openaiApiKeyEnc: _openai, geminiApiKeyEnc: _gemini,
+  workspaceSync: _sync, jurisupportTokenEnc: _js, openaiApiKeyEnc: _openai, geminiApiKeyEnc: _gemini,
   caseManagementState: _caseManagement, ...settings
 }: Settings) => settings
 ipcMain.handle('settings:get', async () => publicSettings(await getSettings()))
@@ -3493,6 +3494,7 @@ app.on('will-quit', () => {
 })
 
 app.whenReady().then(() => {
+  registerWorkspaceSync()
   registerPooledSshExecutor(execPooledSshCommand)
   stopWorkBoards = registerWorkBoards()
   stopDeckBridge = startDeckBridge({

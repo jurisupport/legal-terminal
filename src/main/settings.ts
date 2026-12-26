@@ -102,6 +102,7 @@ export interface Settings {
   /** 마지막으로 사용한 원격 다운로드 저장 폴더 */
   lastDownloadDir?: string
   /** JuriSupport MCP 토큰 (safeStorage로 암호화된 base64) */
+  workspaceSync?: boolean
   jurisupportTokenEnc?: string
   dictationProvider?: DictationProvider
   /** 별도 보관하는 전사 API 키 (safeStorage로 암호화된 base64) */
@@ -159,7 +160,10 @@ export function setSettings(patch: Partial<Settings>): Promise<Settings> {
     const current = await readSettings()
     const next = { ...current, ...safePatch }
     // Reset even for token reissue/removal; old in-flight UI writes cannot enter the new connection.
-    if (Object.hasOwn(safePatch, 'jurisupportTokenEnc')) next.caseManagementState = newCaseManagementState()
+    if (Object.hasOwn(safePatch, 'jurisupportTokenEnc')) {
+      next.caseManagementState = newCaseManagementState()
+      next.workspaceSync = false
+    }
     await writeSettings(next)
     return next
   })

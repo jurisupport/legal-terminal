@@ -16269,6 +16269,16 @@ function SettingsView(): JSX.Element {
   const [mdFontSizeInput, setMdFontSizeInput] = useState(String(DEFAULT_MD_FONT_SIZE))
   const [agentFontSizeInput, setAgentFontSizeInput] = useState(String(DEFAULT_AGENT_FONT_SIZE))
   const [notificationVolumeInput, setNotificationVolumeInput] = useState(DEFAULT_NOTIFICATION_VOLUME)
+  const [workspaceSync, setWorkspaceSync] = useState({running:false, state:'확인 중'})
+  useEffect(() => {
+    let alive = true
+    const refresh = () => { void window.lt.js.workspaceStatus().then(s => {
+      if (alive) setWorkspaceSync(s)
+    }).catch(() => {}) }
+    refresh()
+    const timer = window.setInterval(refresh, 4000)
+    return () => { alive = false; window.clearInterval(timer) }
+  }, [])
   const [jsTokenStatus, setJsTokenStatus] = useState<'ok' | 'missing' | 'locked' | null>(null)
   const [jsTokenInput, setJsTokenInput] = useState('')
   const [jsTokenMsg, setJsTokenMsg] = useState('')
@@ -16653,6 +16663,18 @@ function SettingsView(): JSX.Element {
           </p>
         )}
         {jsTokenMsg && <p className="muted small">{jsTokenMsg}</p>}
+      </section>
+      <section className="setting-row">
+        <div className="setting-label">공동 메모리 · 기기 간 동기화</div>
+        <div className="setting-value">
+          <code>{workspaceSync.state}</code>
+          <button className="empty-action" disabled={!workspaceSync.running && jsTokenStatus !== 'ok'}
+            onClick={() => void window.lt.js.workspaceSet(!workspaceSync.running)
+              .then(setWorkspaceSync).catch(() => setJsTokenMsg('동기화 설정을 확인해 주세요.'))}>
+            {workspaceSync.running ? '동기화 끄기' : '동기화 켜기'}
+          </button>
+        </div>
+        <p className="muted small">이 기기의 JuriSupport 메모리·사건 인계·공동 등록 스킬을 내 계정에 저장합니다. 받은 스킬은 검토 후 적용합니다.</p>
       </section>
     </>
   )

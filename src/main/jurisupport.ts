@@ -85,6 +85,11 @@ export async function setToken(token: string): Promise<void> {
   }
 }
 
+// Only use the credential explicitly saved in this app, never an inferred CLI account.
+export async function workspaceToken(): Promise<string | null> {
+  return changingCredentials ? null : getStoredToken()
+}
+
 async function getStoredToken(): Promise<string | null> {
   const enc = (await getSettings()).jurisupportTokenEnc
   if (!enc) return null
