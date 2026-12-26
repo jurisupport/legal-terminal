@@ -5,6 +5,7 @@ import { execFile } from 'child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises'
 import { basename, dirname, extname, isAbsolute, join, posix } from 'path'
 import { promisify } from 'util'
+import { nameForFileType } from '../shared/fileType'
 import { isRemote, makeRemote, parseRemote, rfsMkdir, rfsReadBytes, rfsWriteBytes } from './remoteFs'
 
 const run = promisify(execFile)
@@ -42,13 +43,14 @@ export const sidecarName = (sourcePath: string): string => `${nameOf(sourcePath)
 
 /** HEIC는 Chromium이 못 읽으므로 macOS sips로 JPEG 변환(회전 정보 유지). 나머지는 그대로 */
 async function decodeForCanvas(path: string, bytes: Buffer): Promise<{ bytes: Buffer; converted: boolean }> {
-  if (!HEIF_RE.test(path)) return { bytes, converted: false }
+  const typeName = nameForFileType(path)
+  if (!HEIF_RE.test(typeName)) return { bytes, converted: false }
   if (process.platform !== 'darwin') {
     throw new Error('이 컴퓨터에서는 HEIC 사진을 열 수 없습니다. 휴대폰에서 JPG로 보내거나 macOS에서 열어 주세요.')
   }
   const dir = await mkdtemp(join(app.getPath('temp'), 'legal-terminal-docwarp-'))
   try {
-    const input = join(dir, `source${extname(path).toLowerCase()}`)
+    const input = join(dir, `source${extname(typeName).toLowerCase()}`)
     const output = join(dir, 'decoded.jpg')
     await writeFile(input, bytes)
     await run('/usr/bin/sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '95', input, '--out', output], { timeout: 60_000 })

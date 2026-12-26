@@ -3,6 +3,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Writable } from 'node:stream'
 import vm from 'node:vm'
 import ts from 'typescript'
 import {
@@ -270,19 +271,35 @@ const now = 1_800_000_000_000
 {
   const source = readFileSync(new URL('../src/main/sessions.ts', import.meta.url), 'utf8')
   const parsed = ts.createSourceFile('sessions.ts', source, ts.ScriptTarget.Latest, true)
-  const names = ['shq', 'remoteBoardMergeCommand', 'remoteActivityMergeCommand']
+  const names = ['shq', 'remoteBoardMergeCommand', 'remoteActivityMergeCommand',
+    'pushRemoteBoardStateOverSsh', 'pushRemoteActivityStateOverSsh']
   const declarations = parsed.statements.filter(
     (node) => ts.isFunctionDeclaration(node) && names.includes(node.name?.text)
   )
-  assert.equal(declarations.length, names.length, 'found host merge command builders')
+  assert.equal(declarations.length, names.length, 'found SSH push functions and host merge command builders')
   const api = vm.runInNewContext(
     ts.transpileModule(
-      declarations.map((node) => node.getText(parsed)).join('\n') +
-        '\n({ remoteBoardMergeCommand, remoteActivityMergeCommand })',
+      declarations.map((node) => node.getText(parsed)).join('\n') + `\n({ ${names.join(', ')} })`,
       { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }
     ).outputText,
-    { exports: {}, MAX_BOARD_OVERRIDE_KEYS }
+    {
+      exports: {}, MAX_BOARD_OVERRIDE_KEYS, sshBin: 'ssh', buildSshArgs: () => [],
+      execFile(_bin, _args, _options, callback) {
+        // SSH may exit before reading stdin. Its callback does not catch stream errors.
+        const stdin = new Writable({
+          write(_chunk, _encoding, done) {
+            queueMicrotask(() => done(Object.assign(new Error('write EOF'), { code: 'EOF' })))
+          }
+        })
+        stdin.once('close', () => callback(new Error('SSH exited'), ''))
+        return { stdin }
+      }
+    }
   )
+
+  const board = await api.pushRemoteBoardStateOverSsh({}, { deviceId: 'test', overrides: {} })
+  assert.deepEqual(structuredClone(board), { overrides: {}, remoteLiveSnapshots: [] })
+  assert.equal(await api.pushRemoteActivityStateOverSsh({}, 'host', {}), null)
 
   const boardPy = api.remoteBoardMergeCommand()
   const activityPy = api.remoteActivityMergeCommand()

@@ -20,7 +20,6 @@ export default function RecordViewer({
   onCropOn,
   onCropRatio,
   onCurrent,
-  onAskDoc,
   initialStatus,
   onStatus
 }: {
@@ -32,7 +31,6 @@ export default function RecordViewer({
   onCropOn: (v: boolean) => void
   onCropRatio: (r: number) => void
   onCurrent?: (item: RecordItem) => void
-  onAskDoc?: () => void
   initialStatus?: PdfViewStatus
   onStatus?: (status: PdfViewStatus) => void
 }): JSX.Element {
@@ -77,7 +75,6 @@ export default function RecordViewer({
           : undefined
       }
       onPrevDoc={index > 0 ? () => setIndex((i) => Math.max(0, i - 1)) : undefined}
-      onAskDoc={onAskDoc}
       initialStatus={initialStatus}
       onStatus={onStatus}
     />

@@ -56,7 +56,7 @@ function runApp({ root, temp, closeMode }) {
   ipcMain.on = (channel, callback) => on(channel, channel.startsWith('fs:') || channel.startsWith('pty:') ? () => {} : callback)
   const real = new Set([
     'app:info', 'app:generalChatDirectory', 'app:setWindowTitle', 'tabs:ready', 'tabs:beginDrag', 'tabs:endDrag',
-    'tabs:dropOnTabBar', 'window:close', 'window:forceClose', 'window:new',
+    'tabs:dropOnTabBar', 'tabs:returnToWindow', 'window:close', 'window:forceClose', 'window:new',
     'caseManagement:get', 'caseManagement:update'
   ])
   ipcMain.handle = (channel, handler) => handle(channel, async (event, ...args) => {
@@ -69,6 +69,7 @@ function runApp({ root, temp, closeMode }) {
       const result = await handler(event, ...args)
       if (draggedAgentId && result?.action === 'moved') {
         if (channel === 'tabs:dropOnTabBar') movedAgentOwners.set(draggedAgentId, event.sender.id)
+        else if (channel === 'tabs:returnToWindow') movedAgentOwners.set(draggedAgentId, windows[0].webContents.id)
         else if (channel === 'tabs:endDrag' && windows.length > windowCount) movedAgentOwners.set(draggedAgentId, windows.at(-1).webContents.id)
       }
       return result
@@ -388,19 +389,52 @@ function runApp({ root, temp, closeMode }) {
         const detached = await tearOut(source)
         console.log('PASS: dragging one conversation keeps the other in the source and saves only the moved tab')
 
+        const beforeMiss = windows.length
         await dragStart(detached, '이동할 대화')
+        await dragEnd(detached)
+        await wait('single detached tab reported', () => calls.some(call =>
+          call.windowId === detached.id && call.channel === 'tabs:endDrag' && call.args[0] === true))
+        await new Promise(resolve => setTimeout(resolve, 200))
+        assert.equal(windows.length, beforeMiss, 'a missed drop keeps the existing detached window')
+        assert.deepEqual(await tabTitles(detached), ['이동할 대화'])
+
+        await dragStart(detached, '이동할 대화')
+        await dragEnd(detached)
         await evaluate(source, `(() => {
-          const bar = document.querySelector('.work-right > .tabs');
-          if (!bar) throw Error('Source tab bar missing');
+          const title = document.querySelector('.work-right > .tabs .tab-title');
+          if (!title) throw Error('Existing tab missing');
           const dataTransfer = new DataTransfer();
           dataTransfer.setData('application/x-legal-terminal-tab', 'moved-agent');
-          bar.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
+          title.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
         })()`)
-        await dragEnd(detached)
         await wait('empty detached window closes after moving back', () => detached.isDestroyed())
+        assert.equal(windows.length, beforeMiss, 'drop on an existing tab never creates a new window')
         await wait('both conversations back in source', async () => (await tabTitles(source)).filter((title) => title.includes('대화')).length === 2)
         assert.deepEqual((await tabTitles(source)).filter((title) => title.includes('대화')).sort(), ['남아 있을 대화', '이동할 대화'].sort())
         console.log('PASS: moving the conversation back restores it once and closes the empty detached window')
+
+        const paneDrag = await tearOut(source)
+        await dragStart(paneDrag, '이동할 대화')
+        await evaluate(source, `(() => {
+          const body = document.querySelector('.work-left .work-content')
+          const dataTransfer = new DataTransfer()
+          dataTransfer.setData('application/x-legal-terminal-tab', 'moved-agent')
+          for (const type of ['dragover', 'drop']) {
+            body.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer }))
+          }
+        })()`)
+        const beforeDrop = windows.length
+        await dragEnd(paneDrag)
+        await wait('drop into opposite pane', () => paneDrag.isDestroyed())
+        assert.equal(windows.length, beforeDrop, 'dropping on the workspace body must not spawn another window')
+        await wait('left pane active', () => evaluate(source, `document.querySelector('.work-left .tab.active')?.innerText.includes('이동할 대화')`))
+        const returned = await tearOut(source)
+        await evaluate(returned, `document.querySelector('.tab-return').click()`)
+        await wait('return button closes detached window', () => returned.isDestroyed())
+        await wait('return to original side', () => evaluate(source, `document.querySelector('.work-left .tab.active')?.innerText.includes('이동할 대화')`))
+        assert.equal((await tabTitles(source)).filter(title => title === '이동할 대화').length, 1)
+        assert.equal(calls.some(call => call.channel === 'agent:close'), false)
+        console.log('PASS: pane drop and return button preserve the active conversation and its side')
 
       }
 

@@ -6,6 +6,7 @@ import { buildSshArgs as buildCliSshArgs } from '../sshOptions'
 
 interface Session {
   proc: pty.IPty
+  inputClosed?: boolean
   viewers: Map<number, WebContents>
   bufferChunks: string[]
   bufferChars: number
@@ -212,7 +213,7 @@ export function createPty(opts: CreatePtyOptions, webContents: WebContents): voi
   sessions.set(id, session)
   attachPty(id, webContents)
 
-  proc.onData((data) => {
+  const onData = (data: string): void => {
     appendReplayBuffer(session, data)
     session.pendingOut += data
     if (session.pendingOut.length >= PTY_FLUSH_IMMEDIATE_CHARS) {
@@ -222,7 +223,17 @@ export function createPty(opts: CreatePtyOptions, webContents: WebContents): voi
     if (!session.flushTimer) {
       session.flushTimer = setTimeout(() => flushPendingPtyData(id, session), PTY_FLUSH_INTERVAL_MS)
     }
-  })
+  }
+  proc.onData(onData)
+  if (process.platform === 'win32') {
+    // @lydell/node-pty exposes no IPty event for its separate ConPTY input socket.
+    const { _agent } = proc as pty.IPty & { _agent?: { inSocket?: NodeJS.WritableStream } }
+    _agent?.inSocket?.on('error', () => {
+      if (sessions.get(id) !== session || session.inputClosed) return
+      session.inputClosed = true
+      onData('\r\n[터미널 입력 연결이 끊겼습니다. 터미널을 다시 열어 주세요.]\r\n')
+    })
+  }
   proc.onExit(({ exitCode }) => {
     flushPendingPtyData(id, session)
     for (const [viewerId, viewer] of session.viewers) {
@@ -258,7 +269,8 @@ export function detachPty(id: string, webContents: WebContents): void {
 }
 
 export function writePty(id: string, data: string): void {
-  sessions.get(id)?.proc.write(data)
+  const session = sessions.get(id)
+  if (session && !session.inputClosed) session.proc.write(data)
 }
 
 export function resizePty(id: string, cols: number, rows: number): void {

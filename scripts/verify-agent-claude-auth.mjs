@@ -15,6 +15,8 @@ function handler(name) {
   return source.replace(/^export /, '')
 }
 const events = [], launches = [], turns = [], usageChecks = []
+const browserRequests = []
+const loginUrl = 'https://claude.com/cai/oauth/authorize?code=true&client_id=test&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=user%3Aprofile&code_challenge=test&code_challenge_method=S256&state=example'
 const sessions = new Map()
 class FakeProcess extends EventEmitter {
   stdout = new EventEmitter()
@@ -25,17 +27,21 @@ class FakeProcess extends EventEmitter {
 const processInfo = { platform: 'win32', env: {} }
 const bundled = 'C:\\Program Files\\Legal Terminal\\claude.exe'
 const context = vm.createContext({
-  process: processInfo, Buffer, queueMicrotask, sessions,
+  process: processInfo, Buffer, queueMicrotask, sessions, URL,
+  shell: { openExternal: async (url, options) => {
+    browserRequests.push({ url, activate: options.activate })
+    if (processInfo.platform === 'win32') throw Error('no default browser')
+  } },
   spawn: (...args) => { const child = new FakeProcess(); launches.push({ args, child }); return child },
   localClaudeAuthExecutable: () => bundled,
-  cleanEnv: () => ({}), cleanProcessText: text => text,
+  cleanEnv: () => ({}),
   emit: (_session, event) => events.push(event),
   sshErrorMessage: error => error.message,
   asRecord: value => value && typeof value === 'object' ? value : undefined,
   stringValue: value => typeof value === 'string' ? value : undefined,
   sshBin: 'ssh', sshArgs: () => [], remoteClaudeAuthStatusCommand: () => 'remote auth status',
   remoteClaudeAuthCommand: () => 'remote auth login', stopClaudeAuthCallbackForward() {},
-  emitAuthOutput() {}, emitCurrentSessionStatus() {},
+  emitCurrentSessionStatus() {},
   handleAssistantMessage() {}, handleResultMessage() {}, emitProcessEvent() {},
   refreshClaudeUsageSummary: session => usageChecks.push(session.id),
   rememberClaudeUsageSummary() {}, accumulateResultUsage() {}, recordTurnCost() {}, hasRunningClaudeTasks: () => false,
@@ -44,6 +50,8 @@ const context = vm.createContext({
   startAgentTurn: (session, input) => turns.push({ session, input })
 })
 const names = ['projectWorkspaceUpdating', 'isAuthFailureOutput', 'loggedInFromAuthStatusOutput', 'emitAuthStatus',
+  'stripAnsi', 'cleanProcessText', 'completeAuthOutputLines', 'extractUrls', 'isCompleteClaudeAuthUrl',
+  'remoteClaudeAuthOutput', 'emitAuthOutput', 'openClaudeAuthUrls', 'launchClaudeAuthPage',
   'refreshAgentAuthStatus', 'startAgentAuthLogin', 'startNextQueuedMessage', 'handleSdkMessage',
   'handleResultMessage', 'sendAgentMessage', 'parseSideQueryOutput']
 const workspaceUpdateState = ['projectWorkspaceUpdates', 'PROJECT_WORKSPACE_UPDATING'].map(name => {
@@ -110,6 +118,17 @@ for (const platform of ['win32', 'darwin']) {
   assert.equal(launch.args[2].cwd, session.cwd)
   assert.equal(launch.args[2].shell, undefined)
   assert.equal(context.startAgentAuthLogin(session.id).ok, false, 'do not start a second login')
+  const opens = browserRequests.length
+  launch.child.stdout.emit('data', Buffer.from(loginUrl.replace('claude.com', 'example.org') + '\n'))
+  launch.child.stdout.emit('data', Buffer.from('If the browser did not open, visit: ' + loginUrl.slice(0, -3)))
+  launch.child.stderr.emit('data', Buffer.from('waiting\n'))
+  assert.equal(browserRequests.length, opens, 'do not launch unrelated, incomplete or cross-stream links')
+  launch.child.stdout.emit('data', Buffer.from(loginUrl.slice(-3) + '\r\nPaste code here if prompted > '))
+  launch.child.stderr.emit('data', Buffer.from(loginUrl + '\n'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(browserRequests.slice(opens), [{ url: loginUrl, activate: true }])
+  assert.ok(events.some(event => event.sessionId === session.id && event.urls?.[0] === loginUrl))
+  assert.equal(events.some(event => event.sessionId === session.id && event.browserOpenFailed), platform === 'win32')
   launch.child.emit('close', 0)
   const status = launches.at(-1)
   status.child.stdout.emit('data', Buffer.from('{"loggedIn":true}'))
@@ -119,6 +138,17 @@ for (const platform of ['win32', 'darwin']) {
   assert.equal(session.authProcess, undefined)
   assert.equal(session.queue.length, 0)
   assert.equal(turns.length, before + 1, 'resume the queued request exactly once')
+
+  assert.equal(context.startAgentAuthLogin(session.id).ok, true)
+  const retry = launches.at(-1).child
+  launch.child.stdout.emit('data', Buffer.from(loginUrl + '\n'))
+  const end = platform === 'darwin' ? '\x1b\\' : '\x07'
+  retry.stderr.emit('data', Buffer.from('\x1b]8;;' + loginUrl.slice(0, 34)))
+  assert.equal(browserRequests.length, opens + 1)
+  retry.stderr.emit('data', Buffer.from(loginUrl.slice(34) + end + 'Sign in\x1b]8;;' + end))
+  assert.deepEqual(browserRequests.slice(opens + 1), [{ url: loginUrl, activate: true }], 'split terminal links can be reopened on retry')
+  retry.emit('close', 1)
+  launches.at(-1).child.emit('close', 1)
 
   context.refreshAgentAuthStatus(session)
   launches.at(-1).child.stdout.emit('data', Buffer.from('{"loggedIn":false}'))
@@ -149,6 +179,11 @@ context.refreshAgentAuthStatus(remote)
 assert.equal(launches.at(-1).args[0], 'ssh')
 assert.equal(context.startAgentAuthLogin(remote.id).ok, true)
 assert.equal(launches.at(-1).args[0], 'ssh', 'remote sessions still authenticate on their own host')
+const sshLogin = launches.at(-1).child
+const sshOpenCount = browserRequests.length
+sshLogin.stdout.emit('data', Buffer.from('__LT_CLAUDE_AUTH_PID__=42\r\n'))
+sshLogin.stdout.emit('data', Buffer.from(loginUrl + ' Paste code here if prompted > '))
+assert.deepEqual(browserRequests.slice(sshOpenCount), [{ url: loginUrl, activate: true }], 'manual SSH login opens immediately without waiting for port forwarding')
 assert.match(panel, /const usesAgentAuth = provider === 'claude' \|\| provider === 'codex'/)
 
 const require = createRequire(import.meta.url)
@@ -163,4 +198,4 @@ vm.runInContext(ts.transpileModule(handler('localClaudeAuthExecutable'), {
 assert.equal(resolver.localClaudeAuthExecutable(), join(dirname(sdkRequire.resolve(`@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}/package.json`)), binaryName), 'development uses the installed SDK binary')
 resolver.packagedClaudeAgentSdkExecutable = () => bundled
 assert.equal(resolver.localClaudeAuthExecutable(), bundled, 'installed apps prefer their unpacked SDK binary')
-console.log('Claude auth: local Windows/macOS login, expiry events, queue preservation/resume, missing CLI, and SSH routing passed (no account access)')
+console.log('Claude auth: Windows/macOS browser launch, split links, retry, expiry, queue, missing CLI and SSH routing passed (no account access)')

@@ -696,8 +696,20 @@ assert.ok(termAttention.has('read-completion'), 'a new turn still gets its own c
 // process cannot clear the new transport or its pending turn.
 const freshProcess = () => Object.assign(new EventEmitter(), {
   stdout: new EventEmitter(), stderr: new EventEmitter(),
-  stdin: { write: (line) => requests.push(JSON.parse(line)) }
+  stdin: Object.assign(new EventEmitter(), { write: (line) => requests.push(JSON.parse(line)) }),
+  kill() { this.killed = true; this.emit('close', null, 'SIGTERM') }
 })
+// A failed asynchronous pipe write is reported on stdin, independently of child exit.
+const broken = { ...codexSession, codexProcess: undefined, running: new AbortController() }
+remoteProcess = freshProcess()
+const failedInitialization = serviceModule.exports.progressCheck.ensureCodexInitialized(broken)
+await Promise.resolve()
+remoteProcess.stdin.emit('error', Object.assign(new Error('write EOF'), { code: 'EOF' }))
+await assert.rejects(failedInitialization, /입력 연결/)
+assert.equal(broken.codexPending.size, 0)
+assert.equal(remoteProcess.killed, true)
+assert.equal(broken.codexProcess, undefined)
+
 codexSession.codexProcess = undefined
 codexSession.codexInitialized = true
 remoteProcess = freshProcess()
@@ -709,6 +721,8 @@ remoteProcess = freshProcess()
 serviceModule.exports.progressCheck.startCodexProcess(codexSession)
 const initialized = serviceModule.exports.progressCheck.ensureCodexInitialized(codexSession)
 const initializeRequest = requests.at(-1)
+previousProcess.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+assert.equal(codexSession.codexPending.size, 1, 'late stdin errors must not cancel replacement requests')
 assert.equal(initializeRequest.method, 'initialize')
 handleCodexJsonLine(codexSession, JSON.stringify({ id: initializeRequest.id, result: {} }))
 await initialized

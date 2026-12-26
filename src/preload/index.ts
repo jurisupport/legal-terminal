@@ -1520,11 +1520,13 @@ const api = {
     }
   },
   tabs: {
+    returnToWindow: (payload: TabPayload): Promise<TabMoveResult> =>
+      ipcRenderer.invoke('tabs:returnToWindow', payload),
     beginDrag: (payload: TabPayload): Promise<void> =>
       ipcRenderer.invoke('tabs:beginDrag', payload),
     dropOnTabBar: (side?: 'left' | 'right'): Promise<TabMoveResult> =>
       ipcRenderer.invoke('tabs:dropOnTabBar', { side }),
-    endDrag: (): Promise<TabMoveResult> => ipcRenderer.invoke('tabs:endDrag'),
+    endDrag: (onlyTab = false): Promise<TabMoveResult> => ipcRenderer.invoke('tabs:endDrag', onlyTab),
     ready: (): Promise<void> => ipcRenderer.invoke('tabs:ready'),
     onReceive: (cb: (p: TabPayload) => void): (() => void) => {
       const listener = (_e: unknown, p: TabPayload): void => cb(p)

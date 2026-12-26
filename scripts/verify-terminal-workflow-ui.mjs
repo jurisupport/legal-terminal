@@ -115,6 +115,19 @@ async function electronCheck({ root, temp, output, channels, pdf }) {
     await add('fixture-a', '계약서 검토', '/synthetic/case-a')
     w.webContents.send('tabs:receive', { kind: 'document', tab: { id: 'fixture-pdf', kind: 'pdf', path: '/synthetic/case-a/계약서.pdf', title: '계약서.pdf', side: 'left' } })
     await wait("visible('.textLayer[data-pdf-page=" + '"1"' + "] span').length > 0", 'PDF page one')
+    await run(`
+      check(visible('.tab-quote').length === 1 && visible('.tab-quote')[0].textContent === '문서 인용', 'Only the document pane offers whole-file citation')
+      click('.tab-quote')
+      click('.tab-quote')
+    `)
+    await wait("visible('.agent-attachment-chip').length === 1 && document.activeElement === visible('.agent-composer textarea')[0]", 'PDF file attached and prompt focused')
+    await run(`
+      check(visible('.agent-attachment-chip')[0].title.includes('/synthetic/case-a/계약서.pdf'), 'Whole PDF citation retains the file path')
+      check(visible('.agent-composer textarea')[0].value === '', 'Quoting a PDF leaves the prompt empty')
+    `)
+    await screenshot('pdf-whole-document')
+    await run("check(visible('.agent-attachment-chip').length === 1 && !document.body.innerText.includes('첨부 2개 추가됨'), 'Repeated clicks count a file only once'); click('.agent-attachment-remove-button')")
+    assert.ok(!calls.some(call => call.channel === 'agent:send'), 'Document citation never auto-sends')
     await run(`click('.pdf-toolbar [title="다음 페이지"]')`)
     await wait("visible('.textLayer[data-pdf-page=" + '"2"' + "] span').length > 0", 'PDF page two')
     await run(`
@@ -282,7 +295,7 @@ async function electronCheck({ root, temp, output, channels, pdf }) {
     await wait("visible('.agent-panel').length === 0 && visible('[data-doc-id]').length === 0", 'Last case closes through shortcut handler')
     await run(`check(visible('.welcome').length === 0 && document.body.innerText.includes('왼쪽에 열린 탭이 없습니다'), 'Only closing the final case leaves an empty workspace')`)
     if (consoleErrors.length) throw new Error('Renderer console errors: ' + consoleErrors.join('\n'))
-    const result = { checks: await run('return window.smokeChecks'), consoleErrors, screenshots: ['pdf-citation-desktop', 'pdf-citation-narrow', 'case-attention-desktop', 'case-attention-narrow'].map(name => path.join(output, name + '.png')) }
+    const result = { checks: await run('return window.smokeChecks'), consoleErrors, screenshots: ['pdf-whole-document', 'pdf-citation-desktop', 'pdf-citation-narrow', 'case-attention-desktop', 'case-attention-narrow'].map(name => path.join(output, name + '.png')) }
     fs.writeFileSync(path.join(output, 'result.json'), JSON.stringify(result, null, 2))
     console.log('TERMINAL_WORKFLOW_UI_RESULT ' + JSON.stringify(result))
     app.exit(0)

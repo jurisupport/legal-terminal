@@ -1,6 +1,7 @@
 import { ReadButton, readAloud } from './ReadAloud'
 import type { DictationProvider, DictationKeyStatus } from '../../shared/dictation'
 import DOMPurify from 'dompurify'
+import { nameForFileType } from '../../shared/fileType'
 import { mediaMimeType, mediaSelectionKey, formatMediaTime, normalizeMediaSelection, type MediaAskRequest, type MediaSelection, type MediaViewState } from '../../shared/media'
 import MediaViewer from './viewer/MediaViewer'
 import DocWarpEditor from './viewer/DocWarpEditor'
@@ -57,6 +58,7 @@ import CaseSidebar, { type SidebarCase, type SidebarTask } from './CaseSidebar'
 import AgentPanel, {
   DiffPreview,
   agentProviderLabels,
+  buildPathAttachment,
   type AgentAttachmentRequest,
   type AgentCompareSendRequest,
   type AgentDraftState,
@@ -126,7 +128,7 @@ import { markdownToPlainText, writeMarkdownClipboard } from './markdownClipboard
 import FindBar from './search/FindBar'
 import CasesDashboard, { JS_TOKEN_UPDATED_EVENT, type PersistedCasesViewState } from './dashboard/CasesDashboard'
 import { clearSavedScroll, useScrollMemory } from './utils/scrollMemory'
-import type { ClaudeAskOptions, ClaudeSelectionSource, SendClaudeOptions } from '../../shared/claudeAsk'
+import type { ClaudeAskOptions, ClaudeSelectionSource, DocumentQuote, SendClaudeOptions } from '../../shared/claudeAsk'
 import SetupChecklist from './welcome/SetupChecklist'
 import ShortcutCheatsheetModal from './command/ShortcutCheatsheetModal'
 import { clearCaseListCache } from './dashboard/caseListCache'
@@ -745,8 +747,13 @@ const RESTORABLE_DOC_KINDS = new Set<DocTab['kind']>([
 const isRestorableDocKind = (value: unknown): value is DocTab['kind'] =>
   typeof value === 'string' && RESTORABLE_DOC_KINDS.has(value as DocTab['kind'])
 
-const normalizeDocKind = (kind: DocTab['kind'], path?: string): DocTab['kind'] =>
-  path && mediaMimeType(path) ? 'media' : path && docKindForPath(path) === 'mdview' ? 'mdview' : kind
+const normalizeDocKind = (kind: DocTab['kind'], path?: string): DocTab['kind'] => {
+  if (!path) return kind
+  const detected = docKindForPath(path)
+  // 이전 버전에서 일반 파일로 저장된 충돌본 탭도 올바른 뷰어로 복원한다.
+  if (kind === 'file' && nameForFileType(path) !== path) return detected
+  return detected === 'media' || detected === 'mdview' ? detected : kind
+}
 
 const isWorkspaceMode = (value: unknown): value is Mode =>
   value === 'explorer' || value === 'cases' || value === 'viewer' || value === 'todos'
@@ -1049,8 +1056,8 @@ const MARKDOWN_EXT_RE = /\.(md|markdown|mdx)$/i
 const TEXT_EDIT_EXT_RE = /\.(txt|json|csv|log|ya?ml|html?|xml|js|ts|tsx|css|py|sh|ini|toml)$/i
 const HTML_EXT_RE = /\.html?$/i
 const FILE_EXT_RE = /\.[A-Za-z][A-Za-z0-9]{0,9}$/
-const isPlainTextEditPath = (path?: string): boolean => !!path && TEXT_EDIT_EXT_RE.test(path)
-const isHtmlPath = (path?: string): path is string => !!path && HTML_EXT_RE.test(path)
+const isPlainTextEditPath = (path?: string): boolean => !!path && TEXT_EDIT_EXT_RE.test(nameForFileType(path))
+const isHtmlPath = (path?: string): path is string => !!path && HTML_EXT_RE.test(nameForFileType(path))
 
 const markdownRenameName = (title: string, currentName: string): string => {
   const next = title.trim()
@@ -1060,14 +1067,14 @@ const markdownRenameName = (title: string, currentName: string): string => {
 }
 
 const docKindForPath = (path: string): DocTab['kind'] => {
-  const lower = path.toLowerCase()
-  if (mediaMimeType(lower)) return 'media'
+  if (mediaMimeType(path)) return 'media'
+  const lower = nameForFileType(path).toLowerCase()
   if (lower.endsWith('.pdf')) return 'pdf'
   if (/\.(png|jpe?g|gif|webp|bmp|svg|ico|tiff?|avif|heic|heif)$/.test(lower)) return 'image'
   if (/\.(hwp|hwpx)$/.test(lower)) return 'hwp'
   if (lower.endsWith('.docx')) return 'docx'
   if (lower.endsWith('.hearing.json')) return 'hearing'
-  if (/\.(md|markdown|mdx)$/.test(lower)) return 'mdview'
+  if (MARKDOWN_EXT_RE.test(lower)) return 'mdview'
   if (HTML_EXT_RE.test(lower)) return 'file'
   if (TEXT_EDIT_EXT_RE.test(lower)) return 'mdview'
   return 'file'
@@ -3091,13 +3098,12 @@ export default function App(): JSX.Element {
   }
 
   // 이미지 뷰어: 같은 폴더의 정렬순 이전/다음 이미지로 현재 탭에서 이동
-  const IMG_RE = /\.(png|jpe?g|gif|webp|bmp|svg|ico|tiff?|avif|heic|heif)$/i
   const navigateImage = async (curPath: string, dir: 1 | -1): Promise<void> => {
     const parent = curPath.replace(/[\\/][^\\/]*$/, '')
     if (!parent || parent === curPath) return
     try {
       const list = await window.lt.fs.list(parent)
-      const imgs = list.filter((e) => !e.isDir && IMG_RE.test(e.name))
+      const imgs = list.filter((e) => !e.isDir && docKindForPath(e.name) === 'image')
       const i = imgs.findIndex((e) => e.path === curPath)
       if (i < 0) return
       const next = imgs[i + dir]
@@ -3264,7 +3270,9 @@ export default function App(): JSX.Element {
       )
       setActiveTerm(tab.id)
       setCurrentCase(receivedCase)
-      registerCaseTabFromTerm(tab, true)
+      // 새 창에서 대화와 문서가 한 번에 도착하면 다음 수신 시점까지 렌더링이 안 될 수 있다.
+      activeCaseTabIdRef.current = registerCaseTabFromTerm(tab, true).id
+      if (termSide(tab) === 'left' && (mode === 'cases' || mode === 'todos')) setMode('explorer')
       setWorkActive(termSide(tab), termKeyOf(tab.id))
       preloadPastSessions(tab.cwd, tab)
       if (receivedCase.meta?.contextKind !== 'project' && !isGeneralChatDirectory(receivedCase.drafts)) void window.lt.case
@@ -3284,7 +3292,7 @@ export default function App(): JSX.Element {
     if (!path && kind !== 'settings') return
     const title = payload?.title ?? p.title ?? pathLeaf(path) ?? '문서'
     const caseTabIdValue =
-      (caseTabsRef.current.some((tab) => tab.id === payload?.caseTabId) ? payload?.caseTabId : undefined) ??
+      (docOnly || caseTabsRef.current.some((tab) => tab.id === payload?.caseTabId) ? payload?.caseTabId : undefined) ??
       inferCaseTabIdForPath(path, caseTabsRef.current) ??
       currentCaseTabIdForNewTab()
     const existing = path
@@ -3292,17 +3300,22 @@ export default function App(): JSX.Element {
       : payload?.id
         ? docTabs.find((t) => t.id === payload.id)
         : undefined
+    const id = existing?.id ?? (payload?.id && !docTabs.some((t) => t.id === payload.id) ? payload.id : newId())
     if (existing) {
-      setDocTabs((tabs) => tabs.map((t) => (t.id === existing.id ? { ...t, side } : t)))
-      setActiveDoc(existing.id)
-      setWorkActive(side, docKey(existing.id))
-      return
+      setDocTabs((tabs) => tabs.map((t) => t.id === id ? { ...t, side } : t))
+    } else {
+      const tab: DocTab = { id, title, kind, caseTabId: caseTabIdValue, path, side, mediaState: payload?.mediaState }
+      setDocTabs((tabs) => [...tabs, tab])
     }
-    const id = payload?.id && !docTabs.some((t) => t.id === payload.id) ? payload.id : newId()
-    const tab: DocTab = { id, title, kind, caseTabId: caseTabIdValue, path, side, mediaState: payload?.mediaState }
-    setDocTabs((tabs) => [...tabs, tab])
-    setActiveDoc(tab.id)
-    setWorkActive(side, docKey(tab.id))
+    // 분리 중 다른 사건으로 전환했어도 돌아온 문서가 숨겨지지 않게 한다.
+    const owner = !docOnly && caseTabsRef.current.find((item) => item.id === caseTabIdValue)
+    if (owner && owner.id !== activeCaseTabIdRef.current) {
+      openCaseTab(owner, { side, key: docKey(id) })
+    } else {
+      if (side === 'left' && (mode === 'cases' || mode === 'todos')) setMode('explorer')
+      setActiveDoc(id)
+      setWorkActive(side, docKey(id))
+    }
   }
   useEffect(() => {
     const off = window.lt.tabs.onReceive((p) => receiveTabRef.current(p))
@@ -5396,7 +5409,7 @@ export default function App(): JSX.Element {
     visibleDocTabs.every((doc) => doc.kind === 'welcome') &&
     visibleTermTabs.every((term) => termSide(term) === termSide(activeTermTab))
     ? termSide(activeTermTab) : undefined
-  const rememberedAgentForDoc = (doc?: DocTab): (TermTab & { kind: 'agent' }) | undefined =>
+  const rememberedAgentForDoc = (doc?: Pick<DocTab, 'id' | 'caseTabId' | 'path'>): (TermTab & { kind: 'agent' }) | undefined =>
     doc && visibleTermTabs.find((term): term is TermTab & { kind: 'agent' } =>
       term.id === documentAgentTabs[documentAgentKey(doc)] && isAgentTab(term))
   const documentLinkForAgent = (term: TermTab) =>
@@ -7603,10 +7616,19 @@ export default function App(): JSX.Element {
 
   // 에이전트 패널 전송 직전: 첨부한 md 파일이 미저장 편집 중이면 작업본 첨부로 치환한다.
   const prepareAgentAttachmentForSend = async (attachment: AgentAttachment): Promise<AgentAttachment | null> => {
-    if (attachment.kind !== 'file' || !attachment.path || attachment.access !== 'workspace-path') return null
-    const tab =
-      dirtyMarkdownTabForPath(attachment.path) ??
-      docTabsRef.current.find(
+    if (attachment.kind !== 'file' || !attachment.path) return null
+    const sourcePath = attachment.source?.path
+    // 별도 작업본은 그대로 보내고, SSH 인용은 원래 프로필의 편집본만 사용한다.
+    if (sourcePath && sourcePath !== attachment.path && parseRemoteUri(sourcePath)?.path !== attachment.path) return null
+    if (attachment.access !== 'workspace-path') {
+      if (sourcePath && dirtyMarkdownTabForPath(sourcePath)) {
+        throw new Error(`「${attachment.label}」의 최신 편집 내용을 다른 작업 환경에서 읽을 수 없습니다. 문서를 저장하고 다시 인용해 주세요.`)
+      }
+      return null
+    }
+    const tab = sourcePath
+      ? dirtyMarkdownTabForPath(sourcePath)
+      : dirtyMarkdownTabForPath(attachment.path) ?? docTabsRef.current.find(
         (candidate) =>
           isEditableMarkdownTab(candidate) &&
           !!candidate.path &&
@@ -7615,7 +7637,9 @@ export default function App(): JSX.Element {
       )
     if (!tab) return null
     const draft = await createDirtyDocClaudeDraft(tab)
-    if (!draft) return null
+    if (!draft || draft.draftPath === tab.path) {
+      throw new Error(`「${tab.title}」의 최신 작업본을 만들지 못해 전송을 중단했습니다. 저장 위치와 연결 상태를 확인한 뒤 다시 전송해 주세요.`)
+    }
     return {
       ...attachment,
       // 같은 SSH 프로필 첨부는 원격 URI 대신 원격 실제 경로를 쓴다 (attachmentForPath와 동일 규칙)
@@ -7863,11 +7887,53 @@ export default function App(): JSX.Element {
     })()
   }
 
-  const claudeIncomingRef = useRef({ sendClaude, askClaude })
-  claudeIncomingRef.current = { sendClaude, askClaude }
+  const stageDocumentQuote = async (doc: DocumentQuote): Promise<void> => {
+    if (docOnly) {
+      await window.lt.claude.ask('', { pasteOnly: true, documentQuote: doc })
+      return
+    }
+    const existing = rememberedAgentForDoc(doc) ??
+      (isAgentTab(activeTermTab) ? activeTermTab : visibleTermTabs.find(isAgentTab))
+    const path = doc.draftPath ?? doc.path
+    if (!(await confirmCaseFileScope(existing ?? sessionCaseSource, path, doc.title))) return
+    const target = existing ?? createClaudeAgentForPrompt(doc.path)
+    if (!target) throw new Error('문서를 인용할 Agent 대화를 열어 주세요.')
+    const attachment = await buildPathAttachment(path, target, { path: doc.path, title: doc.title })
+    if (attachment.access === 'context-only' && !attachment.content) {
+      throw new Error('문서 본문을 추출할 수 없습니다. 파일과 같은 로컬 또는 SSH 환경의 Agent에서 인용해 주세요.')
+    }
+    if (existing && (activeCaseTabIdRef.current !== activeCaseTabId || !termTabsRef.current.some((tab) => tab.id === existing.id))) {
+      throw new Error('인용할 대화가 닫혔거나 사건이 바뀌었습니다. 대화를 확인한 뒤 다시 인용해 주세요.')
+    }
+    queueAgentAttachment(target, {
+      ...attachment,
+      label: doc.draftPath ? `${doc.title} (임시저장본)` : doc.title
+    })
+  }
+
+  const quoteDocument = async (doc: DocTab): Promise<void> => {
+    // 일반 창은 전송 시 최신 편집본을 준비한다. 분리 창의 편집기는 수신 창에서 접근할 수 없다.
+    const needsDraft = !doc.path || (docOnly && isEditableMarkdownTab(doc) && dirtyDocsRef.current.has(doc.id))
+    const draft = needsDraft ? await createDirtyDocClaudeDraft(doc) : undefined
+    const path = doc.mediaState?.sourcePath ?? doc.path ?? draft?.draftPath
+    if (!path || (needsDraft && !draft)) throw new Error('편집 중인 문서의 작업본을 만들 수 없습니다. 저장 후 다시 인용해 주세요.')
+    const title = doc.path && path !== doc.path ? fileNameFromPath(path) : doc.title
+    await stageDocumentQuote({ id: doc.id, title, path, caseTabId: doc.caseTabId, draftPath: draft?.draftPath })
+  }
+
+  const documentQuoteAction = (doc?: DocTab): (() => void) | undefined => {
+    if (!doc || (!doc.path && !isEditableMarkdownTab(doc)) || !isRestorableDocKind(doc.kind) || doc.kind === 'settings') return
+    return () => void quoteDocument(doc).catch((error) => window.lt.dialog.alert(error instanceof Error ? error.message : String(error)))
+  }
+
+  const claudeIncomingRef = useRef({ sendClaude, askClaude, stageDocumentQuote })
+  claudeIncomingRef.current = { sendClaude, askClaude, stageDocumentQuote }
   useEffect(
     () => window.lt.claude.onIncoming((payload, opts) => {
-      if (opts?.selection) claudeIncomingRef.current.askClaude(payload, opts.selection)
+      if (opts?.documentQuote) {
+        void claudeIncomingRef.current.stageDocumentQuote(opts.documentQuote)
+          .catch((error) => window.lt.dialog.alert(error instanceof Error ? error.message : String(error)))
+      } else if (opts?.selection) claudeIncomingRef.current.askClaude(payload, opts.selection)
       else claudeIncomingRef.current.sendClaude(payload, opts)
     }),
     []
@@ -9071,7 +9137,7 @@ export default function App(): JSX.Element {
     }
   }
   const detachTermAfterMove = (id: string): void => {
-    const shouldCloseWindow = termOnly && termTabs.length <= 1
+    const shouldCloseWindow = termOnly && termTabsRef.current.every((tab) => tab.id === id)
     if (detachTerm(id) && shouldCloseWindow) closeCurrentWindowSoon()
   }
   closeActiveTermRef.current = (): void => {
@@ -9841,15 +9907,14 @@ export default function App(): JSX.Element {
 
   // 탭 드래그 중 여부 — 창 전체에서 '이동' 커서를 보이게 해 '금지' 표시를 막는다.
   const [tabDragging, setTabDragging] = useState(false)
+  const [incomingTabSide, setIncomingTabSide] = useState<DockSide | null>(null)
   useEffect(() => {
     if (!tabDragging) return
     const clear = (): void => setTabDragging(false)
     window.addEventListener('dragend', clear, true)
-    window.addEventListener('drop', clear, true)
     window.addEventListener('blur', clear)
     return () => {
       window.removeEventListener('dragend', clear, true)
-      window.removeEventListener('drop', clear, true)
       window.removeEventListener('blur', clear)
     }
   }, [tabDragging])
@@ -10046,7 +10111,6 @@ export default function App(): JSX.Element {
                 tabs.map((t) => (t.id === tab.id ? { ...t, path: it.path, title: it.label } : t))
               )
             }
-            onAskDoc={() => askClaude('')}
             initialStatus={pdfStatusForTab(tab)}
             onStatus={updatePdfStatus}
           />
@@ -10060,7 +10124,6 @@ export default function App(): JSX.Element {
             cropRatio={cropRatio}
             onCropOn={setCropOn}
             onCropRatio={setCropRatio}
-            onAskDoc={() => askClaude('')}
             initialStatus={pdfStatusForTab(tab)}
             onStatus={updatePdfStatus}
           />
@@ -10082,12 +10145,14 @@ export default function App(): JSX.Element {
         dragPayload: dirtyDocs.has(t.id) ? undefined : docTabDragPayload(t, docSide(t))
       }))}
       activeId={activeDoc}
+      onQuoteDocument={documentQuoteAction(activeDocTab)}
       onSelect={activateDocTab}
       onClose={closeDetachedDoc}
       onAdd={() => addDoc('left')}
       addTitle="새 문서"
       dropSide="left"
       onReorder={reorderDocs}
+      showReturnButton
       onTearOut={detachDocAfterMove}
       onDragActive={setTabDragging}
       onRename={renameDocTab}
@@ -10195,6 +10260,7 @@ export default function App(): JSX.Element {
         addTitle="새 Agent"
         dropSide="right"
         onReorder={reorderTerms}
+        showReturnButton
         onTearOut={detachTermAfterMove}
         onDragActive={setTabDragging}
         onRename={(id, title) =>
@@ -10617,15 +10683,35 @@ export default function App(): JSX.Element {
 
     return (
       <div
-        className={`work-pane work-${side}${canCompareGroup ? ' has-compare-group' : ''}`}
+        className={`work-pane work-${side}${incomingTabSide === side ? ' tab-drop-target' : ''}${canCompareGroup ? ' has-compare-group' : ''}`}
         key={side}
         ref={side === 'left' ? leftWorkPaneRef : rightWorkPaneRef}
+        onDragOverCapture={(e) => {
+          if (tabDragging || !e.dataTransfer.types.includes(TAB_DND_TYPE)) return
+          e.preventDefault()
+          e.dataTransfer.dropEffect = 'move'
+          setIncomingTabSide(side)
+        }}
+        onDragLeave={(e) => {
+          if (e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget)) return
+          setIncomingTabSide((current) => current === side ? null : current)
+        }}
+        onDropCapture={(e) => {
+          setIncomingTabSide(null)
+          // 탭 줄의 재정렬과 좌우 이동은 TabBar에서 처리한다.
+          if (e.target instanceof Element && e.target.closest('.tabs')) return
+          if (tabDragging || !e.dataTransfer.types.includes(TAB_DND_TYPE)) return
+          e.preventDefault()
+          e.stopPropagation()
+          void window.lt.tabs.dropOnTabBar(side)
+        }}
         data-work-side={side}
         tabIndex={-1}
       >
         <TabBar
           tabs={workTabs}
           activeId={activeKey}
+          onQuoteDocument={documentQuoteAction(activeDocForPane)}
           onSelect={(key) => {
             const parsed = parseWorkKey(key)
             if (!parsed) return
@@ -14221,6 +14307,7 @@ interface TabBarProps {
   onSelect: (id: string) => void
   onClose: (id: string) => void
   onAdd?: () => void
+  onQuoteDocument?: () => void
   addTitle: string
   dropSide?: DockSide
   extra?: TabBarAction | TabBarAction[]
@@ -14235,6 +14322,7 @@ interface TabBarProps {
     | TabBarAction[]
   // 탭 재정렬(같은 창) + 창 간 이동/찢기. 둘 다 주어질 때만 탭이 draggable.
   onReorder?: (fromId: string, toId: string) => void
+  showReturnButton?: boolean
   onTearOut?: (id: string) => void
   onDragActive?: (active: boolean) => void
   onRename?: (id: string, title: string) => void
@@ -14255,12 +14343,14 @@ function TabBar({
   onSelect,
   onClose,
   onAdd,
+  onQuoteDocument,
   addTitle,
   dropSide,
   extra,
   menu,
   extraLeft,
   onReorder,
+  showReturnButton,
   onTearOut,
   onDragActive,
   onRename,
@@ -14281,6 +14371,19 @@ function TabBar({
   const menuRef = useRef<HTMLDivElement>(null)
   const renameDone = useRef(false)
   const draggable = !!onTearOut
+  const returnTab = showReturnButton && tabs.find((tab) => tab.id === activeId)
+  const [returning, setReturning] = useState(false)
+  const returnToWindow = async (): Promise<void> => {
+    if (!returnTab || !returnTab.dragPayload || returning) return
+    setReturning(true)
+    try {
+      const result = await window.lt.tabs.returnToWindow(returnTab.dragPayload).catch(() => null)
+      if (result?.action === 'moved') onTearOut?.(returnTab.id)
+      else await window.lt.dialog.alert('원래 창을 사용할 수 없습니다. 다른 작업 창의 탭 줄로 끌어 놓아 주세요.')
+    } finally {
+      setReturning(false)
+    }
+  }
   const extraLeftItems = extraLeft ? (Array.isArray(extraLeft) ? extraLeft : [extraLeft]) : []
   const extraItems = extra ? (Array.isArray(extra) ? extra : [extra]) : []
 
@@ -14393,6 +14496,16 @@ function TabBar({
       }}
       onDragLeave={() => clearDropHint()}
     >
+      {returnTab && (
+        <button
+          className="tab-add tab-return"
+          title={returnTab.dirty ? '문서를 저장한 후 원래 창으로 옮길 수 있습니다' : '현재 탭을 원래 창으로 옮기기'}
+          disabled={!returnTab.dragPayload || returning}
+          onClick={() => void returnToWindow()}
+        >
+          ↩ 원래 창으로
+        </button>
+      )}
       {extraLeftItems.map((item, i) => (
         <button
           key={i}
@@ -14468,12 +14581,12 @@ function TabBar({
               draggable
                 ? (e) => {
                     e.preventDefault()
-                    if (dragId.current && dragId.current !== t.id) {
-                      e.stopPropagation()
-                      onReorder?.(dragId.current, t.id)
-                      void window.lt.tabs.endDrag()
-                    }
+                    if (!dragId.current) return
+                    e.stopPropagation()
+                    if (dragId.current !== t.id) onReorder?.(dragId.current, t.id)
                     dragId.current = null
+                    void window.lt.tabs.dropOnTabBar()
+                    void window.lt.tabs.endDrag()
                   }
                 : undefined
             }
@@ -14484,8 +14597,7 @@ function TabBar({
                     dragId.current = null
                     onDragActive?.(false)
                     if (!id || !t.dragPayload) return
-                    await new Promise((resolve) => window.setTimeout(resolve, 20))
-                    const r = await window.lt.tabs.endDrag()
+                    const r = await window.lt.tabs.endDrag(tabs.length === 1)
                     if (r?.action === 'moved' && r.removeSource !== false) onTearOut?.(id)
                   }
                 : undefined
@@ -14559,6 +14671,11 @@ function TabBar({
       {overflow && (
         <button className="tab-scroll" title="오른쪽" onClick={() => scrollBy(180)}>
           ›
+        </button>
+      )}
+      {onQuoteDocument && (
+        <button type="button" className="tab-add tab-quote" title="현재 문서 전체를 Agent 입력창에 첨부" onClick={onQuoteDocument}>
+          문서 인용
         </button>
       )}
       {extraItems.map((item, i) => (
@@ -15057,7 +15174,7 @@ function findTextRanges(text: string, query: string): TextFindRange[] {
 }
 
 function codeLanguageForPath(path: string): CodeLanguage | undefined {
-  const lower = path.toLowerCase()
+  const lower = nameForFileType(path).toLowerCase()
   if (lower.endsWith('.json')) return 'json'
   if (HTML_EXT_RE.test(lower)) return 'html'
   return undefined
@@ -15578,7 +15695,7 @@ function HtmlView({ path, onAsk, onInline, inlineOpen, scrollKey = path, initial
         <span className="tb-divider" />
         <ReadButton source={() => frameRef.current?.contentDocument?.body} label={state.truncated ? '표시된 본문' : 'HTML 본문'} text={() => frameRef.current?.contentDocument?.body?.innerText ?? ''} />
         <DocDownloadButton path={path} />
-        {!boardPreview && !path.startsWith('ssh://') && (
+        {!boardPreview && !path.startsWith('ssh://') && HTML_EXT_RE.test(path) && (
           <>
             <span className="tb-divider" />
             <button
@@ -15658,8 +15775,8 @@ function HwpView({
   }, [path, remoteVersion])
 
   const saveMarkdown = async (): Promise<void> => {
-    const defaultName = fileNameFromPath(path).replace(/\.(hwp|hwpx)$/i, '.md')
-    const defaultPath = path.startsWith('ssh://') ? defaultName : path.replace(/\.(hwp|hwpx)$/i, '.md')
+    const source = path.startsWith('ssh://') ? fileNameFromPath(path) : path
+    const defaultPath = source.replace(/\.hwpx?$/i, '') + '.md'
     const result = await window.lt.fs.saveAs(state.markdown, defaultPath)
     if (!result.ok && result.error) await window.lt.dialog.alert('Markdown 저장 실패: ' + result.error)
   }
@@ -15900,7 +16017,7 @@ function ImageViewer({
   const remoteVersion = useRemoteFileVersion(path)
   const [url, setUrl] = useState('')
   const [warping, setWarping] = useState(false)
-  const warpable = /\.(png|jpe?g|webp|bmp|tiff?|avif|heic|heif)$/i.test(path)
+  const warpable = /\.(png|jpe?g|webp|bmp|tiff?|avif|heic|heif)$/i.test(nameForFileType(path))
   const [err, setErr] = useState('')
   const [mode, setMode] = useState<'fit_page' | 'fit_width' | 'custom'>('fit_page')
   const [scale, setScale] = useState(1)
@@ -15917,7 +16034,7 @@ function ImageViewer({
     let made = ''
     setErr('')
     // HEIC는 Chromium이 못 그리므로 문서 펴기용 디코더(macOS sips)로 JPEG 변환해 보여 준다
-    const read = /\.(heic|heif)$/i.test(path)
+    const read = /\.(heic|heif)$/i.test(nameForFileType(path))
       ? window.lt.docWarp.decode(path).then((r) => r.bytes)
       : window.lt.fs.readBytes(path)
     read

@@ -37,7 +37,7 @@ async function load(relative, mocks = {}, extra = '', transform = (s) => s) {
   }, { filename: relative })
   return module.exports
 }
-const shared = await load('shared/media.ts')
+const shared = await load('shared/media.ts', { './fileType.ts': await load('shared/fileType.ts') })
 const pool = await load('main/sshConnectionPool.ts')
 let acceptHostKey = false
 let hostKeyPrompts = 0
@@ -281,7 +281,9 @@ try {
   const savedPath = join(root, 'exports', 'slow.mp4')
   const save = async (source, destination = savedPath) => {
     const updates = []
-    assert.equal(await downloads.downloadRemotePlanWithProgress({ dirs: [], files: [{ source, destPath: destination, label: 'saved' }] }, destination, (update) => updates.push(update)), 1)
+    const result = await downloads.downloadRemotePlanWithProgress({ dirs: [], files: [{ source, destPath: destination, label: 'saved' }] }, destination, (update) => updates.push(update))
+    assert.equal(result.count, 1)
+    assert.equal(result.lastPath, destination)
     assert.equal(updates.at(-1).completedFiles, 1, 'cache copies finish normal save progress')
     return readFile(destination)
   }
@@ -301,15 +303,24 @@ try {
   await writeFile(join(serverRoot, 'notes.txt'), 'plain-document')
   const exportDir = join(root, 'batch')
   const batchUpdates = []
-  assert.equal(await downloads.downloadRemotePlanWithProgress({
+  const batch = await downloads.downloadRemotePlanWithProgress({
     dirs: [exportDir],
     files: ['slow.mp4', 'unseen.mp4', 'notes.txt'].map((name) => ({ source: `ssh://test/${name}`, destPath: join(exportDir, name), label: name }))
-  }, exportDir, (update) => batchUpdates.push(update)), 3)
+  }, exportDir, (update) => batchUpdates.push(update))
+  assert.equal(batch.count, 3)
+  assert.equal(batch.lastPath, join(exportDir, 'notes.txt'))
   assert.equal(sha(await readFile(join(exportDir, 'slow.mp4'))), downloaded.versionId)
   assert.equal(await readFile(join(exportDir, 'unseen.mp4'), 'utf8'), 'unseen-media')
   assert.equal(await readFile(join(exportDir, 'notes.txt'), 'utf8'), 'plain-document')
   assert.equal(reads.get('/slow.mp4'), 1, 'mixed batch reuses only the available media cache')
   assert.equal(batchUpdates.at(-1).completedFiles, 3)
+
+  await writeFile(join(serverRoot, 'unseen.mp4.conflict1'), 'conflict-video')
+  const copy = await call(a, 'open', { path: 'ssh://test/unseen.mp4.conflict1', requestId: 'conflict-copy' })
+  assert.equal(copy.mimeType, 'video/mp4')
+  assert.equal(copy.versionId, sha('conflict-video'))
+  assert.equal(copy.sourcePath, 'ssh://test/unseen.mp4.conflict1')
+  await call(a, 'release', copy.token)
 
   await writeFile(join(serverRoot, 'same-signature.mp4'), 'content-one')
   const fixedTime = Math.floor(Date.now() / 1000)

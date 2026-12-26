@@ -1,6 +1,7 @@
 import { ReadButton } from '../ReadAloud'
 import type { DictationProvider } from '../../../shared/dictation'
 import { normalizeMediaSelection, mediaSelectionKey } from '../../../shared/media'
+import { nameForFileType } from '../../../shared/fileType'
 import type { AgentWorkspaceContext } from '../../../shared/agentWorkspaceContext'
 import {
   COMPARE_PROVIDER_ORDER,
@@ -425,6 +426,12 @@ const slashCommands: SlashCommand[] = [
     providers: ['claude'],
     expand: (rest) =>
       withSlashRest('현재 Claude Code 플러그인과 스킬 상태를 확인하고 필요한 활성화 또는 설치 후보를 정리하세요.', rest)
+  },
+  {
+    name: '/login',
+    label: '로그인',
+    description: '브라우저에서 Claude 로그인 또는 계정 변경을 시작합니다',
+    providers: ['claude']
   },
   {
     name: '/model',
@@ -1000,7 +1007,7 @@ function createAgentPdfWorker(): pdfjs.PDFWorker {
 }
 
 function pathExtension(path: string): string {
-  const clean = path.split(/[?#]/, 1)[0]
+  const clean = nameForFileType(path.split(/[?#]/, 1)[0])
   const dot = clean.lastIndexOf('.')
   return dot >= 0 ? clean.slice(dot).toLowerCase() : ''
 }
@@ -1101,14 +1108,14 @@ async function extractContextAttachmentContent(path: string): Promise<ExtractedA
   const ext = pathExtension(path)
   try {
     if (ext === '.pdf') return await extractPdfAttachmentText(path)
-    if (ext === '.hwp' || ext === '.hwpx') {
-      const hwp = await window.lt.fs.readHwpText(path)
-      if (!hwp.ok) return { note: hwp.error || 'HWP/HWPX 본문을 추출하지 못했습니다.' }
-      const clipped = clipAttachmentContent(hwp.text)
+    if (ext === '.hwp' || ext === '.hwpx' || ext === '.docx') {
+      const doc = ext === '.docx' ? await window.lt.fs.readDocxText(path) : await window.lt.fs.readHwpText(path)
+      if (!doc.ok) return { note: doc.error || '문서 본문을 추출하지 못했습니다.' }
+      const clipped = clipAttachmentContent(doc.text)
       return {
         content: clipped.content,
         truncated: clipped.truncated,
-        note: clipped.content ? undefined : 'HWP/HWPX에서 추출 가능한 텍스트를 찾지 못했습니다.'
+        note: clipped.content ? undefined : '문서에서 추출 가능한 텍스트를 찾지 못했습니다.'
       }
     }
     const read = await window.lt.fs.readText(path)
@@ -1123,6 +1130,54 @@ async function extractContextAttachmentContent(path: string): Promise<ExtractedA
     }
   } catch (e) {
     return { note: `본문 자동 추출 실패: ${e instanceof Error ? e.message : String(e)}` }
+  }
+}
+
+export async function buildPathAttachment(
+  path: string,
+  { profileId, ssh }: Pick<AgentPanelProps, 'profileId' | 'ssh'>,
+  source?: AgentAttachment['source']
+): Promise<AgentAttachment> {
+  const remote = parseRemoteUri(path)
+  const sameRemote = remote && ssh && profileId && remote.profileId === profileId
+  const readablePath = sameRemote ? remote.path : path
+  const stat = await window.lt.fs.stat(path).catch(() => null)
+  if (source && (!stat?.ok || stat.isDir)) throw new Error('인용할 문서 파일을 찾을 수 없습니다. 파일 경로와 연결 상태를 확인해 주세요.')
+  const access: AgentAttachment['access'] =
+    sameRemote || (!remote && !ssh) ? 'workspace-path' : 'context-only'
+  const isDir = stat?.ok && stat.isDir
+  const extracted =
+    stat?.ok && isDir
+      ? await extractFolderAttachmentContent(path)
+      : access === 'context-only' && stat?.ok
+        ? await extractContextAttachmentContent(path)
+        : undefined
+  const notes = [
+    access === 'context-only'
+      ? '이 첨부는 현재 질문과 함께 전달된 참고 파일입니다. 원격 작업공간 경로로 읽으려 하지 말고 첨부 본문을 기준으로 검토하세요.'
+      : undefined,
+    sameRemote ? `앱 원격 URI: ${path}` : undefined,
+    remote && !sameRemote
+      ? '주의: 이 파일은 Legal Terminal 원격 URI입니다. 같은 SSH 프로필의 Agent가 아니면 직접 읽지 못할 수 있습니다.'
+      : undefined,
+    !remote && ssh
+      ? '주의: 이 파일은 로컬 경로입니다. 현재 Agent가 원격에서 실행 중이면 원격 서버에 같은 파일이 있어야 직접 읽을 수 있습니다.'
+      : undefined,
+    isDir
+      ? '폴더 첨부는 상위 목록 요약만 전달합니다. 필요한 파일 본문은 개별 첨부하거나 명시적으로 읽으세요.'
+      : undefined,
+    extracted?.note
+  ].filter((note): note is string => Boolean(note))
+  return {
+    kind: isDir ? 'folder' : 'file',
+    label: fileNameFromPath(readablePath),
+    path: readablePath,
+    source,
+    origin: remote ? 'remote' : 'local',
+    access,
+    text: notes.length ? notes.join('\n') : undefined,
+    content: extracted?.content,
+    contentTruncated: extracted?.truncated
   }
 }
 
@@ -1838,18 +1893,13 @@ function reduceTimeline(items: TimelineItem[], event: AgentEvent, agentLabel: st
   }
   if (event.type === 'auth:started') {
     const id = `auth-${stringValue(event.sessionId) ?? Date.now()}`
-    return upsertItem(
-      items,
+    return [...items.filter(item => item.id !== id), {
       id,
-      () => ({
-        id,
-        kind: 'auth',
-        title: `${agentLabel} 로그인`,
-        text: `${agentLabel} 로그인 절차를 시작했습니다.`,
-        status: 'running'
-      }),
-      (item) => ({ ...item, status: 'running' })
-    )
+      kind: 'auth',
+      title: `${agentLabel} 로그인`,
+      text: `${agentLabel} 로그인 절차를 시작했습니다.\n`,
+      status: 'running'
+    }]
   }
   if (event.type === 'auth:output') {
     const id = `auth-${stringValue(event.sessionId) ?? Date.now()}`
@@ -1890,7 +1940,7 @@ function reduceTimeline(items: TimelineItem[], event: AgentEvent, agentLabel: st
         text: message,
         status: ok ? 'done' : 'error'
       }),
-      (item) => ({ ...item, text: `${item.text ?? ''}\n${message}`, status: ok ? 'done' : 'error' })
+      (item) => ({ ...item, urls: undefined, codes: undefined, text: `${item.text ?? ''}\n${message}`, status: ok ? 'done' : 'error' })
     )
   }
   return items
@@ -2250,6 +2300,7 @@ export default function AgentPanel({
   const [authStatus, setAuthStatus] = useState<AgentAuthStatus>(usesAgentAuth ? 'checking' : 'unavailable')
   const [authStatusMessage, setAuthStatusMessage] = useState('')
   const [authInput, setAuthInput] = useState('')
+  const [authOpenFailed, setAuthOpenFailed] = useState(false)
   const [modeMenuOpen, setModeMenuOpen] = useState(false)
   const [settingsLoaded, setSettingsLoaded] = useState(false)
   const [defaultModels, setDefaultModels] = useState<Partial<Record<AgentProvider, string>>>({})
@@ -2309,6 +2360,7 @@ export default function AgentPanel({
     provider,
     active: true,
     sending: false,
+    preparingAttachments: false,
     creation: null as Promise<{ ok: boolean; error?: string }> | null
   }), [id, provider])
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -2321,6 +2373,15 @@ export default function AgentPanel({
   const modeMenuRef = useRef<HTMLDivElement>(null)
   const modelLoadStartedRef = useRef(false)
   const openedAuthUrlsRef = useRef<Set<string>>(new Set())
+  const openAuthPage = useCallback(async (url: string): Promise<void> => {
+    const attempt = openedAuthUrlsRef.current
+    setAuthOpenFailed(false)
+    try {
+      await window.lt.app.openExternal(url)
+    } catch {
+      if (attempt === openedAuthUrlsRef.current) setAuthOpenFailed(true)
+    }
+  }, [])
   const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const loadedHistoryKeyRef = useRef<string | null>(null)
   const historyLoadRef = useRef<Promise<void>>()
@@ -2683,8 +2744,15 @@ export default function AgentPanel({
           rateLimits: hasRateLimits ? (rateLimits ?? []) : current.rateLimits
         }))
       }
-      if (event.type === 'auth:started') setAuthActive(true)
-      if (event.type === 'auth:done') setAuthActive(false)
+      if (event.type === 'auth:started' || event.type === 'auth:done') {
+        openedAuthUrlsRef.current = new Set()
+        setAuthOpenFailed(false)
+        setAuthActive(event.type === 'auth:started')
+        setAuthInput('')
+        if (event.type === 'auth:done' && !event.ok && event.exitCode != null) {
+          setError(`${agentLabel} 로그인을 완료하지 못했습니다. 대화의 로그인 내역을 확인하고 다시 시도해 주세요.`)
+        }
+      }
       if (event.type === 'auth:status') {
         const state = stringValue(event.state)
         if (
@@ -2698,11 +2766,12 @@ export default function AgentPanel({
           setAuthStatusMessage(stringValue(event.message) ?? '')
         }
       }
-      if (event.type === 'auth:output') {
+      if (event.type === 'auth:output' && event.browserOpenFailed) setAuthOpenFailed(true)
+      if (event.type === 'auth:output' && provider === 'codex') {
         for (const url of stringArray(event.urls)) {
           if (openedAuthUrlsRef.current.has(url)) continue
           openedAuthUrlsRef.current.add(url)
-          void window.lt.app.openExternal(url)
+          void openAuthPage(url)
         }
       }
       if (event.type === 'diff:applied') {
@@ -2754,7 +2823,7 @@ export default function AgentPanel({
       pendingEvents = []
       off()
     }
-  }, [agentLabel, cwd, id, profileId, ssh, workspaceContext?.todoManagement])
+  }, [agentLabel, cwd, id, openAuthPage, profileId, provider, ssh, workspaceContext?.todoManagement])
 
   useEffect(() => {
     if (!settingsLoaded) return
@@ -3065,11 +3134,10 @@ export default function AgentPanel({
             : needsLogin
               ? `${agentLabel} 로그인 필요`
               : ''
-  const canSubmit = useMemo(
-    () => hasPrompt && !sendBlockedReason,
-    [hasPrompt, sendBlockedReason]
-  )
   const queuesNewInput = isActiveAgentStatus(status)
+  const loginCommand = provider === 'claude' && input.trim().toLowerCase() === '/login'
+  const canStartLogin = sessionReady && !authActive && !authChecking && !authCliUnavailable && !queuesNewInput && !dictationBusy
+  const canSubmit = loginCommand ? canStartLogin && !attachments.length : hasPrompt && !sendBlockedReason
   const interruptible = queuesNewInput || authActive
 
   useEffect(() => {
@@ -3260,47 +3328,7 @@ export default function AgentPanel({
   }
 
   const attachmentForPath = useCallback(
-    async (path: string): Promise<AgentAttachment> => {
-      const remote = parseRemoteUri(path)
-      const sameRemote = remote && ssh && profileId && remote.profileId === profileId
-      const readablePath = sameRemote ? remote.path : path
-      const stat = await window.lt.fs.stat(path).catch(() => null)
-      const access: AgentAttachment['access'] =
-        sameRemote || (!remote && !ssh) ? 'workspace-path' : 'context-only'
-      const isDir = stat?.ok && stat.isDir
-      const extracted =
-        stat?.ok && isDir
-          ? await extractFolderAttachmentContent(path)
-          : access === 'context-only' && stat?.ok
-            ? await extractContextAttachmentContent(path)
-            : undefined
-      const notes = [
-        access === 'context-only'
-          ? '이 첨부는 현재 질문과 함께 전달된 참고 파일입니다. 원격 작업공간 경로로 읽으려 하지 말고 첨부 본문을 기준으로 검토하세요.'
-          : undefined,
-        sameRemote ? `앱 원격 URI: ${path}` : undefined,
-        remote && !sameRemote
-          ? '주의: 이 파일은 Legal Terminal 원격 URI입니다. 같은 SSH 프로필의 Agent가 아니면 직접 읽지 못할 수 있습니다.'
-          : undefined,
-        !remote && ssh
-          ? '주의: 이 파일은 로컬 경로입니다. 현재 Agent가 원격에서 실행 중이면 원격 서버에 같은 파일이 있어야 직접 읽을 수 있습니다.'
-          : undefined,
-        isDir
-          ? '폴더 첨부는 상위 목록 요약만 전달합니다. 필요한 파일 본문은 개별 첨부하거나 명시적으로 읽으세요.'
-          : undefined,
-        extracted?.note
-      ].filter((note): note is string => Boolean(note))
-      return {
-        kind: isDir ? 'folder' : 'file',
-        label: fileNameFromPath(readablePath),
-        path: readablePath,
-        origin: remote ? 'remote' : 'local',
-        access,
-        text: notes.length ? notes.join('\n') : undefined,
-        content: extracted?.content,
-        contentTruncated: extracted?.truncated
-      }
-    },
+    (path: string) => buildPathAttachment(path, { profileId, ssh }),
     [profileId, ssh]
   )
 
@@ -3383,7 +3411,8 @@ export default function AgentPanel({
     if (pending.length === 0) return
 
     for (const request of pending) handledAttachmentRequestIdsRef.current.add(request.id)
-    const nextAttachments = pending.flatMap((request) => request.attachment ? [request.attachment] : [])
+    const requested = pending.flatMap((request) => request.attachment ? [request.attachment] : [])
+    const nextAttachments = appendUniqueAttachments(attachments, requested).slice(attachments.length)
     if (nextAttachments.length) {
       setAttachments((current) => appendUniqueAttachments(current, nextAttachments))
     }
@@ -3408,12 +3437,13 @@ export default function AgentPanel({
       fileCount > 0 ? `첨부 ${fileCount}개` : undefined
     ].filter((part): part is string => Boolean(part))
     if (parts.length) showTransientFeedback(`${parts.join(', ')} 추가됨`)
+    else if (requested.length) showTransientFeedback('이미 첨부된 자료입니다.')
 
     if (pending.some((request) => request.focusPrompt)) {
       focusPrompt()
     }
     onAttachmentRequestsHandled?.(pending.map((request) => request.id))
-  }, [attachmentRequests, focusPrompt, onAttachmentRequestsHandled, resetPromptHistoryCursor, showTransientFeedback])
+  }, [attachmentRequests, attachments, focusPrompt, onAttachmentRequestsHandled, resetPromptHistoryCursor, showTransientFeedback])
 
   const removeAttachment = (index: number): void => {
     setAttachments((current) => current.filter((_, itemIndex) => itemIndex !== index))
@@ -3431,6 +3461,7 @@ export default function AgentPanel({
 
   const inlineState = {
     session: inlineSession, sendBlockedReason, mode, queuesNewInput, workspaceContext, compareMode,
+    input, attachments, quotedMessage,
     pendingHandoff, allSlashCommands, onPrepareAttachment, onHandoffConsumed, selectPermissionMode
   }
   const inlineStateRef = useRef(inlineState)
@@ -3552,6 +3583,18 @@ export default function AgentPanel({
     const rawText = input.trim()
     const sendAttachments = attachments
     const commandName = rawText ? slashCommandName(rawText) : undefined
+    if (provider === 'claude' && commandName === '/login') {
+      if (!loginCommand || sendAttachments.length) {
+        setError('로그인하려면 첨부나 추가 문구 없이 /login만 입력해 주세요.')
+        return
+      }
+      if (!canStartLogin) {
+        setError(sendBlockedReason || '에이전트가 대기 상태일 때 로그인을 시작할 수 있습니다.')
+        return
+      }
+      if (await startAuthLogin()) setInput(current => current === input ? '' : current)
+      return
+    }
     const slashArgument = rawText.match(/^\/[^\s]+(?:\s+([\s\S]*))?$/)?.[1]?.trim() ?? ''
     if (isAntigravity && commandName === '/mcp') {
       setError(`Antigravity 채팅에서 지원하지 않는 명령입니다: ${commandName}`)
@@ -3649,6 +3692,28 @@ export default function AgentPanel({
       return
     }
     if (pendingHistorySendRef.current) return
+    // 첨부 하나라도 준비에 실패하면 원본으로 대체하거나 입력창을 비우지 않는다.
+    let outgoingAttachments = sendAttachments
+    if (onPrepareAttachment && sendAttachments.length) {
+      if (inlineSession.preparingAttachments) return
+      inlineSession.preparingAttachments = true
+      try {
+        outgoingAttachments = await Promise.all(
+          sendAttachments.map(async attachment => (await onPrepareAttachment(attachment)) ?? attachment)
+        )
+      } catch (error) {
+        if (inlineSession.active) setError(error instanceof Error ? error.message : '첨부 파일을 준비하지 못해 전송을 중단했습니다.')
+        return
+      } finally {
+        inlineSession.preparingAttachments = false
+      }
+      const current = inlineStateRef.current
+      if (!inlineSession.active || current.session !== inlineSession) return
+      if (current.sendBlockedReason || current.input !== input || current.attachments !== attachments || current.quotedMessage !== quotedMessage) {
+        setError(current.sendBlockedReason || '첨부 준비 중 질문이나 첨부가 변경됐습니다. 내용을 확인한 뒤 다시 전송해 주세요.')
+        return
+      }
+    }
     scrollTimelineToBottom()
     const nextMode = expanded.mode ?? mode
     if (expanded.mode) selectPermissionMode(expanded.mode, false)
@@ -3672,12 +3737,6 @@ export default function AgentPanel({
       if (pendingHistorySendRef.current === historyLoad) pendingHistorySendRef.current = undefined
       if (historyLoadRef.current !== historyLoad) return
     }
-    // 미저장 문서 첨부 등을 전송 시점 내용으로 치환한다.
-    const outgoingAttachments = onPrepareAttachment
-      ? await Promise.all(
-          sendAttachments.map(async (attachment) => (await onPrepareAttachment(attachment).catch(() => null)) ?? attachment)
-        )
-      : sendAttachments
     let effectiveCompareMode = compareMode
     if (compareSendActive && onCompareSend && !commandName) {
       const targetProviders = selectedCompareProviders
@@ -4065,10 +4124,16 @@ export default function AgentPanel({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [armEscInterrupt, disarmEscInterrupt, interrupt, interruptible, visible])
 
-  const startAuthLogin = async (): Promise<void> => {
+  const startAuthLogin = async (): Promise<boolean> => {
     setError('')
-    const result = await window.lt.agent.authLogin(id)
-    if (!result.ok) setError(result.error ?? `${agentLabel} 로그인을 시작할 수 없습니다.`)
+    try {
+      const result = await window.lt.agent.authLogin(id)
+      if (result.ok) return true
+      setError(result.error ?? `${agentLabel} 로그인을 시작할 수 없습니다.`)
+    } catch {
+      setError(`${agentLabel} 로그인을 시작할 수 없습니다. 잠시 후 다시 시도해 주세요.`)
+    }
+    return false
   }
 
   const sendAuthInput = async (): Promise<void> => {
@@ -4158,11 +4223,12 @@ export default function AgentPanel({
     )
   }
 
-  const copyAuthCode = async (code: string): Promise<void> => {
+  const copyAuthCode = async (code: string, isUrl = false): Promise<void> => {
     try {
       await navigator.clipboard.writeText(code)
+      if (isUrl) showTransientFeedback('인증 주소를 복사했습니다. 브라우저 주소창에 붙여넣으세요.')
     } catch {
-      setError('인증 코드를 클립보드에 복사할 수 없습니다.')
+      setError(isUrl ? '인증 주소를 복사할 수 없습니다.' : '인증 코드를 클립보드에 복사할 수 없습니다.')
     }
   }
 
@@ -4368,11 +4434,8 @@ export default function AgentPanel({
         : authStatus === 'unavailable'
           ? `${agentLabel} CLI를 찾을 수 없습니다`
           : `${agentLabel} 로그인`)
-  const authButtonDisabled =
-    authActive ||
-    status === 'working' ||
-    authStatus === 'checking' ||
-    authStatus === 'unavailable'
+  const authButtonDisabled = !canStartLogin
+  const activeAuthUrl = authActive ? items.find(item => item.kind === 'auth' && item.status === 'running')?.urls?.at(-1) : undefined
   const visibleRateLimits = (usage.rateLimits?.length ? usage.rateLimits : usage.rateLimit ? [usage.rateLimit] : []).filter(
     showRateLimitInBar
   )
@@ -5059,7 +5122,7 @@ export default function AgentPanel({
               {item.kind === 'auth' && item.urls && item.urls.length > 0 && (
                 <div className="agent-card-actions">
                   {item.urls.map((url) => (
-                    <button key={url} onClick={() => void window.lt.app.openExternal(url)}>
+                    <button key={url} onClick={() => void openAuthPage(url)}>
                       인증 창 열기
                     </button>
                   ))}
@@ -5141,7 +5204,22 @@ export default function AgentPanel({
           )}
         </div>
       )}
-      {!authCliUnavailable && (needsAuth || needsLogin || authChecking) && authStatus !== 'authenticated' && (
+      {authActive && (provider === 'claude' || authOpenFailed) && (
+        <div className="agent-auth-banner" role="status">
+          <span>{authOpenFailed
+            ? '기본 브라우저를 열지 못했습니다. 인증 주소를 복사해 브라우저에서 열어 주세요.'
+            : activeAuthUrl
+              ? '브라우저에서 Claude 로그인을 완료해 주세요. 인증 코드가 나오면 아래에 입력하세요.'
+              : 'Claude 인증 창을 준비하고 있습니다.'}</span>
+          {activeAuthUrl && (
+            <div className="agent-card-actions">
+              <button onClick={() => void openAuthPage(activeAuthUrl)}>인증 창 다시 열기</button>
+              <button onClick={() => void copyAuthCode(activeAuthUrl, true)}>인증 주소 복사</button>
+            </div>
+          )}
+        </div>
+      )}
+      {!authActive && !authCliUnavailable && (needsAuth || needsLogin || authChecking) && authStatus !== 'authenticated' && (
         <div className="agent-auth-banner">
           <span>
             {authChecking ? `${agentLabel} 상태를 확인하고 있습니다.` : `${ssh ? '원격' : '이 PC의'} ${agentLabel} 로그인이 필요합니다.`}
@@ -5771,7 +5849,7 @@ export default function AgentPanel({
                 <IconFork size={13} /> {forking ? '여는 중…' : '같은 맥락으로 질문'}
               </button>
             )}
-            {queuesNewInput ? (
+            {queuesNewInput && !authActive ? (
               <>
                 <button
                   disabled={!canSubmit}

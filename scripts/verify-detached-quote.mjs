@@ -200,10 +200,17 @@ function runApp({ root, temp }) {
       const detached = windows[1]
       await wait('source document removed', () => evaluate(main, `![...document.querySelectorAll('.tab')].some(tab => tab.innerText.includes(${JSON.stringify(title)}))`))
       assert.ok((await evaluate(detached, 'location.hash')).includes('docOnly'))
+      await evaluate(detached, "document.querySelector('.tab-quote').click()")
+      await wait('whole-document attachment in the main window', () => evaluate(main,
+        `document.querySelector('.agent-attachments.pending .agent-attachment-chip')?.title.includes(${JSON.stringify(docPath)})`))
+      assert.equal(await evaluate(main, "document.querySelector('.agent-composer textarea').value"), draft)
+      assert.equal(sends().length, 0)
+      await evaluate(main, "document.querySelector('.agent-attachment-remove-button').click()")
+      console.log('PASS: detached whole-document citation adds a removable file to the existing draft')
       await clickQuote(detached)
       await verifyAttachmentAndSend(main, 'main-agent', 0, detached)
-      assert.equal(calls.filter(call => call.channel === 'claude:ask' && call.windowId === detached.id).length, 2,
-        'the quote and plain draft cross the real main-process IPC bridge')
+      assert.equal(calls.filter(call => call.channel === 'claude:ask' && call.windowId === detached.id).length, 3,
+        'the document, selection and plain draft each cross the real main-process IPC bridge once')
       console.log('PASS: detached document quote preserves source and draft, then sends only after Enter')
 
       await evaluate(main, `window.lt.app.newWindow(${JSON.stringify({ tabs: [agentTab('new-window-agent'), documentTab('new-window-document')] })})`)
@@ -217,6 +224,16 @@ function runApp({ root, temp }) {
       assert.equal(await evaluate(main, `document.querySelector('.agent-composer textarea').value`), '',
         'quoting in another full window leaves the main composer unchanged')
       console.log('PASS: new full window quotes locally and waits for Enter without changing the main conversation')
+
+      await evaluate(full, `window.lt.app.newWindow(${JSON.stringify({ docOnly: true, tabs: [{ kind: 'doc', path: docPath, title }] })})`)
+      await wait('second detached window', () => windows.length === 4)
+      await wait('second detached quote button', () => evaluate(windows[3], "!!document.querySelector('.tab-quote')"))
+      await evaluate(windows[3], "document.querySelector('.tab-quote').click()")
+      await wait('file attachment in originating window', () => evaluate(full,
+        `document.querySelector('.agent-attachments.pending .agent-attachment-chip')?.title.includes(${JSON.stringify(docPath)})`))
+      assert.equal(await evaluate(main, "document.querySelectorAll('.agent-attachments.pending .agent-attachment-chip').length"), 0)
+      assert.equal(sends().length, 2)
+      console.log('PASS: a document detached from a second workspace quotes into that workspace only')
 
       assert.deepEqual(errors, [], 'unexpected renderer errors')
       app.exit(0)

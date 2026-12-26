@@ -21,13 +21,21 @@ class MenuItem {
 }
 let focused = true
 const input = {
-  matches: selector => selector.startsWith('input,'),
+  matches: selector => selector.startsWith('input,') || selector.startsWith('.term-pane'),
+  value: '작업 초안',
+  select: () => { input.selected = true },
   focus: () => { document.activeElement = input },
   checkVisibility: () => true,
   closest: () => null
 }
 const hidden = { checkVisibility: () => false }
 const document = {
+  execCommand: command => {
+    assert.equal(command, 'delete')
+    assert.equal(document.activeElement, input)
+    assert.ok(input.selected)
+    input.value = ''
+  },
   activeElement: input, hasFocus: () => true, querySelector: () => null,
   querySelectorAll: () => [hidden, input]
 }
@@ -42,31 +50,58 @@ const electron = {
   MenuItem, BrowserWindow: { getFocusedWindow: () => win },
   Menu: { sendActionToFirstResponder: command => sent.push(command) }
 }
-const { macEditMenu, toggleMacDictation } = vm.runInNewContext(
-  src.slice(start, end + 2) + '\n;({ macEditMenu, toggleMacDictation })', { electron, console }
+const { macEditMenu, toggleMacDictation, clearMacAgentInput } = vm.runInNewContext(
+  src.slice(start, end + 2) + '\n;({ macEditMenu, toggleMacDictation, clearMacAgentInput })', { electron, console }
 )
 const items = macEditMenu().submenu.items
 assert.match(items[0].label, /받아쓰기|Dictation/)
-assert.equal(items[2].role, 'undo')
+assert.equal(items[0].accelerator, 'Command+Control+Shift+M')
+assert.equal(items[1].accelerator, 'Command+Control+Shift+K')
+assert.equal(items[3].role, 'undo')
 items[0].click()
 await new Promise(resolve => setImmediate(resolve))
 assert.deepEqual(sent, ['startDictation:'])
 document.activeElement = null
+items[0].click()
+await new Promise(resolve => setImmediate(resolve))
+assert.deepEqual(sent, ['startDictation:', 'stopDictation:'])
+assert.equal(input.value, '작업 초안')
 await toggleMacDictation(win)
 assert.equal(document.activeElement, input)
-assert.equal(sent.length, 2)
+assert.equal(sent.at(-1), 'startDictation:')
+items[1].click()
+await new Promise(resolve => setImmediate(resolve))
+assert.equal(input.value, '')
+assert.equal(document.activeElement, input)
+assert.deepEqual(sent, ['startDictation:', 'stopDictation:', 'startDictation:', 'stopDictation:'])
+// A second press before the focus check returns must cancel the pending start.
+await Promise.all([toggleMacDictation(win), toggleMacDictation(win)])
+assert.equal(sent.length, 4)
+input.value = '남겨둘 초안'
+input.selected = false
 document.activeElement = { matches: () => true } // protected field
 await toggleMacDictation(win)
+await clearMacAgentInput(win)
+document.activeElement = { matches: selector => selector.startsWith('input,') } // search
+await clearMacAgentInput(win)
+document.activeElement = { isContentEditable: true, matches: () => false }
+await clearMacAgentInput(win)
 document.activeElement = null
 document.querySelector = () => ({}) // modal
 await toggleMacDictation(win)
+await clearMacAgentInput(win)
 document.querySelector = () => null
 document.querySelectorAll = () => [input, { ...input }] // ambiguous split view
 await toggleMacDictation(win)
+await clearMacAgentInput(win)
 assert.equal(document.activeElement, null)
+assert.equal(input.value, '남겨둘 초안')
+assert.equal(input.selected, false)
 document.activeElement = input
 const pending = toggleMacDictation(win)
 focused = false
 await pending
-assert.equal(sent.length, 2)
-console.log('Mac dictation menu, focus, protected fields, dialogs, split view and window switching passed')
+await clearMacAgentInput(win)
+assert.equal(input.value, '남겨둘 초안')
+assert.equal(sent.length, 4)
+console.log('Mac start/stop, pending cancellation, clear, focus, protected fields, dialogs, split view and window switching passed')

@@ -53,6 +53,8 @@ function harness(path = '/records/test.pdf') {
   const modules = {
     react,
     'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' },
+    './DocDownloadButton': { default: 'download' },
+    '../icons/Icons': {},
     'pdfjs-dist/build/pdf.worker.min.mjs?worker&inline': {
       default: class {
         terminated = 0

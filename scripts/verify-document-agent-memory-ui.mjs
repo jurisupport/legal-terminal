@@ -21,7 +21,9 @@ async function electronCheck({ root, temp, output, channels }) {
   const assert = require('node:assert/strict')
   app.setPath('userData', path.join(temp, 'profile'))
   const calls = [], checks = []
+  let failDraftWrite = false
   const markdown = '# 선택 영역 회귀 검사\n\n' + Array.from({ length: 260 }, (_, i) => `제${i + 1}항 대금은 계약일로부터 30일 이내에 지급한다.\n\n`).join('')
+  const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
   const html = '<!doctype html><html><body><h1>HTML 계약서</h1>' + Array.from({ length: 160 }, (_, i) => `<p id="paragraph-${i}">제${i + 1}항 지연이자는 연 5퍼센트로 한다.</p>`).join('') + '</body></html>'
   const settings = { sshProfiles: [], draftsRoot: '/synthetic', notificationSound: 'none', agentDefaultProvider: 'claude' }
   for (const channel of channels) ipcMain.handle(channel, (event, ...args) => {
@@ -36,9 +38,15 @@ async function electronCheck({ root, temp, output, channels }) {
       const text = String(args[0]).endsWith('.html') ? html : markdown
       return { kind: 'text', ext: path.extname(String(args[0])), text, size: Buffer.byteLength(text), mtimeMs: 0 }
     }
-    if (channel === 'fs:readBytes') return Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')).buffer
+    if (channel === 'fs:readBytes') return Uint8Array.from(Buffer.from(image, 'base64')).buffer
+    if (channel === 'media:open') return { url: 'data:image/png;base64,' + image, token: 'fixture', size: 68 }
+    if (channel === 'fs:createFile') return failDraftWrite
+      ? { ok: false, error: '테스트 작업본 저장 실패' }
+      : { ok: true, path: args[0].dir + '/' + args[0].name }
     if (channel === 'fs:list') return ['이미지 A.png', '이미지 B.png'].map(name => ({ name, path: '/synthetic/' + name, isDir: false }))
-    if (channel === 'fs:stat') return { ok: true, isDir: !/\.(md|html)$/.test(String(args[0])), size: 100, mtimeMs: 0 }
+    if (channel === 'fs:stat') return { ok: true, isDir: !path.extname(String(args[0])), size: 100, mtimeMs: 0 }
+    if (channel === 'fs:readHwpMarkdown') return { ok: true, markdown }
+    if (channel === 'fs:readDocxText') return { ok: true, text: markdown }
     if (['fs:listPdfs', 'case:history', 'case:addHistory', 'sessions:list', 'sessions:byFolder', 'sessions:workLog'].includes(channel)) return []
     if (channel === 'sessions:byCase') return {}
     if (channel === 'sessions:transcript' || channel === 'sessions:current') return null
@@ -226,6 +234,10 @@ async function electronCheck({ root, temp, output, channels }) {
     await sendQuote('memory-agent-a', '문서 A.md', markdownScroll)
     checks.push('Native Markdown inline instruction keeps source scroll on open/send and focuses its input')
     checks.push('A inline instruction prioritizes remembered panel 1 even while an unlinked panel is active')
+    await clickNative("visible('.work-left .tab-quote')[0]")
+    await wait(`${activeAgent('문서 A 대화')} && visible('.agent-attachments.pending .agent-attachment-chip')[0]?.title.includes('/synthetic/문서 A.md')`, 'Cite into the remembered panel')
+    await run("visible('.agent-attachment-remove-button')[0].click()")
+    checks.push('Whole-document citations also prefer the remembered panel')
     await run("visible('.work-right .tab').find(el => el.querySelector('.tab-title')?.textContent === '연결 없는 대화').querySelector('.tab-close').click()")
     await clickTab('문서 B.md')
     await wait(activeAgent('문서 B 대화'), 'Returning to B restores panel 2')
@@ -315,8 +327,47 @@ async function electronCheck({ root, temp, output, channels }) {
     await wait(activeAgent('이미지 B 대화'), 'Next image restores its own panel')
     assert.equal(await run('return memory().checked'), true)
     checks.push('Previous/next images sharing one document tab keep independent panel associations by file')
+    const sendCount = calls.filter(call => call.channel === 'agent:send').length
+    const files = ['이미지 B.png', '신청서.hwp', '신청서.hwpx', '준비서면.docx', '계약서.html', '목록.csv', '메모.txt', '자료.dat', '요약.md']
+    for (const [i, title] of files.entries()) {
+      const file = '/synthetic/' + title
+      if (i) w.webContents.send('tabs:receive', { kind: 'doc', path: file, title, side: 'left' })
+      await wait(`visible('.work-left .tab.active .tab-title')[0]?.textContent === ${JSON.stringify(title)}`, title)
+      await clickNative("visible('.work-left .tab-quote')[0]")
+      await wait(`visible('.agent-attachments.pending .agent-attachment-chip').some(el => el.title.includes(${JSON.stringify(file)}))`, 'Cite ' + title)
+      assert.equal(await run("return visible('.agent-composer textarea')[0].value"), '보존할 작성 중 초안')
+    }
+    assert.equal(calls.filter(call => call.channel === 'agent:send').length, sendCount)
+    await screenshot('whole-document-quotes')
+    await run("visible('.agent-composer textarea')[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))")
+    for (let i = 0; i < 100 && calls.filter(call => call.channel === 'agent:send').length === sendCount; i++) await pause()
+    const sent = calls.filter(call => call.channel === 'agent:send')[sendCount]?.args[0]
+    assert.equal(sent?.sessionId, 'memory-agent-image-b')
+    assert.deepEqual(sent.input.attachments.map(a => [a.kind, a.path, a.source?.path]), files.map(name => ['file', '/synthetic/' + name, '/synthetic/' + name]))
+    checks.push('Image, HWP/HWPX, DOCX, HTML, CSV, text, generic file and Markdown citations preserve the draft until explicit send')
+    await sendAgent('memory-agent-editor', '편집본 대화')
+    await run("visible('.work-left .tab-quote')[0].click()")
+    await wait("visible('.agent-attachments.pending .agent-attachment-chip')[0]?.title.includes('/synthetic/요약.md')", 'File staged before editing')
+    await run("visible('.cm-content')[0].focus()")
+    await w.webContents.insertText('추가한 최신 문구')
+    await wait("visible('.work-left .tab.active.dirty').length === 1", 'Live edit after citation')
+    failDraftWrite = true
+    await run("visible('.agent-composer textarea')[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))")
+    await wait("visible('.agent-error').some(el => el.textContent.includes('최신 작업본을 만들지 못해'))", 'Draft write failure blocks send')
+    assert.equal(calls.filter(call => call.channel === 'agent:send').length, sendCount + 1)
+    assert.equal(await run("return visible('.agent-composer textarea')[0].value"), '보존할 작성 중 초안')
+    assert.equal(await run("return visible('.agent-attachments.pending .agent-attachment-chip')[0].title.includes('/synthetic/요약.md')"), true)
+    checks.push('Failed draft creation keeps the question and citation without sending the saved original')
+    failDraftWrite = false
+    await run("visible('.agent-composer textarea')[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))")
+    for (let i = 0; i < 100 && calls.filter(call => call.channel === 'agent:send').length === sendCount + 1; i++) await pause()
+    const latest = calls.filter(call => call.channel === 'agent:send')[sendCount + 1]?.args[0].input.attachments[0]
+    assert.equal(latest?.source.path, '/synthetic/요약.md')
+    assert.equal(latest?.path, '/synthetic/요약.claude-draft.md')
+    assert.ok(calls.some(call => call.channel === 'fs:createFile' && call.args[0].content.includes('추가한 최신 문구')))
+    checks.push('Edits made after citation reach the working copy at send time')
     assert.deepEqual(consoleErrors, [], 'Unexpected renderer errors')
-    const result = { checks, viewport: await run('return { width: innerWidth, height: innerHeight }'), markdownScroll: markdownScroll.top, htmlScroll: htmlBefore.top, consoleErrors, screenshots: ['markdown-quote-memory.png', 'html-quote-memory.png'].map(name => path.join(output, name)) }
+    const result = { checks, viewport: await run('return { width: innerWidth, height: innerHeight }'), markdownScroll: markdownScroll.top, htmlScroll: htmlBefore.top, consoleErrors, screenshots: ['markdown-quote-memory.png', 'html-quote-memory.png', 'whole-document-quotes.png'].map(name => path.join(output, name)) }
     fs.writeFileSync(path.join(output, 'result.json'), JSON.stringify(result, null, 2))
     console.log('DOCUMENT_AGENT_MEMORY_RESULT ' + JSON.stringify(result))
     app.exit(0)

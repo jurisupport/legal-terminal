@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
+import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
@@ -100,6 +101,8 @@ for line in sys.stdin:
     else:
         method = message.get('method')
         if method == 'initialize': emit({'id':message['id'],'result':{}})
+        elif method == 'model/list': emit({'id':message['id'],'result':{'data':[{'id':'test-model'}]}})
+        elif method == 'config/read': emit({'id':message['id'],'result':{'config':{'model':'test-model'}}})
         elif method in ('thread/start','thread/resume'): emit({'id':message['id'],'result':{'thread':{'id':native}}})
         elif method == 'turn/start':
             emit({'id':message['id'],'result':{'turn':{'id':'turn-1'}}})
@@ -154,13 +157,13 @@ flushWorkSummary = () => {};
 export const recoveryCheck = { sessions, responseTimer, currentSessionStatus };
 `, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
 const services = []
-function freshApp(usageHydration) {
+function freshApp(usageHydration, overrides = {}) {
   const module = { exports: {} }
   runInNewContext(compiled, {
     exports: module.exports, process, Buffer, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     require: (name) => {
       if (name === './remoteAgentTransport') return { RemoteAgentTransport: TestTransport,
-        probeRemoteAgentRun: (opts) => probeRemoteAgentRun({ ...opts, ...options(opts.identity) }) }
+        probeRemoteAgentRun: overrides.probe ?? ((opts) => probeRemoteAgentRun({ ...opts, ...options(opts.identity) })) }
       if (name === './antigravity') return agy.exports
       if (name === './agentExecutionLock') return execution
       if (name === './agentProgress') return progress
@@ -176,7 +179,7 @@ function freshApp(usageHydration) {
       if (name === './claudeTranscriptMove') return { moveClaudeTranscript: async () => ({ ok: true, moved: false }) }
       if (name === '@anthropic-ai/claude-agent-sdk') return { query: () => { throw new Error('Unexpected real model query') } }
       if (name === 'child_process') return {
-        spawn: () => { throw new Error('Unexpected unmanaged subprocess') },
+        spawn: overrides.spawn ?? (() => { throw new Error('Unexpected unmanaged subprocess') }),
         execFile(bin, args, _options, done) {
           assert.match(bin, /ssh(?:\.exe)?$/i)
           assert.ok(args.at(-1).includes('/usage'), 'only the remote quota query can run outside the transport')
@@ -214,7 +217,46 @@ const approve = (api, id, requestId) => assert.equal(api.approveAgentPermission(
 const trace = async (id) => (await readFile(join(root, `${id}.jsonl`), 'utf8')).trim().split('\n').map(JSON.parse)
 const probe = (identity) => probeRemoteAgentRun(options(identity))
 
-try {
+async function verifyRecovery() {
+  const modelTab = { id: 'codex-model-retry', provider: 'codex', source: 'ssh', cwd: root, ssh: { host: 'fake.invalid' } }
+  const spawnModels = (_bin, args) => {
+    assert.match(args.at(-1), /app-server/)
+    return spawn('python3', ['-u', fakeProvider, 'codex', modelTab.id, root])
+  }
+  let probes = 0
+  const modelApp = freshApp(undefined, {
+    probe: async () => {
+      if (++probes === 1) throw new Error('offline')
+      return null
+    },
+    spawn: spawnModels
+  })
+  assert.ok(modelApp.createAgentSession(modelTab, modelApp.viewer).ok)
+  const modelSession = modelApp.recoveryCheck.sessions.get(modelTab.id)
+  const prefetch = modelApp.listAgentModels(modelTab.id)
+  const picker = modelApp.listAgentModels(modelTab.id)
+  await until(() => !!modelSession.remoteRestoreTimer, 'Codex: waiting for remote retry')
+  assert.equal(modelSession.codexProcess, undefined)
+  await until(() => probes === 2, 'Codex: automatic retry after disconnect')
+  const [auto, manual] = await Promise.all([prefetch, picker])
+  assert.equal(auto.models?.[0]?.model, 'test-model', JSON.stringify(auto))
+  assert.deepEqual(auto, manual)
+  assert.equal(modelApp.events.filter(event => event.processId === 'remote-connection').at(-1)?.status, 'completed')
+  assert.equal((await trace(modelTab.id)).filter(row => row.input?.method === 'model/list').length, 1)
+  modelApp.reconnectAgentSessions()
+  assert.equal(probes, 2, 'wake after successful retry must not start a third inspection')
+  modelApp.disposeAgentSessions()
+
+  const closing = freshApp(undefined, { probe: () => new Promise(() => {}) })
+  assert.ok(closing.createAgentSession(modelTab, closing.viewer).ok)
+  const cancelled = closing.listAgentModels(modelTab.id)
+  closing.closeAgentSession(modelTab.id)
+  assert.ok(closing.createAgentSession(modelTab, closing.viewer).ok)
+  assert.match((await cancelled).error, /닫혔습니다/, 'a recycled tab ID cannot resume an old lookup')
+  closing.disposeAgentSessions()
+  console.log('Codex: startup model lookup survives a retry, shares one request and cancels on close')
+  if (process.argv.includes('--models-only')) return
+
   for (const provider of ['claude', 'codex']) {
     const identity = { id: `${provider}-recovery`, provider }
     identities.push(identity)
@@ -259,9 +301,11 @@ try {
     assert.equal(third.events.some((event) => event.type === 'error'), false)
     third.disposeAgentSessions()
 
-    const fourth = freshApp()
+    const fourth = freshApp(undefined, provider === 'codex' ? { spawn: spawnModels } : {})
     const replay = await create(fourth, identity.id, provider)
+    const replayModels = provider === 'codex' ? fourth.listAgentModels(identity.id) : undefined
     await until(() => !replay.running, `${provider}: completed-run replay ends`)
+    if (replayModels) assert.equal((await replayModels).models?.[0]?.model, 'test-model', 'load models after replay releases Codex')
     assert.equal(fourth.events.find((event) => event.type === 'message:user').messageId, userId)
     assert.deepEqual(fourth.events.filter((event) => event.type === 'message:assistant_start').map((event) => event.messageId), assistantIds)
     assert.deepEqual(permissions(fourth), [])
@@ -441,6 +485,10 @@ try {
   local.closeAgentSession(localSession.id)
   assert.equal(abort.signal.aborted, true, 'closing a local session still aborts its local turn')
   console.log('local baseline: close still aborts; approval timeout remains enabled')
+}
+
+try {
+  await verifyRecovery()
 } finally {
   for (const api of services) api.disposeAgentSessions()
   for (const client of clients) client.detach()

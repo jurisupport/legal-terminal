@@ -14,6 +14,7 @@ import { registerClaudeRemoteControlIpc, disposeClaudeRemoteControls } from './c
 import type { RemotionPreviewOptions } from '../shared/remotionPreview'
 import type { SendClaudeOptions } from '../shared/claudeAsk'
 import { GENERAL_CHAT_FOLDER } from '../shared/generalChat'
+import { nameForFileType } from '../shared/fileType'
 import { MEDIA_SCHEME, copyCachedMedia, registerMediaIpc, registerMediaProtocol } from './media'
 import { normalizeMediaSelection, type MediaAskRequest } from '../shared/media'
 import { app, protocol, BrowserWindow, shell, ipcMain, dialog, screen, session, Menu, MenuItem, clipboard, Notification, powerMonitor, net, type WebContents } from 'electron'
@@ -158,6 +159,7 @@ const dockBounceByWindow = new Map<number, number>()
 const nativeNotifications = new Map<string, Notification>()
 const forceClosingWindowIds = new Set<number>()
 const workspaceWindows = new Set<BrowserWindow>()
+const detachedWindows = new WeakMap<BrowserWindow, { kind: 'doc' | 'terminal'; originId?: number }>()
 let quitRequested = false
 const GITHUB_PROJECT_URL = 'https://github.com/jurisupport/legal-terminal'
 const DEFAULT_WINDOW_TITLE = 'legal-terminal'
@@ -253,42 +255,98 @@ function recoverWindowInput(win: BrowserWindow | null): void {
 function macEditMenu(): MenuItem {
   const edit = new MenuItem({ role: 'editMenu' })
   edit.submenu!.insert(0, new MenuItem({
-    label: 'Mac 받아쓰기',
+    label: 'Mac 받아쓰기 시작/종료',
     accelerator: 'Command+Control+Shift+M',
     click: () => {
       const win = BrowserWindow.getFocusedWindow()
       if (win) void toggleMacDictation(win)
     }
   }))
-  edit.submenu!.insert(1, new MenuItem({ type: 'separator' }))
+  edit.submenu!.insert(1, new MenuItem({
+    label: '에이전트 입력 내용 전체 지우기',
+    accelerator: 'Command+Control+Shift+K',
+    click: () => {
+      const win = BrowserWindow.getFocusedWindow()
+      if (win) void clearMacAgentInput(win)
+    }
+  }))
+  edit.submenu!.insert(2, new MenuItem({ type: 'separator' }))
   return edit
 }
 
-async function toggleMacDictation(win: BrowserWindow): Promise<void> {
-  const contents = win.webContents
-  const canDictate = () => !win.isDestroyed() && win.isFocused() && win.isEnabled() &&
-    !contents.isDestroyed() && !contents.isDevToolsFocused()
-  if (!canDictate()) return
+// AppKit exposes separate start/stop actions. Keep the request (including a
+// pending focus check) scoped to this window. Never use Escape to stop an agent.
+const macDictationRequests = new WeakMap<BrowserWindow, { started: boolean }>()
+
+function stopMacDictation(win: BrowserWindow): boolean {
+  const request = macDictationRequests.get(win)
+  if (!request) return false
+  macDictationRequests.delete(win)
+  if (request.started && win.isFocused()) Menu.sendActionToFirstResponder('stopDictation:')
+  return true
+}
+
+function canEditMacInput(win: BrowserWindow): boolean {
+  return !win.isDestroyed() && win.isFocused() && win.isEnabled() &&
+    !win.webContents.isDestroyed() && !win.webContents.isDevToolsFocused()
+}
+
+async function prepareMacInput(win: BrowserWindow, clear: boolean): Promise<boolean> {
+  return win.webContents.executeJavaScript(`(() => {
+    const clear = ${clear}
+    const active = document.activeElement
+    if (!document.hasFocus()) return false
+    if (active?.matches('input, textarea') || active?.isContentEditable) {
+      if (active.matches(':disabled, [readonly], input[type="password"]')) return false
+      if (!clear) return true
+      if (!active.matches('.term-pane .agent-composer > textarea')) return false
+    }
+    if (document.querySelector('dialog[open], [aria-modal="true"], [role="dialog"]')) return false
+    const prompts = [...document.querySelectorAll('.term-pane .agent-composer > textarea')]
+      .filter(el => el.checkVisibility({ visibilityProperty: true }) && !el.disabled && !el.readOnly)
+    const prompt = prompts.find(el => el.closest('.term-pane')?.contains(active)) ??
+      (prompts.length === 1 ? prompts[0] : null)
+    if (!prompt) return false
+    prompt.focus({ preventScroll: true })
+    if (document.activeElement !== prompt || !document.hasFocus()) return false
+    if (!clear || !prompt.value) return true
+    // Keep Undo and React's onChange in sync. Never issue a global Select All.
+    prompt.select()
+    if (document.activeElement !== prompt || !document.hasFocus()) return false
+    document.execCommand('delete')
+    if (prompt.value && document.activeElement === prompt && document.hasFocus()) {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(prompt, '')
+      prompt.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    return !prompt.value
+  })()`)
+}
+
+async function clearMacAgentInput(win: BrowserWindow): Promise<void> {
+  if (!canEditMacInput(win)) return
   try {
-    const ready = await contents.executeJavaScript(`(() => {
-      const active = document.activeElement
-      if (!document.hasFocus()) return false
-      if (active?.matches('input, textarea')) {
-        return !active.matches(':disabled, [readonly], input[type="password"]')
-      }
-      if (active?.isContentEditable) return true
-      if (document.querySelector('dialog[open], [aria-modal="true"], [role="dialog"]')) return false
-      const prompts = [...document.querySelectorAll('.term-pane .agent-composer > textarea')]
-        .filter(el => el.checkVisibility({ visibilityProperty: true }) && !el.disabled && !el.readOnly)
-      const prompt = prompts.find(el => el.closest('.term-pane')?.contains(active)) ??
-        (prompts.length === 1 ? prompts[0] : null)
-      if (!prompt) return false
-      prompt.focus({ preventScroll: true })
-      return document.activeElement === prompt
-    })()`)
-    if (ready && canDictate() && contents.isFocused()) Menu.sendActionToFirstResponder('startDictation:')
+    stopMacDictation(win)
+    await prepareMacInput(win, true)
+  } catch (error) {
+    console.warn('에이전트 입력 내용 삭제 실패', error)
+  }
+}
+
+async function toggleMacDictation(win: BrowserWindow): Promise<void> {
+  if (!canEditMacInput(win) || stopMacDictation(win)) return
+  const request = { started: false }
+  macDictationRequests.set(win, request)
+  try {
+    const ready = await prepareMacInput(win, false)
+    if (macDictationRequests.get(win) !== request) return
+    if (ready && canEditMacInput(win) && win.webContents.isFocused()) {
+      Menu.sendActionToFirstResponder('startDictation:')
+      request.started = true
+    }
   } catch (error) {
     console.warn('Mac 받아쓰기 입력창 확인 실패', error)
+  } finally {
+    if (!request.started && macDictationRequests.get(win) === request) macDictationRequests.delete(win)
   }
 }
 
@@ -306,7 +364,7 @@ function requestWindowAttention(win: BrowserWindow, reason?: 'done' | 'question'
   win.flashFrame(true)
 }
 
-function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boolean; boardHtml?: boolean }): BrowserWindow {
+function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boolean; boardHtml?: boolean; originId?: number }): BrowserWindow {
   const docOnly = !!opts?.docOnly
   const termOnly = !!opts?.termOnly
   const detached = docOnly || termOnly
@@ -343,6 +401,11 @@ function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boo
   if (setMain) mainWindow = win
   quitRequested = false
   workspaceWindows.add(win)
+  if (detached) {
+    const source = opts?.originId ? BrowserWindow.fromId(opts.originId) : null
+    const originId = (source && detachedWindows.get(source)?.originId) ?? opts?.originId
+    detachedWindows.set(win, { kind: docOnly ? 'doc' : 'terminal', originId })
+  }
   const observerId = win.webContents.id
   win.webContents.once('destroyed', () => releaseWorkspaceAgentTabs(observerId))
 
@@ -360,6 +423,8 @@ function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boo
     stopWindowAttention(win)
     focusWindowInput(win)
   })
+  win.on('blur', () => macDictationRequests.delete(win))
+  win.webContents.on('did-navigate', () => macDictationRequests.delete(win))
   win.webContents.on('before-mouse-event', (_event, input) => {
     // 이미 활성인 창에서도 클릭 전에 입력 위젯을 연결한다.
     // blur는 하지 않아 한글 조합, 선택 영역, 드래그를 유지한다.
@@ -401,6 +466,7 @@ function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boo
 
   win.webContents.on('before-input-event', (event, input) => {
     const key = input.key.toLowerCase()
+    if (input.type === 'keyDown' && (key === 'escape' || key === 'enter')) stopMacDictation(win)
     const isW = key === 'w' || input.code === 'KeyW'
     const closeTab =
       input.type === 'keyDown' &&
@@ -548,6 +614,7 @@ let pendingTabDrag: {
   payload: TabPayload
   sourceWindowId: number | null
   completed?: TabMoveResult
+  ending?: boolean
 } | null = null
 // 새 창은 렌더러가 준비되기 전이라 페이로드를 큐잉했다가 'tabs:ready' 때 전달.
 const pendingReceive = new Map<number, TabPayload[]>()
@@ -560,10 +627,15 @@ const recordTabTransfer = (payload: TabPayload, target: BrowserWindow): void => 
 }
 
 // 새 창 (새 작업환경)
-ipcMain.handle('window:new', (_e, opts?: NewWindowOptions) => {
+ipcMain.handle('window:new', (e, opts?: NewWindowOptions) => {
   const tabs = Array.isArray(opts?.tabs) ? opts.tabs.filter(Boolean) : []
   const docOnly = opts?.docOnly === true && tabs.length === 1 && tabs[0].kind === 'doc' && !!tabs[0].path
-  const win = createWindow(false, { docOnly, boardHtml: docOnly && /\.html?$/i.test(tabs[0].path!), termOnly: !docOnly && opts?.termOnly === true })
+  const win = createWindow(false, {
+    originId: BrowserWindow.fromWebContents(e.sender)?.id,
+    docOnly,
+    boardHtml: docOnly && /\.html?$/i.test(nameForFileType(tabs[0].path!)),
+    termOnly: !docOnly && opts?.termOnly === true
+  })
   tabs.forEach((tab) => recordTabTransfer(tab, win))
   if (tabs.length) pendingReceive.set(win.webContents.id, tabs)
 })
@@ -693,12 +765,17 @@ ipcMain.handle('app:setWindowTitle', (e, title: string) => {
   win.setTitle(nextTitle)
 })
 
-// 문서 전용(찢어낸) 창 등에서 'Claude에 물어보기' → 메인 창의 활성 터미널로 전달
-ipcMain.handle('claude:ask', (_e, payload: string, opts?: SendClaudeOptions) => {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('claude:incoming', payload, opts)
-    mainWindow.focus()
+// 문서 인용은 분리한 작업 창의 대화에 추가한다.
+ipcMain.handle('claude:ask', (event, payload: string, opts?: SendClaudeOptions) => {
+  const source = BrowserWindow.fromWebContents(event.sender)
+  const originId = source && detachedWindows.get(source)?.originId
+  const target = opts?.documentQuote && originId ? BrowserWindow.fromId(originId) : mainWindow
+  if (!target || target.isDestroyed() || target === source) {
+    if (opts?.documentQuote) throw new Error('인용할 원래 작업 창을 찾지 못했습니다.')
+    return
   }
+  target.webContents.send('claude:incoming', payload, opts)
+  target.focus()
 })
 
 // ── 탭 드래그(창 간 이동/찢기) 조율 ──
@@ -707,23 +784,40 @@ ipcMain.handle('tabs:beginDrag', (e, payload: TabPayload) => {
   pendingTabDrag = { payload, sourceWindowId: BrowserWindow.fromWebContents(e.sender)?.id ?? null }
 })
 
+function deliverTab(target: BrowserWindow, payload: TabPayload): TabMoveResult {
+  const detached = detachedWindows.get(target)
+  if (target.isDestroyed() || target.webContents.isDestroyed() || target.webContents.isLoadingMainFrame() ||
+      target.webContents.isCrashed() || (detached && detached.kind !== payload.kind)) return { action: 'none' }
+  recordTabTransfer(payload, target)
+  target.webContents.send('tabs:receive', payload)
+  if (target.isMinimized()) target.restore()
+  target.focus()
+  return { action: 'moved', removeSource: true }
+}
+
+ipcMain.handle('tabs:returnToWindow', (e, payload: TabPayload): TabMoveResult => {
+  const source = BrowserWindow.fromWebContents(e.sender)
+  const detached = source && detachedWindows.get(source)
+  if (!detached?.originId || detached.kind !== payload.kind) return { action: 'none' }
+  const target = BrowserWindow.fromId(detached.originId)
+  if (!target || !workspaceWindows.has(target) || target === source) return { action: 'none' }
+  return deliverTab(target, payload)
+})
+
+function dropAtWindow(drag: NonNullable<typeof pendingTabDrag>, win: BrowserWindow, target: TabDropTarget): TabMoveResult {
+  const payload = withPayloadSide(drag.payload, target.side)
+  if (win.id !== drag.sourceWindowId) return deliverTab(win, payload)
+  if (!target.side || target.side === payloadSide(drag.payload)) return { action: 'none' }
+  win.webContents.send('tabs:receive', payload)
+  return { action: 'moved', removeSource: false }
+}
+
 ipcMain.handle('tabs:dropOnTabBar', (e, target: TabDropTarget): TabMoveResult => {
   const drag = pendingTabDrag
-  if (!drag) return { action: 'none' }
-  const targetWindow = BrowserWindow.fromWebContents(e.sender)
-  if (!targetWindow) return { action: 'none' }
-  const payload = withPayloadSide(drag.payload, target.side)
-  if (targetWindow.id === drag.sourceWindowId) {
-    if (!target.side || target.side === payloadSide(drag.payload)) return { action: 'none' }
-    targetWindow.webContents.send('tabs:receive', payload)
-    drag.completed = { action: 'moved', removeSource: false }
-    return drag.completed
-  }
-  recordTabTransfer(payload, targetWindow)
-  targetWindow.webContents.send('tabs:receive', payload)
-  targetWindow.focus()
-  drag.completed = { action: 'moved', removeSource: true }
-  return drag.completed
+  const win = BrowserWindow.fromWebContents(e.sender)
+  if (!drag || !win) return { action: 'none' }
+  // 같은 탭바에서 재정렬했을 때도 좌표로 다시 판단하지 않는다.
+  return drag.completed ??= dropAtWindow(drag, win, target)
 })
 
 // 렌더러 마운트 완료 신호 → 큐에 쌓인 탭 전달
@@ -737,31 +831,25 @@ ipcMain.handle('tabs:ready', (e) => {
   }
 })
 
-// 화면좌표 pt가 해당 창의 지정 탭바 위인지 렌더러에 물어 판정.
-// (window.screenX/Y + getBoundingClientRect = 스크린 좌표, zoom=1에서 DIP와 일치)
+// OS가 창 간 drop 이벤트를 전달하지 않은 경우에도 제목 표시줄과 화면 확대율을 반영한다.
 async function tabDropTarget(
   win: BrowserWindow,
   pt: { x: number; y: number },
-  selector: string
+  allowPane: boolean
 ): Promise<TabDropTarget | null> {
-  const safeSelector = JSON.stringify(selector)
   try {
+    const bounds = win.getContentBounds()
+    if (pt.x < bounds.x || pt.x >= bounds.x + bounds.width ||
+        pt.y < bounds.y || pt.y >= bounds.y + bounds.height) return null
+    const zoom = win.webContents.getZoomFactor()
+    const x = (pt.x - bounds.x) / zoom
+    const y = (pt.y - bounds.y) / zoom
     return await win.webContents.executeJavaScript(
       `(() => {
-        for (const el of document.querySelectorAll(${safeSelector})) {
-          const r = el.getBoundingClientRect();
-          const x = window.screenX + r.left, y = window.screenY + r.top;
-          if (${pt.x} < x || ${pt.x} > x + r.width || ${pt.y} < y || ${pt.y} > y + r.height) continue;
-          const pane = el.closest('.work-pane, .term-col, .body-col');
-          const side =
-            el.getAttribute('data-drop-side') ||
-            (pane?.classList.contains('work-left') ? 'left' : undefined) ||
-            (pane?.classList.contains('work-right') ? 'right' : undefined) ||
-            (pane?.classList.contains('term-col') ? 'right' : undefined) ||
-            (pane?.classList.contains('body-col') ? 'left' : undefined);
-          return { side };
-        }
-        return null;
+        const el = document.elementFromPoint(${x}, ${y});
+        const bar = el?.closest('.tabs[data-drop-side]') ||
+          (${allowPane} && el?.closest('.work-pane')?.querySelector(':scope > .tabs[data-drop-side]'));
+        return bar ? { side: bar.dataset.dropSide } : null;
       })()`
     )
   } catch {
@@ -792,40 +880,53 @@ const withPayloadSide = (payload: TabPayload, side?: 'left' | 'right'): TabPaylo
   return { ...payload, side }
 }
 
-ipcMain.handle('tabs:endDrag', async (): Promise<TabMoveResult> => {
+ipcMain.handle('tabs:endDrag', async (e, onlyTab = false): Promise<TabMoveResult> => {
   const drag = pendingTabDrag
-  pendingTabDrag = null
-  if (!drag) return { action: 'none' }
-  if (drag.completed) return drag.completed
-  const pt = screen.getCursorScreenPoint()
-  const wins = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed())
-  const kind = drag.payload.kind ?? 'doc'
-  const targetSelector = '.work-pane > .tabs, .term-col > .tabs, .body-col > .tabs'
-  // 1) 어떤 창의 같은 종류 탭바 위에서 놓였는가?
-  for (const w of wins) {
-    const target = await tabDropTarget(w, pt, targetSelector)
-    if (target) {
-      const payload = withPayloadSide(drag.payload, target.side)
-      if (w.id === drag.sourceWindowId) {
-        // 같은 창의 같은 쪽 탭바 = 재정렬(렌더러 onDrop이 처리), 찢기 아님.
-        if (!target.side || target.side === payloadSide(drag.payload)) return { action: 'none' }
-        // 같은 창의 반대쪽 탭바 = 기존 탭의 side만 갱신.
-        w.webContents.send('tabs:receive', payload)
-        return { action: 'moved', removeSource: false }
-      }
-      // 다른 창 탭바 = 그 창으로 이동(merge)
-      recordTabTransfer(payload, w)
-      w.webContents.send('tabs:receive', payload)
-      w.focus()
-      return { action: 'moved', removeSource: true }
-    }
+  const source = BrowserWindow.fromWebContents(e.sender)
+  if (!drag || drag.ending || !source || source.id !== drag.sourceWindowId) return { action: 'none' }
+  drag.ending = true
+  try {
+    if (drag.completed) return drag.completed
+    return await finishTabDrag(drag, source, onlyTab)
+  } finally {
+    if (pendingTabDrag === drag) pendingTabDrag = null
   }
-  // 2) 탭바 밖(본문/창 밖 등)에서 놓임 → 새 전용 창으로 찢기
-  const win = createWindow(false, kind === 'terminal' ? { termOnly: true } : { docOnly: true })
+})
+
+async function finishTabDrag(
+  drag: NonNullable<typeof pendingTabDrag>, source: BrowserWindow, onlyTab: boolean
+): Promise<TabMoveResult> {
+  // 좌표는 놓는 즉시 고정하고, 다른 렌더러의 drop이 늦게 도착해도 우선한다.
+  const pt = screen.getCursorScreenPoint()
+  const detached = detachedWindows.get(source)
+  await new Promise((resolve) => setTimeout(resolve, detached ? 100 : 20))
+  if (drag.completed) return drag.completed
+  if (pendingTabDrag !== drag || source.isDestroyed()) return { action: 'none' }
+  const containsCursor = (win: BrowserWindow): boolean => {
+    const { x, y, width, height } = win.getBounds()
+    return pt.x >= x && pt.x < x + width && pt.y >= y && pt.y < y + height
+  }
+  const wins = containsCursor(source) ? [source] : BrowserWindow.getAllWindows()
+  for (const win of wins) {
+    if (!workspaceWindows.has(win) || win.isDestroyed() || win.isMinimized() || !win.isVisible() || !containsCursor(win)) continue
+    const target = await tabDropTarget(win, pt, win !== source)
+    if (drag.completed) return drag.completed
+    if (pendingTabDrag !== drag || source.isDestroyed() || win.isDestroyed()) return { action: 'none' }
+    if (target) return dropAtWindow(drag, win, target)
+    // 원래 창의 제목 표시줄·탭 경계 등은 기존 좌우 위치로 복귀한다.
+    if (win.id === detached?.originId) return deliverTab(win, drag.payload)
+  }
+  // 이미 하나만 분리된 창을 다시 만들면 드롭 실패 시 창이 커서 앞으로 튀어나온다.
+  if (detached && onlyTab) return { action: 'none' }
+  const win = createWindow(false, {
+    originId: source.id,
+    termOnly: drag.payload.kind === 'terminal',
+    docOnly: drag.payload.kind !== 'terminal'
+  })
   recordTabTransfer(drag.payload, win)
   pendingReceive.set(win.webContents.id, [drag.payload])
   return { action: 'moved', removeSource: true }
-})
+}
 
 // 앱 정보 핑 (preload 브리지 동작 확인용)
 ipcMain.handle('app:openExternal', (_e, url: string) => shell.openExternal(url))
@@ -1353,7 +1454,10 @@ configureProjectAgent({
   },
   realpath: (path) => isRemote(path) ? rfsRealpath(path) : realpath(path),
   readBytes: (path) => isRemote(path) ? rfsReadBytes(path) : readLocalBytes(path),
-  officeText: (path, bytes) => extname(path).toLowerCase() === '.docx' ? extractDocxText(bytes) : extractHwpText(bytes, extname(path).toLowerCase())
+  officeText: (path, bytes) => {
+    const ext = documentExtension(path)
+    return ext === '.docx' ? extractDocxText(bytes) : extractHwpText(bytes, ext)
+  }
 })
 ipcMain.handle('projects:list', () => projectStore.list())
 ipcMain.handle('projects:workspace', (_event, id: string) => getProjectWorkspace(id))
@@ -1403,6 +1507,10 @@ ipcMain.handle('projects:remove', async (_event, id: string, expectedUpdatedAt?:
 })
 
 // ── 파일시스템 IPC (탐색기) ──
+function documentExtension(path: string): string {
+  return extname(nameForFileType(path)).toLowerCase()
+}
+
 const TEXT_EXT = new Set([
   '.md', '.mdx', '.markdown', '.txt', '.srt', '.json', '.csv', '.log', '.yml', '.yaml', '.html', '.htm', '.xml',
   '.js', '.ts', '.tsx', '.css', '.py', '.sh', '.ini', '.toml'
@@ -2865,7 +2973,7 @@ ipcMain.handle('fs:readBytes', async (event, filePath: string) => {
 
 // HWP/HWPX 텍스트만 추출 — 이미지/표 등 서식은 무시하고 본문 텍스트만
 ipcMain.handle('fs:readHwpText', async (event, filePath: string) => {
-  const ext = extname(filePath).toLowerCase()
+  const ext = documentExtension(filePath)
   try {
     const buf = isRemote(filePath)
       ? await readRemoteBytesWithProgress(event.sender, filePath)
@@ -2878,7 +2986,7 @@ ipcMain.handle('fs:readHwpText', async (event, filePath: string) => {
 
 // HWP/HWPX 본문과 표를 Markdown으로 추출
 ipcMain.handle('fs:readHwpMarkdown', async (event, filePath: string) => {
-  const ext = extname(filePath).toLowerCase()
+  const ext = documentExtension(filePath)
   try {
     const buf = isRemote(filePath)
       ? await readRemoteBytesWithProgress(event.sender, filePath)
@@ -3312,7 +3420,7 @@ ipcMain.handle('fs:stat', async (_e, filePath: string) => {
 })
 
 ipcMain.handle('fs:readText', async (event, filePath: string) => {
-  const ext = extname(filePath).toLowerCase()
+  const ext = documentExtension(filePath)
   if (isRemote(filePath)) {
     const st = await rfsStat(filePath)
     if (!TEXT_EXT.has(ext)) return { ext, kind: 'binary' as const, text: '', size: st.size, mtimeMs: st.mtimeMs }

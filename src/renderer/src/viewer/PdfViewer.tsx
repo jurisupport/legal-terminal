@@ -7,7 +7,6 @@ import DocDownloadButton from './DocDownloadButton'
 import {
   IconChevronLeft,
   IconChevronRight,
-  IconClaude,
   IconCrop,
   IconFitPage,
   IconFitWidth,
@@ -86,7 +85,6 @@ export default function PdfViewer({
   cropRatio,
   onCropOn,
   onCropRatio,
-  onAskDoc,
   initialStatus,
   onStatus
 }: {
@@ -99,7 +97,6 @@ export default function PdfViewer({
   cropRatio: number
   onCropOn: (v: boolean) => void
   onCropRatio: (r: number) => void
-  onAskDoc?: () => void // 이 문서에 대해 Claude에 묻기 (선택 없이)
   initialStatus?: PdfViewStatus
   onStatus?: (status: PdfViewStatus) => void
 }): JSX.Element {
@@ -845,16 +842,6 @@ export default function PdfViewer({
           ariaLabel="이 서류를 내 컴퓨터에 저장"
           successMessage="서류를 저장했습니다."
         />
-
-        {onAskDoc && (
-          <>
-            <span className="tb-divider" />
-            <button className="tb-btn tb-ask" title="이 문서에 대해 AI에 묻기" onClick={onAskDoc}>
-              <IconClaude size={13} />
-              <span>AI 질문</span>
-            </button>
-          </>
-        )}
       </div>
       <div
         className={`pdf-canvas-wrap ${mode === 'fit_page' ? 'fit-page' : ''} ${panMode ? 'pannable' : ''}`}

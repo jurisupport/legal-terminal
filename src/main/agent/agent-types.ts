@@ -335,7 +335,7 @@ export type AgentEvent =
     }
   | { type: 'plan:proposed'; sessionId: string; planId: string; markdown: string }
   | { type: 'auth:started'; sessionId: string; source: AgentSource }
-  | { type: 'auth:output'; sessionId: string; text: string; urls?: string[]; codes?: string[] }
+  | { type: 'auth:output'; sessionId: string; text: string; urls?: string[]; codes?: string[]; browserOpenFailed?: boolean }
   | { type: 'auth:done'; sessionId: string; ok: boolean; exitCode: number | null; message?: string }
   | { type: 'auth:status'; sessionId: string; state: AgentAuthStatus; message?: string }
   | {

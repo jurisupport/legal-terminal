@@ -1,5 +1,5 @@
 import { normalizeMediaSelection, mediaSelectionText } from '../../shared/media'
-import type { IpcMain, WebContents } from 'electron'
+import { shell, type IpcMain, type WebContents } from 'electron'
 import { createHash, randomUUID } from 'crypto'
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'child_process'
 import { copyFileSync, existsSync, mkdirSync } from 'fs'
@@ -185,6 +185,7 @@ interface AgentSession {
   remoteRunMetadata?: Record<string, unknown>
   remoteRestoring?: boolean
   remoteRestoreTimer?: NodeJS.Timeout
+  pendingModelList?: { promise: Promise<AgentModelListResult>; resume: () => void }
   remoteReplay?: boolean
   remoteHistoricalRestore?: boolean
   detached?: boolean
@@ -195,6 +196,7 @@ interface AgentSession {
   authRemotePid?: number
   authStdoutBuffer?: string
   authUrlBuffers?: { stdout: string; stderr: string }
+  authUrlFound?: boolean
   codexProcess?: AgentProcess
   codexInitialized?: boolean
   codexExecutionProtected?: boolean
@@ -478,13 +480,20 @@ function managedFingerprint(connection: ManagedMcpConnection): string {
 }
 
 function restoreRemoteSession(session: AgentSession, retryDelay = 3000): void {
+  const retrying = session.remoteRestoring
+  // A fired retry must not trigger another restore on the next wake from sleep.
+  session.remoteRestoreTimer = undefined
   session.remoteRestoring = true
+  const finishInspection = (): void => {
+    session.remoteRestoring = false
+    if (retrying) emitProcessEvent(session, 'remote-connection', '원격 작업 확인 완료', undefined, 'completed')
+  }
   void (async () => {
     try {
       const info = await probeRemoteAgentRun(remoteOptions(session))
       if (sessions.get(session.id) !== session || session.detached) return
       if (!info) {
-        session.remoteRestoring = false
+        finishInspection()
         refreshAgentAuthStatus(session)
         prefetchClaudeSlashCommands(session)
         if (session.provider === 'antigravity') startNextQueuedMessage(session)
@@ -502,7 +511,7 @@ function restoreRemoteSession(session: AgentSession, retryDelay = 3000): void {
         // The next turn validates the current project workspace before launching a fresh process.
         session.resumeSessionId = info.sessionId ?? session.resumeSessionId
         if (session.provider === 'codex') session.codexThreadId = session.resumeSessionId
-        session.remoteRestoring = false
+        finishInspection()
         refreshAgentAuthStatus(session)
         prefetchClaudeSlashCommands(session)
         return
@@ -537,7 +546,7 @@ function restoreRemoteSession(session: AgentSession, retryDelay = 3000): void {
       session.running = running
       session.remoteReplay = true
       session.remoteHistoricalRestore = !info.running
-      session.remoteRestoring = false
+      finishInspection()
       // Hydration includes this turn already; restore its saved baseline before replay.
       await session.usageHydration
       if (sessions.get(session.id) !== session || session.detached) return
@@ -1066,6 +1075,9 @@ function completeAuthOutputLines({ buffer = '', chunk = '' } = {}) {
 function isCompleteClaudeAuthUrl(value = '') {
   try {
     const url = new URL(value)
+    if (url.protocol !== 'https:' || url.username || url.password || url.port) return false
+    if (!['claude.ai', 'claude.com', 'platform.claude.com', 'console.anthropic.com'].includes(url.hostname)) return false
+    if (!/^\/(?:cai\/)?oauth\/authorize\/?$/.test(url.pathname)) return false
     return ['client_id', 'response_type', 'redirect_uri', 'scope', 'code_challenge', 'code_challenge_method', 'state']
       .every((key) => Boolean(url.searchParams.get(key)))
   } catch {
@@ -1084,8 +1096,15 @@ function extractAuthCodes(value: string): string[] {
   return [...new Set(codes)]
 }
 
-function emitAuthUrls(session: AgentSession, urls: string[]): void {
-  if (!session.authProcess || urls.length === 0) return
+function launchClaudeAuthPage(session: AgentSession, urls: string[]): void {
+  const proc = session.authProcess
+  if (!proc || !urls.length) return
+  // Launch once from the process that owns the login, independent of panel listeners.
+  void shell.openExternal(urls[0], { activate: true }).catch(() => {
+    if (session.authProcess === proc) {
+      emit(session, { type: 'auth:output', sessionId: session.id, text: '', browserOpenFailed: true })
+    }
+  })
   emit(session, { type: 'auth:output', sessionId: session.id, text: '', urls })
 }
 
@@ -1111,14 +1130,17 @@ function stopClaudeAuthCallbackForward(session: AgentSession): void {
 }
 
 function openClaudeAuthUrls(session: AgentSession, urls: string[]): void {
+  // Claude also prints a manual code link. It never calls back to the SSH host.
+  const redirect = new URL(urls[0]).searchParams.get('redirect_uri') ?? ''
   if (
     session.provider !== 'claude' ||
     session.source !== 'ssh' ||
     !session.ssh ||
     !session.authRemotePid ||
+    !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d+\//i.test(redirect) ||
     process.platform === 'win32'
   ) {
-    emitAuthUrls(session, urls)
+    launchClaudeAuthPage(session, urls)
     return
   }
   if (session.authCallbackPreparing) return
@@ -1136,7 +1158,7 @@ function openClaudeAuthUrls(session: AgentSession, urls: string[]): void {
       const port = Number(String(stdout).trim())
       if (portError || !Number.isInteger(port) || port < 1 || port > 65_535) {
         session.authCallbackPreparing = false
-        emitAuthUrls(session, urls)
+        launchClaudeAuthPage(session, urls)
         return
       }
       const forward = `${port}:127.0.0.1:${port}`
@@ -1159,7 +1181,7 @@ function openClaudeAuthUrls(session: AgentSession, urls: string[]): void {
             stopClaudeAuthCallbackForward(session)
             return
           }
-          emitAuthUrls(session, urls)
+          launchClaudeAuthPage(session, urls)
         }
       )
     }
@@ -1181,20 +1203,27 @@ function remoteClaudeAuthOutput(session: AgentSession, text: string): string {
 }
 
 function emitAuthOutput(session: AgentSession, chunk: Buffer | string, stream: 'stdout' | 'stderr'): void {
-  let text = cleanProcessText(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : chunk)
-  if (stream === 'stdout') text = remoteClaudeAuthOutput(session, text)
-  let urlText = text
+  const raw = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : chunk
+  let text = cleanProcessText(raw)
+  let urls: string[]
   if (session.provider === 'claude') {
     const buffers = session.authUrlBuffers ?? { stdout: '', stderr: '' }
     session.authUrlBuffers = buffers
-    const [completeText, remainder] = completeAuthOutputLines({ buffer: buffers[stream], chunk: text })
-    buffers[stream] = remainder
-    urlText = completeText
+    // A terminal hyperlink can span several reads. Keep its actual target even
+    // if the visible label is shortened or the prompt has no final newline.
+    const combined = buffers[stream] + raw
+    const [completeText, remainder] = completeAuthOutputLines({ chunk: combined.replace(/[\r\t ]/g, '\n') })
+    const link = combined.match(/\x1b\]8;[^;\x1b\x07\n]*;([^\x1b\x07\n]+)(?:\x07|\x1b\\)/)?.[1]
+    const candidates = extractUrls(cleanProcessText(completeText))
+    if (link) candidates.unshift(link)
+    urls = session.authUrlFound ? [] : candidates.filter(isCompleteClaudeAuthUrl).slice(0, 1)
+    if (urls.length) session.authUrlFound = true
+    buffers[stream] = session.authUrlFound ? '' : remainder.slice(-16384)
+    if (stream === 'stdout') text = remoteClaudeAuthOutput(session, text)
+  } else {
+    urls = extractUrls(text)
   }
-  const urls = session.provider === 'claude'
-    ? extractUrls(urlText).filter(isCompleteClaudeAuthUrl)
-    : extractUrls(urlText)
-  const codes = extractAuthCodes(text)
+  const codes = session.provider === 'claude' ? [] : extractAuthCodes(text)
   if (text.trim()) {
     emit(session, {
       type: 'auth:output',
@@ -1216,6 +1245,7 @@ function emitAuthStatus(session: AgentSession, state: AgentAuthStatus, message?:
       if (session.authStatus === 'authenticated' || session.authStatus === 'error') startNextQueuedMessage(session)
     })
   }
+  if (state !== 'checking') session.pendingModelList?.resume()
 }
 
 function isAuthFailureOutput(value: string): boolean {
@@ -3672,6 +3702,15 @@ function startCodexProcess(
   session.codexExecutionProtected = protectExecution
   session.codexThreadReady = false
   if (durableProcess(proc)) watchRemoteConnection(session, proc)
+  // Native stdin emits asynchronous write errors separately from the child.
+  // RemoteAgentTransport handles its own SSH pipes and can reconnect.
+  if ('on' in proc.stdin) {
+    proc.stdin.on('error', (error) => {
+      if (session.codexProcess !== proc || proc.exitCode != null || proc.signalCode != null) return
+      rejectCodexPending(session, new Error('Codex 입력 연결이 끊겼습니다. 다시 시도해 주세요.', { cause: error }))
+      if (!proc.killed) proc.kill()
+    })
+  }
   proc.once('detached', () => {
     if (session.detached) rejectCodexPending(session, new Error('원격 실행 연결을 분리했습니다.'))
   })
@@ -5299,11 +5338,16 @@ export function startAgentAuthLogin(sessionId: string): AgentCommandResult {
   session.authRemotePid = undefined
   session.authStdoutBuffer = undefined
   session.authUrlBuffers = { stdout: '', stderr: '' }
+  session.authUrlFound = false
   emit(session, { type: 'auth:started', sessionId: session.id, source: session.source })
   emit(session, { type: 'status', sessionId: session.id, status: 'waiting_user' })
 
-  proc.stdout.on('data', (chunk: Buffer) => emitAuthOutput(session, chunk, 'stdout'))
-  proc.stderr.on('data', (chunk: Buffer) => emitAuthOutput(session, chunk, 'stderr'))
+  proc.stdout.on('data', (chunk: Buffer) => {
+    if (session.authProcess === proc) emitAuthOutput(session, chunk, 'stdout')
+  })
+  proc.stderr.on('data', (chunk: Buffer) => {
+    if (session.authProcess === proc) emitAuthOutput(session, chunk, 'stderr')
+  })
   proc.stdin.on('error', () => {
     /* SSH or the auth CLI may close stdin after browser-based auth completes. */
   })
@@ -6033,7 +6077,26 @@ export async function listAgentModels(sessionId: string): Promise<AgentModelList
   const session = sessions.get(sessionId)
   if (!session) return { ok: false, error: 'Agent 세션을 찾을 수 없습니다.' }
   if (projectWorkspaceUpdating(session)) return { ok: false, error: PROJECT_WORKSPACE_UPDATING }
-  if (session.remoteRestoring) return { ok: false, error: '원격 작업을 확인하고 있습니다. 연결 후 다시 열어 주세요.' }
+  // A restored Codex turn owns its app-server until cleanup. Let queued prompts
+  // run first, then share one lookup across the picker and startup prefetch.
+  if (session.pendingModelList) return session.pendingModelList.promise
+  if (session.remoteRestoring || (session.source === 'ssh' &&
+      (session.authStatus === 'checking' || (session.provider === 'codex' && session.running)))) {
+    let resume!: () => void
+    const ready = new Promise<void>(resolve => { resume = resolve })
+    const promise = ready.then(() => {
+      session.pendingModelList = undefined
+      if (sessions.get(sessionId) !== session || session.detached) {
+        return { ok: false, error: 'Agent 세션이 닫혔습니다.' }
+      }
+      if (session.authStatus === 'unauthenticated' || session.authStatus === 'unavailable' || session.authStatus === 'error') {
+        return { ok: false, error: '모델 목록을 불러오려면 로그인 상태를 확인해 주세요.' }
+      }
+      return listAgentModels(sessionId)
+    })
+    session.pendingModelList = { promise, resume }
+    return promise
+  }
   if (session.provider === 'antigravity') return listAntigravityModels(session)
   if (session.provider === 'claude') {
     const abortController = new AbortController()
@@ -6504,6 +6567,7 @@ export function removeQueuedAgentMessage(sessionId: string, queueId: string): Ag
 }
 
 function startNextQueuedMessage(session: AgentSession): void {
+  session.pendingModelList?.resume()
   if (projectWorkspaceUpdating(session)) return
   if (session.running || session.authProcess || session.remoteRestoring || session.detached) return
   if (session.projectConnectionLost) return
@@ -7080,6 +7144,7 @@ export function closeAgentSession(sessionId: string, webContents?: WebContents):
   }
   flushWorkSummary(session)
   clearTimeout(session.remoteRestoreTimer)
+  session.pendingModelList?.resume()
   session.antigravityQuotaProbe?.abort()
   session.claudeUsageProbe?.kill()
   session.claudeUsageProbe = undefined

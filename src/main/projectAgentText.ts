@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module'
 import { dirname, extname, join, sep } from 'node:path'
 import { decodeTextBuffer } from './textEncoding.ts'
+import { nameForFileType } from '../shared/fileType.ts'
 
 const TEXT_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.srt', '.json', '.csv', '.tsv', '.log', '.yml', '.yaml', '.html', '.htm', '.xml', '.js', '.ts', '.tsx', '.jsx', '.css', '.py', '.sh', '.ini', '.toml', '.sql'])
 const MAX_TEXT = 200_000
@@ -27,7 +28,7 @@ export async function projectDocumentText(
   bytes: Buffer,
   officeText: (path: string, bytes: Buffer) => string | Promise<string>
 ): Promise<{ text: string; truncated: boolean }> {
-  const ext = extname(path).toLowerCase()
+  const ext = extname(nameForFileType(path)).toLowerCase()
   let text: string
   let truncated = false
   if (ext === '.pdf') {

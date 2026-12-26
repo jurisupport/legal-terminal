@@ -1362,9 +1362,10 @@ export interface LtApi {
     onIncoming: (cb: (payload: string, opts?: SendClaudeOptions) => void) => () => void
   }
   tabs: {
+    returnToWindow: (payload: TabPayload) => Promise<TabMoveResult>
     beginDrag: (payload: TabPayload) => Promise<void>
     dropOnTabBar: (side?: 'left' | 'right') => Promise<TabMoveResult>
-    endDrag: () => Promise<TabMoveResult>
+    endDrag: (onlyTab?: boolean) => Promise<TabMoveResult>
     ready: () => Promise<void>
     onReceive: (cb: (p: TabPayload) => void) => () => void
   }

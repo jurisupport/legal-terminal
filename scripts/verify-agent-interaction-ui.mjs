@@ -18,6 +18,7 @@ async function checkInteraction({ root, temp, output, channels }) {
   const fs = require('node:fs'), path = require('node:path')
   app.setPath('userData', path.join(temp, 'profile'))
   const errors = [], answers = [], documentReads = [], externalLinks = []
+  const loginRequests = [], sentPrompts = []
   let markRendererReady
   const rendererReady = new Promise(resolve => { markRendererReady = resolve })
   const settings = { sshProfiles: [], notifyDone: false, agentDefaultProvider: 'claude' }
@@ -30,6 +31,13 @@ async function checkInteraction({ root, temp, output, channels }) {
     if (channel === 'app:generalChatDirectory') return ''
     if (channel === 'fs:readText') { documentReads.push(args[0]); return { kind: 'text', ext: '.md', text: '# 계약서\n\n검토할 문서입니다.', size: 60, mtimeMs: 0 } }
     if (channel === 'app:openExternal') { externalLinks.push(args[0]); return }
+    if (channel === 'agent:authLogin') {
+      loginRequests.push(args[0])
+      send({ type: 'auth:started', source: 'local' })
+      send({ type: 'status', status: 'waiting_user' })
+      return { ok: true }
+    }
+    if (channel === 'agent:send') sentPrompts.push(args[0])
     if (channel === 'fs:stat') return { ok: true, isDir: !String(args[0]).endsWith('.md'), size: 60, mtimeMs: 0 }
     if (['fs:list', 'fs:listPdfs', 'case:history', 'case:addHistory', 'sessions:list', 'sessions:byFolder', 'sessions:workLog'].includes(channel)) return []
     if (channel === 'sessions:byCase') return {}
@@ -232,6 +240,34 @@ async function checkInteraction({ root, temp, output, channels }) {
     await run("document.querySelector('#agent-message-interaction-agent-inline-file [data-agent-file] code').click()")
     for (let i = 0; i < 120 && !documentReads.includes('/synthetic/분석_gemini-3.8-flash.md'); i++) await pause()
     check(documentReads.includes('/synthetic/분석_gemini-3.8-flash.md'), 'inline-code result path must open the App document reader')
+    send({ type: 'status', status: 'idle' })
+    send({ type: 'auth:status', state: 'unauthenticated' })
+    await wait("!!document.querySelector('.agent-auth-banner button:enabled')")
+    await run("document.querySelector('.agent-auth-banner button').click()")
+    await wait("document.querySelector('.agent-auth-banner')?.textContent.includes('인증 창을 준비')")
+    check(loginRequests[0] === 'interaction-agent', 'the login button starts the active agent login')
+    const authUrl = 'https://claude.com/cai/oauth/authorize?state=example'
+    send({ type: 'auth:output', text: '', urls: [authUrl] })
+    send({ type: 'auth:output', text: '', browserOpenFailed: true })
+    await wait("document.querySelector('.agent-auth-banner')?.textContent.includes('기본 브라우저를 열지 못했습니다')")
+    check(!externalLinks.includes(authUrl), 'the renderer must not duplicate the main process browser launch')
+    await run("document.querySelector('.agent-auth-banner button').click()")
+    await wait("document.querySelector('.agent-auth-banner')?.textContent.includes('로그인을 완료')")
+    check(externalLinks.at(-1) === authUrl, 'manual retry must reopen the same link')
+    send({ type: 'auth:done', ok: false, exitCode: 1 })
+    send({ type: 'status', status: 'idle' })
+    await wait("!!document.querySelector('.agent-auth-banner button:enabled') && !document.querySelector('.agent-auth-input')")
+    await run(`const input = document.querySelector('.agent-composer textarea');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, '/login');
+      input.dispatchEvent(new Event('input', { bubbles: true }));`)
+    await wait("!!document.querySelector('.agent-send-btn:enabled')")
+    await run("document.querySelector('.agent-composer textarea').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))")
+    await wait("document.querySelector('.agent-auth-banner')?.textContent.includes('인증 창을 준비')")
+    check(loginRequests.length === 2 && !sentPrompts.some(p => p.input?.text === '/login'), 'expired /login must start login without submitting a prompt')
+    send({ type: 'auth:done', ok: true, exitCode: 0 })
+    send({ type: 'auth:status', state: 'authenticated' })
+    send({ type: 'status', status: 'idle' })
+    await wait("!document.querySelector('.agent-auth-banner') && !document.querySelector('.agent-auth-input')")
     check(errors.length === 0, errors.join('\n'))
     console.log('Agent interaction: thinking/tool/response states, choices, freeform, IME, cancel, jump, narrow layout, SDK descriptions, raw-detail disclosure and document/web links passed')
     app.exit(0)

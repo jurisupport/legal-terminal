@@ -213,15 +213,22 @@ async function electronCheck({ root, temp, output }) {
     assert.equal(await run(`return JSON.parse(document.querySelector('.media-viewer [aria-label="리뷰 버전"]').value)[0]`), publishedPath)
     checks.push('Unique completed output + atomic manifest updates review independent of original file metadata')
 
+    const quoteFile = async file => {
+      await run("document.querySelector('.work-left .tab-quote').click()")
+      await wait(`[...document.querySelectorAll('.agent-attachments.pending .agent-attachment-chip')].some(el => el.querySelector('.agent-attachment-kind').textContent === '파일' && el.title.includes(${JSON.stringify(file)}))`, 'Quote the displayed media file')
+    }
+    await quoteFile(publishedPath)
     open(audio, 'media-fixture-audio')
     await wait("testMedia()?.tagName==='AUDIO' && testMedia().readyState>=2", 'Native WAV playback')
+    await quoteFile(audio)
+    checks.push('Whole-file citations use the displayed video revision and audio file')
     await run('testMedia().muted=true; await testMedia().play()')
     await wait('testMedia().currentTime>.1', 'Native WAV playback advances')
     await run('testMedia().pause()')
     await run("testMedia().currentTime=.5")
     await wait('!testMedia().seeking', 'Audio seek')
     await run("testButton('이 시점 질문').click()")
-    await wait("[...document.querySelectorAll('.agent-attachments.pending .agent-attachment-chip')].some(item=>item.textContent.includes('sound.wav'))", 'Audio reference reaches Agent')
+    await wait("[...document.querySelectorAll('.agent-attachments.pending .agent-attachment-chip')].some(item=>item.textContent.includes('sound.wav') && item.textContent.includes('0:00.500'))", 'Audio time reference reaches Agent')
     assert.equal((await fs.readdir(path.join(path.dirname(sample), '.legal-terminal/media-context'))).length, 1, 'Audio creates no fake frame capture')
     checks.push('WAV playback/seek and time-only attachment')
     const videoSnapshot = await run('return document.querySelector(".media-viewer video")?.src')

@@ -2445,6 +2445,14 @@ body {
     background-color 120ms ease,
     box-shadow 120ms ease;
 }
+.work-pane.tab-drop-target::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 2px solid var(--accent);
+  pointer-events: none;
+  z-index: 31;
+}
 .tabs.drop-target {
   background: color-mix(in srgb, var(--accent) 16%, var(--tab-inactive));
   box-shadow:
@@ -2781,8 +2789,30 @@ body {
   align-items: center;
   justify-content: center;
 }
+.tab-add.tab-return {
+  color: var(--accent);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.tab-add.tab-return:disabled {
+  color: var(--fg-muted);
+  cursor: default;
+}
 .tab-add:hover {
   color: var(--fg);
+}
+.tab-add.tab-quote {
+  align-self: center;
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--purple);
+  background: var(--purple-bg);
+}
+.tab-add.tab-quote:hover {
+  box-shadow: inset 0 0 0 1px currentColor;
 }
 .tab-add.on {
   color: var(--fg);
@@ -6999,13 +7029,6 @@ button.agent-attachment-chip {
 .tb-btn.pct {
   min-width: 46px;
   font-variant-numeric: tabular-nums;
-}
-.tb-btn.tb-ask {
-  color: var(--purple);
-  font-size: 11.5px;
-}
-.tb-btn.tb-ask:hover:not(:disabled) {
-  background: var(--purple-bg);
 }
 .tb-divider {
   width: 1px;

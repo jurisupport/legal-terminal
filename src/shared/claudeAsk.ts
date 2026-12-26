@@ -23,9 +23,18 @@ export interface ClaudeAskOptions {
   agentQuoteMessageId?: string
 }
 
+export interface DocumentQuote {
+  id: string
+  title: string
+  path: string
+  caseTabId?: string
+  draftPath?: string
+}
+
 export interface SendClaudeOptions {
   displayText?: string
   contextPath?: string
   pasteOnly?: boolean
   selection?: ClaudeAskOptions
+  documentQuote?: DocumentQuote
 }

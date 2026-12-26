@@ -3140,6 +3140,7 @@ function pushRemoteBoardStateOverSsh(
         }
       }
     )
+    child.stdin?.on('error', () => resolve({ overrides: {}, remoteLiveSnapshots: [] }))
     child.stdin?.end(JSON.stringify(payload))
   })
 }
@@ -3378,6 +3379,7 @@ function pushRemoteActivityStateOverSsh(
         }
       }
     )
+    child.stdin?.on('error', () => resolve(null))
     child.stdin?.end(JSON.stringify(payload))
   })
 }

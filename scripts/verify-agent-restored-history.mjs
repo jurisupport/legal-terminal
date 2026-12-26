@@ -66,7 +66,7 @@ for (const loadOrder of ['history-first', 'restore-first', 'late-session-id']) {
     invalidateSessionTranscript: () => {}, rememberPrompts: () => {}, setResumedModel: () => {},
     setItems: (update) => { items = update(items) }
   }
-  compile(effect('window.lt.agent.onEvent'), context)
+  compile(effect('window.lt.agent.onEvent'), { ...context, openAuthPage: () => assert.fail('unexpected login during restore') })
   compile(effect('const historyKey ='), context)
   const restore = () => {
     emit({ type: 'session:restored', sessionId: 'panel-id', startedAt })
@@ -115,7 +115,7 @@ for (const ssh of [undefined, { host: 'example.invalid', user: 'test' }]) {
     invalidateSessionTranscript: () => {}, rememberPrompts: () => {}, setResumedModel: () => {},
     setItems: (update) => { items = update(items) }
   }
-  compile(effect('window.lt.agent.onEvent'), context)
+  compile(effect('window.lt.agent.onEvent'), { ...context, openAuthPage: () => assert.fail('unexpected login during restore') })
   compile(effect('const historyKey ='), context)
   emit({ type: 'message:user', sessionId: 'new-panel', messageId: 'live-user', text: '첫 질문' })
   // App stores the ID from session:init/status:done back into the panel props.
@@ -176,7 +176,7 @@ for (const [ssh, clockOffset, failHistory, cancelHistory] of [
     queuesNewInput: false, pendingHandoff: null, quotedMessage: null, onPrepareAttachment: undefined,
     compareMode: undefined, compareSendActive: false, onCompareSend: undefined
   }
-  compile(effect('window.lt.agent.onEvent'), context)
+  compile(effect('window.lt.agent.onEvent'), { ...context, openAuthPage: () => assert.fail('unexpected login during restore') })
   compile(effect('const historyKey ='), context)
   const send = compile(functions(component.body, ['send']), context, 'send')
   const pendingSend = send()
