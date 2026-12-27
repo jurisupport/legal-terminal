@@ -87,6 +87,12 @@ export interface PersistedCasesViewState {
   historyOpen: Record<string, boolean>
 }
 
+export interface DashboardCaseList {
+  cases: JsCase[]
+  loading: boolean
+  error?: string
+}
+
 /** JuriSupport(본체) 사건 대시보드. 좌클릭=작업환경 열기, 우클릭=컨텍스트 메뉴. */
 function CasesDashboardContent({
   onOpenWorkspace,
@@ -100,11 +106,13 @@ function CasesDashboardContent({
   onResumeSession,
   onResumePath,
   onOpenWorkLog,
+  onActiveCases,
   onChanged, snapshot, caseUi, onStartTask, onAskNextAction, onOpenTodos, hearings, viewStateRef
 }: {
   snapshot?: TodoSnapshot
   caseUi?: CaseManagementUiController
   onOpenWorkLog?: () => void
+  onActiveCases?: (list: DashboardCaseList | undefined) => void
   onStartTask?: (todo: JsTodo) => void | Promise<void>
   onAskNextAction?: (todo: JsTodo) => void
   onOpenTodos?: (caseId: string) => void
@@ -158,11 +166,11 @@ function CasesDashboardContent({
   const [tokenReady, setTokenReady] = useState<boolean | null>(null)
   // 토큰이 저장돼 있는데 복호화가 안 되는 상태(앱 업데이트 후 키체인 접근 거부) — 재입력 안내용
   const [tokenLocked, setTokenLocked] = useState(false)
-  const savedView = viewStateRef?.current ?? null
+  const savedView = onActiveCases ? null : viewStateRef?.current ?? null
   const initialStatus = savedView?.status ?? 'active'
   const initialSearch = savedView?.search ?? ''
   const [cases, setCases] = useState<JsCase[] | null>(
-    () => readCachedCaseList(caseListParams(initialSearch, false, initialStatus)) ?? null
+    () => onActiveCases ? null : readCachedCaseList(caseListParams(initialSearch, false, initialStatus)) ?? null
   )
   const displayedCases = cases
     ? cases.map((c) => {
@@ -181,7 +189,7 @@ function CasesDashboardContent({
   statusRef.current = status
   const searchRef = useRef(search)
   searchRef.current = search
-  const [view, setViewState] = useState<'cases' | 'log'>(lastDashView)
+  const [view, setViewState] = useState<'cases' | 'log'>(onActiveCases ? 'cases' : lastDashView)
   const setView = (v: 'cases' | 'log'): void => {
     lastDashView = v
     setViewState(v)
@@ -215,6 +223,17 @@ function CasesDashboardContent({
     viewStateRef.current = { status, search, noTodoOnly, detail, historyOpen }
   }, [viewStateRef, status, search, noTodoOnly, detail, historyOpen])
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => {
+    if (!onActiveCases) return
+    if (view !== 'cases' || status !== 'active' || search || noTodoOnly) {
+      onActiveCases(undefined)
+      return
+    }
+    const error = tokenReady === false ? '계정 연결 필요' : err ? '사건 조회 실패' : undefined
+    const pending = !error && (!tokenReady || loading || !cases)
+    const active = pending || error ? [] : (cases ?? []).filter(c => (optimisticCaseStatus[c.id] ?? c.status) === 'active')
+    onActiveCases({ cases: active, loading: pending, error })
+  }, [onActiveCases, view, status, search, noTodoOnly, tokenReady, loading, cases, optimisticCaseStatus, err])
   const defaultOpenProfile = defaultOpenProfileId
     ? sshProfiles.find((p) => p.id === defaultOpenProfileId)
     : undefined
@@ -270,7 +289,7 @@ function CasesDashboardContent({
       if (refresh) {
         clearCaseListCache()
         load(initialSearch, true, initialStatus)
-      } else load(initialSearch, false, initialStatus)
+      } else load(initialSearch, !!onActiveCases, initialStatus)
     }
     window.lt.js.tokenStatus().then((st) => applyTokenStatus(st, false))
     // 설정창에서 토큰을 바꾸면 즉시 반영
@@ -306,6 +325,7 @@ function CasesDashboardContent({
 
   const onSearchChange = (v: string): void => {
     setSearch(v)
+    if (onActiveCases && !v) setLoading(true)
     loadGeneration.current += 1
     if (searchTimer.current) clearTimeout(searchTimer.current)
     searchTimer.current = setTimeout(() => load(v.trim()), 350)

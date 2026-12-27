@@ -9305,3 +9305,28 @@ fieldset.todo-card { margin: 0; min-width: 0; max-width: 100%; box-sizing: borde
   font-size: 12px;
   color: var(--fg-muted);
 }
+
+/* The line marks the previous viewport edge. The tips point into new text. */
+.page-boundary {
+  position: fixed;
+  z-index: 35;
+  pointer-events: none;
+  height: 1px;
+  color: light-dark(#007b83, #54dfd2);
+  background: linear-gradient(to right, currentColor, color-mix(in srgb, currentColor 48%, transparent) 12% 88%, currentColor);
+  animation: page-boundary-fade 1.6s ease-out forwards;
+}
+.page-boundary::before,
+.page-boundary::after {
+  content: '';
+  position: absolute;
+  border-inline: 5px solid transparent;
+  border-top: 7px solid currentColor;
+}
+.page-boundary::before { left: 1px; }
+.page-boundary::after { right: 1px; }
+.page-boundary[data-direction='up'] { transform: scaleY(-1); }
+@keyframes page-boundary-fade {
+  0%, 68% { opacity: 1; }
+  100% { opacity: 0; }
+}

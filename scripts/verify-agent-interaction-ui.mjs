@@ -268,6 +268,44 @@ async function checkInteraction({ root, temp, output, channels }) {
     send({ type: 'auth:status', state: 'authenticated' })
     send({ type: 'status', status: 'idle' })
     await wait("!document.querySelector('.agent-auth-banner') && !document.querySelector('.agent-auth-input')")
+    // D200 emits one large wheel event. Exercise Chromium's native scroll order,
+    // including a short last step and the pinned question above the response.
+    send({ type: 'message:user', messageId: 'reading', text: '검토 항목을 순서대로 정리해 주세요.' })
+    send({ type: 'message:assistant_delta', messageId: 'reading-reply',
+      text: Array.from({ length: 90 }, (_, i) => `검토 항목 ${i + 1}을 확인했습니다.`).join('\n\n') })
+    send({ type: 'message:assistant_done', messageId: 'reading-reply' })
+    await wait("document.querySelector('.agent-timeline').innerText.includes('검토 항목 90')")
+    await capture('reading-start')
+    const geometry = () => run(`
+      const p = document.querySelector('.agent-timeline'), r = p.getBoundingClientRect()
+      const mark = document.querySelector('.page-boundary')
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
+        top: p.scrollTop, height: p.clientHeight, line: mark?.getBoundingClientRect().top - r.top,
+        header: [...p.querySelectorAll('.agent-msg.user')].at(-1).getBoundingClientRect().bottom - r.top }
+    `)
+    w.webContents.debugger.attach('1.3')
+    const page = async direction => {
+      const before = await geometry()
+      const { x, y, height } = before
+      await w.webContents.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseWheel',
+        x, y, deltaX: 0, deltaY: direction * (height - 80) })
+      await wait(`document.querySelectorAll('.page-boundary').length === 1 && document.querySelector('.page-boundary').dataset.direction === '${direction > 0 ? 'down' : 'up'}'`)
+      const after = await geometry()
+      const edge = direction > 0 ? height : before.header
+      check(Math.abs(after.line - (edge + before.top - after.top)) < 2, 'page marker must match the prior visible edge')
+    }
+    await page(-1)
+    await capture('reading-up')
+    await run("const p = document.querySelector('.agent-timeline'); p.scrollTop = p.scrollHeight - p.clientHeight - 95")
+    await pause()
+    await page(1)
+    await capture('reading-down')
+    await wait("!document.querySelector('.page-boundary')")
+    const { x, y, top } = await geometry()
+    await w.webContents.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY: -32 })
+    await wait(`document.querySelector('.agent-timeline').scrollTop < ${top}`)
+    check(await run("return !document.querySelector('.page-boundary')"), 'ordinary wheel movement must stay unmarked')
+    w.webContents.debugger.detach()
     check(errors.length === 0, errors.join('\n'))
     console.log('Agent interaction: thinking/tool/response states, choices, freeform, IME, cancel, jump, narrow layout, SDK descriptions, raw-detail disclosure and document/web links passed')
     app.exit(0)

@@ -126,7 +126,8 @@ import MarkdownEditor, {
 } from './editor/MarkdownEditor'
 import { markdownToPlainText, writeMarkdownClipboard } from './markdownClipboard'
 import FindBar from './search/FindBar'
-import CasesDashboard, { JS_TOKEN_UPDATED_EVENT, type PersistedCasesViewState } from './dashboard/CasesDashboard'
+import CasesDashboard, { JS_TOKEN_UPDATED_EVENT, type DashboardCaseList, type PersistedCasesViewState } from './dashboard/CasesDashboard'
+import { watchPageBoundary } from './utils/pageBoundary'
 import { clearSavedScroll, useScrollMemory } from './utils/scrollMemory'
 import type { ClaudeAskOptions, ClaudeSelectionSource, DocumentQuote, SendClaudeOptions } from '../../shared/claudeAsk'
 import SetupChecklist from './welcome/SetupChecklist'
@@ -884,6 +885,7 @@ function useRestoredScroll<T extends HTMLElement>(
   const onScrollPositionRef = useRef(onScrollPosition)
   const rafRef = useRef<number | null>(null)
   const restoredForRef = useRef('')
+  useEffect(() => watchPageBoundary(ref.current), [scrollKey, restoreToken])
   onScrollPositionRef.current = onScrollPosition
 
   const emit = (): void => {
@@ -8159,6 +8161,24 @@ export default function App(): JSX.Element {
   const restoringTodoScrollRef = useRef(false)
   const todoViewStateRef = useRef<PersistedTodoViewState | null>(null)
   const casesViewStateRef = useRef<PersistedCasesViewState | null>(null)
+  const [deckCasesRequest, setDeckCasesRequest] = useState('')
+  // The dashboard unmounts on case selection. Keep the deck's list and request
+  // together so the next card remains selectable without reopening the dashboard.
+  const [deckCaseList, setDeckCaseList] = useState<DashboardCaseList & { requestId: string }>()
+  const updateDeckCaseList = useCallback((list: DashboardCaseList | undefined) => {
+    setDeckCaseList(current => {
+      if (!current || current.requestId !== deckCasesRequest) return current
+      if (!list) return current.loading ? undefined : current
+      if (list.loading && !current.loading) return current
+      return { ...list, requestId: deckCasesRequest }
+    })
+  }, [deckCasesRequest])
+  useEffect(() => {
+    if (mode !== 'cases') {
+      setDeckCasesRequest('')
+      setDeckCaseList(current => current?.loading ? undefined : current)
+    }
+  }, [mode])
   const resetTodoPaneScroll = (): void => {
     todoPaneScrollTopRef.current = 0
     if (todoWorkPaneRef.current) todoWorkPaneRef.current.scrollTop = 0
@@ -8167,6 +8187,8 @@ export default function App(): JSX.Element {
     const onTokenUpdated = (): void => {
       todoViewStateRef.current = null
       casesViewStateRef.current = null
+      setDeckCasesRequest('')
+      setDeckCaseList(undefined)
       clearSavedScroll('cases-dashboard-scroll')
       clearSavedScroll('docs-sidebar:cases')
       resetTodoPaneScroll()
@@ -10436,6 +10458,8 @@ export default function App(): JSX.Element {
       return (
         <div className="work-pane work-left" key="cases" data-work-side="left">
           <CasesDashboard
+            key={deckCasesRequest}
+            onActiveCases={deckCasesRequest ? updateDeckCaseList : undefined}
             snapshot={todoSnapshot}
             caseUi={caseUi}
             hearings={hearingsComplete ? upcomingHearings : undefined}
@@ -11996,6 +12020,14 @@ export default function App(): JSX.Element {
       board: boardSnapshot,
       todos: todosSnapshot,
       cases: casesPayload,
+      allCases: deckCaseList ? {
+        requestId: deckCaseList.requestId,
+        loading: deckCaseList.loading,
+        error: deckCaseList.error,
+        items: deckCaseList.cases.map(c => ({
+          id: c.id, caseName: c.caseName ?? '', caseNumber: c.caseNumber ?? '', status: c.status
+        }))
+      } : undefined,
       sessions: activeCaseSessions,
       allLiveSessions,
       pendingPermissions: deckPendingPermissions,
@@ -12021,6 +12053,7 @@ export default function App(): JSX.Element {
     currentBoard,
     deckBoardQuickFilter,
     sidebarCases,
+    deckCaseList,
     combinedBoardLiveSessions,
     termStatus,
     termAttention,
@@ -12041,6 +12074,23 @@ export default function App(): JSX.Element {
   deckActionHandlerRef.current = (action: DeckActionCommand) => {
     if (docOnly || termOnly) return
     switch (action.type) {
+      case 'open_cases': {
+        setSessionBoardView(null)
+        setCompareWideGroupId(null)
+        clearSavedScroll('cases-dashboard-scroll')
+        setDeckCaseList({ requestId: action.requestId, cases: [], loading: true })
+        // Repeating the command must also clear a mounted dashboard's search and filters.
+        setDeckCasesRequest(action.requestId)
+        openCaseListFromLauncher()
+        return
+      }
+      case 'open_registered_case': {
+        if (!deckCaseList || deckCaseList.requestId !== action.requestId ||
+            deckCaseList.loading || deckCaseList.error) return
+        const target = deckCaseList.cases.find(c => c.id === action.caseId)
+        if (target) void openCaseDefault(target)
+        return
+      }
       case 'focus_case': {
         setSessionBoardView(null)
         const tab = sidebarCaseTabs.find((item) => item.id === action.caseId)
@@ -15659,8 +15709,12 @@ function HtmlView({ path, onAsk, onInline, inlineOpen, scrollKey = path, initial
       scrollPositionRef.current = position
       onScrollPositionRef.current?.(position)
     }
+    const stop = watchPageBoundary(frameRef.current)
     selectionDocument.addEventListener('scroll', saveScroll)
-    return () => selectionDocument.removeEventListener('scroll', saveScroll)
+    return () => {
+      stop?.()
+      selectionDocument.removeEventListener('scroll', saveScroll)
+    }
   }, [selectionDocument, scrollKey])
 
   const preview = useMemo(() => boardPreview ? offlineBoardHtml(state.text) : htmlWithLocalBase(state.text, path), [boardPreview, state.text, path])

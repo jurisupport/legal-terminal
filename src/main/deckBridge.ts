@@ -110,6 +110,19 @@ export function startDeckBridge(opts: DeckBridgeOptions): () => void {
     if (!win || win.isDestroyed() || !latestState || win.webContents.isDestroyed()) {
       return { ok: false, error: 'workspace unavailable' }
     }
+    if (action.type === 'open_cases' && (action.windowId !== win.id ||
+        typeof action.requestId !== 'string' || !action.requestId || action.requestId.length > 128)) {
+      return { ok: false, error: 'workspace changed' }
+    }
+    if (action.type === 'open_registered_case') {
+      const list = latestState.allCases
+      const { caseId } = action
+      if (action.windowId !== win.id || !list || list.loading ||
+          list.error || list.requestId !== action.requestId ||
+          !list.items.some(item => item.id === caseId && item.status === 'active')) {
+        return { ok: false, error: 'case list changed' }
+      }
+    }
     if (action.type === 'board_toggle_done') {
       const { overrideKey } = action
       const card = latestState.board.items.find(item => item.overrideKey === overrideKey)
@@ -159,6 +172,8 @@ export function startDeckBridge(opts: DeckBridgeOptions): () => void {
     const shouldFocusWindow =
       action.type === 'focus_window' ||
       action.type === 'focus_case' ||
+      action.type === 'open_cases' ||
+      action.type === 'open_registered_case' ||
       action.type === 'focus_session' ||
       action.type === 'next_attention' ||
       action.type === 'new_task' ||

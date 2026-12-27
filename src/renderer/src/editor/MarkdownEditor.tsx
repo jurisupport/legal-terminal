@@ -1,3 +1,4 @@
+import { watchPageBoundary } from '../utils/pageBoundary'
 import { ReadButton } from '../ReadAloud'
 import { speechHighlightField } from '../speechFollow'
 import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
@@ -1140,6 +1141,7 @@ export default function MarkdownEditor({
 
   useEffect(() => {
     let alive = true
+    let stopPageBoundary: (() => void) | undefined
     setErr('')
     const initialFocus = document.activeElement
     const init = pathRef.current
@@ -1264,6 +1266,7 @@ export default function MarkdownEditor({
         setHasDraftHistory(hasRestorableDraft)
         setSavedState(!restoredDraft && !!pathRef.current)
         viewRef.current = new EditorView({ state, parent: hostRef.current })
+        stopPageBoundary = watchPageBoundary(viewRef.current.scrollDOM)
         refreshHeadings(docText)
         measureActiveHeading(viewRef.current)
         const restoredScroll = initialScrollRef.current
@@ -1290,6 +1293,7 @@ export default function MarkdownEditor({
       if (localDirtyRef.current) void saveDraftNow(false)
       if (remoteAppliedTimer.current) clearTimeout(remoteAppliedTimer.current)
       reportScrollPosition()
+      stopPageBoundary?.()
       viewRef.current?.destroy()
       viewRef.current = null
     }

@@ -222,9 +222,49 @@ function runApp({ root, temp, chosenDir, screenshot }) {
       await wait(()=>evaluate(`!document.querySelector('.dash-scroll')`),'Switch away from cases unmounts dashboard')
       await evaluate(`smoke.click('.activity-item[title="사건"]')`)
       await wait(()=>evaluate(`document.querySelectorAll('.dash-scroll .case-card').length>=5 && Math.abs((document.querySelector('.dash-scroll')?.scrollTop??0)-${savedCaseScroll})<=2`),'Cases dashboard restores scroll position after returning from another tab')
+      // The deck must start at the first active case, even on a previously filtered dashboard.
+      const extra = Array.from({length:60}, (_,i) => ({...cases[0], id:'extra-'+i, caseName:'진행 사건 '+i}))
+      cases.push(...extra, {...cases[0],id:'closed',status:'closed'}, {...cases[0],id:'archived',status:'archived'})
+      let deck
+      ipcMain.on('deck:state', (_event, state) => { deck = state })
+      const openCases = requestId => win.webContents.send('deck:action',{type:'open_cases',windowId:win.id,requestId})
+      await evaluate(`smoke.textButton('종결', document.querySelector('.dash-filter-bar'))
+        smoke.click('.dash-filter-toggle')
+        const input = document.querySelector('.dash-search')
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'이전 검색')
+        input.dispatchEvent(new Event('input',{bubbles:true}))`)
+      openCases('first')
+      await wait(()=>deck?.allCases?.requestId==='first' && !deck.allCases.loading,'Deck active list')
+      assert.deepEqual(calls.filter(c=>c.channel==='js:listCases').at(-1).args[0], {status:'active',refresh:true})
+      assert.deepEqual(deck.allCases.items.map(c=>c.id), cases.filter(c=>c.status==='active').map(c=>c.id))
+      assert.ok(deck.cases.length<=48 && !deck.cases.some(c=>c.id==='extra-59'))
+      assert.deepEqual(await evaluate(`[document.querySelector('.dash-filter-bar [aria-selected=true]').textContent,
+        document.querySelector('.dash-search').value, document.querySelector('.dash-filter-toggle').getAttribute('aria-pressed'),
+        document.querySelector('.dash-scroll').scrollTop, document.querySelectorAll('.dash-list .case-card').length]`),
+        ['진행중','','false',0,65])
+      fs.writeFileSync(screenshot.replace('.png','-deck.png'),(await win.webContents.capturePage()).toPNG())
+      const firstList = deck.allCases
+      const previousSnapshot = deck
+      await evaluate(`smoke.click('.dash-filter-toggle')`)
+      await wait(()=>evaluate(`document.querySelectorAll('.dash-list .case-card').length===60`),'Desktop filter applies')
+      await evaluate(`smoke.click('.activity-item[title="할일"]')`)
+      await wait(()=>deck!==previousSnapshot && deck.mode==='todos','Switch away from the dashboard')
+      assert.deepEqual(deck.allCases,firstList,'Desktop filters and navigation must not change the deck')
+      openCases('second')
+      await wait(()=>deck.allCases?.requestId==='second' && deck.allCases.items.length===65,'Repeated deck press')
+      const pinned = deck.allCases
+      picker='normal'
+      win.webContents.send('deck:action',{type:'open_registered_case',windowId:win.id,requestId:'second',caseId:'extra-59'})
+      await wait(()=>pairs.has('extra-59') && deck.mode==='explorer','Open registered case beyond sidebar')
+      assert.deepEqual(deck.allCases,pinned,'Selecting a case must keep the active list and its order')
+      win.webContents.send('deck:action',{type:'open_registered_case',windowId:win.id,requestId:'second',caseId:'extra-58'})
+      await wait(()=>pairs.has('extra-58'),'Select another case from the deck while the explorer is open')
+      assert.deepEqual(deck.allCases,pinned)
+      win.webContents.send('js:tokenChanged')
+      await wait(()=>!deck.allCases,'Account change clears the pinned list')
       assert.deepEqual([...new Set(unexpected)],[])
       assert.deepEqual(rendererErrors,[])
-      console.log('CASE_APP_RESULT '+JSON.stringify({checks:31,ipcCalls:calls.length,rendererErrors,screenshot,isolatedAutomaticPersistence:true}))
+      console.log('CASE_APP_RESULT '+JSON.stringify({checks:44,ipcCalls:calls.length,rendererErrors,screenshot,isolatedAutomaticPersistence:true}))
       app.exit(0)
     } catch (error) {
       await capture()

@@ -9,6 +9,7 @@ const first = src.indexOf('function startDeckBridge(')
 assert.ok(first > 0)
 let handler
 const log = []
+const focused = []
 const createWindow = id => Object.assign(new EventEmitter(), {
   id, isDestroyed: () => false, isFocused: () => false,
   webContents: {isDestroyed: () => false, send: (channel, action) => log.push({id, channel, action})}
@@ -17,6 +18,7 @@ const a = createWindow(1), b = createWindow(2), ipcMain = new EventEmitter()
 const start = vm.runInNewContext(src.slice(first,src.indexOf('\n}', first)+2)+'\nstartDeckBridge', {
   http: {createServer(fn){handler = fn;return {on(){},listen(){},close(){}}}},
   electron: {BrowserWindow: {fromWebContents: sender => [a,b].find(w=>w.webContents === sender)}},
+  bringWindowToFront: win => focused.push(win.id),
   resolvePort: () => 17420, readJsonBody: async req=>req.body, sendJson: (resolve,status,body)=>resolve(body)
 })
 const stop = start({ipcMain,appVersion:'0.1.412'})
@@ -49,6 +51,24 @@ assert.equal((await request('/action',active)).ok,false)
 publish(b,'tab2','working')
 assert.equal((await request('/action',active)).ok,false)
 assert.equal(log.length,2)
+assert.equal((await request('/action',{type:'open_cases',requestId:'test',windowId:1})).ok,false)
+assert.equal((await request('/action',{type:'open_cases',requestId:'test',windowId:2})).ok,true)
+assert.equal(log.at(-1).action.type,'open_cases')
+const select = {type:'open_registered_case',requestId:'test',windowId:2,caseId:'registered-60'}
+const allCases = {requestId:'test',loading:false,items:Array.from({length:61},(_,i)=>({id:'registered-'+i,status:i?'active':'closed'}))}
+assert.equal((await request('/action',select)).ok,false)
+for (const list of [{...allCases,loading:true},{...allCases,error:'offline'},allCases]) {
+  ipcMain.emit('deck:state',{sender:b.webContents},{mode:'cases',allCases:list,board:{items:[]}})
+  assert.equal((await request('/action',select)).ok,list === allCases)
+}
+ipcMain.emit('deck:state',{sender:b.webContents},{mode:'explorer',allCases,board:{items:[]}})
+assert.equal((await request('/action',select)).ok,true,'A second case can be opened from the same deck page')
+assert.equal((await request('/action',{...select,windowId:1})).ok,false)
+assert.equal((await request('/action',{...select,caseId:'missing'})).ok,false)
+assert.equal((await request('/action',{...select,requestId:'stale'})).ok,false)
+assert.equal((await request('/action',{...select,caseId:'registered-0'})).ok,false)
+assert.deepEqual(focused,[2,2,2])
+assert.equal(log.at(-1).action.caseId,select.caseId)
 stop()
 assert.equal(b.listenerCount('focus'),0)
 assert.equal(ipcMain.listenerCount('deck:state'),0)

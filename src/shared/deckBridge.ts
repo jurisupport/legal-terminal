@@ -200,6 +200,13 @@ export interface DeckStateSnapshot {
   board: DeckBoardSnapshot
   todos?: DeckTodoSnapshot
   cases: DeckCaseItem[]
+  /** Active cases pinned to this window's deck across workspace changes. */
+  allCases?: {
+    requestId: string
+    items: { id: string; caseName: string; caseNumber: string; status: string }[]
+    loading: boolean
+    error?: string
+  }
   sessions: DeckTaskItem[]
   allLiveSessions: DeckTaskItem[]
   pendingPermissions: DeckPendingPermission[]
@@ -209,6 +216,8 @@ export interface DeckStateSnapshot {
 export type DeckActionCommand =
   | { type: 'focus_window' }
   | { type: 'focus_case'; caseId: string }
+  | { type: 'open_cases'; windowId: number; requestId: string }
+  | { type: 'open_registered_case'; caseId: string; windowId: number; requestId: string }
   | { type: 'next_attention' }
   | { type: 'acknowledge_all_attention' }
   | {

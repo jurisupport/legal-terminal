@@ -1,3 +1,4 @@
+import { watchPageBoundary } from '../utils/pageBoundary'
 import { ReadButton } from '../ReadAloud'
 import type { DictationProvider } from '../../../shared/dictation'
 import { normalizeMediaSelection, mediaSelectionKey } from '../../../shared/media'
@@ -2364,6 +2365,7 @@ export default function AgentPanel({
     creation: null as Promise<{ ok: boolean; error?: string }> | null
   }), [id, provider])
   const scrollRef = useRef<HTMLDivElement>(null)
+  useEffect(() => visible ? watchPageBoundary(scrollRef.current) : undefined, [visible])
   const shouldFollowTimelineRef = useRef(true)
   const showNewOutputNoticeRef = useRef(false)
   const timelineUserScrollRef = useRef(false)

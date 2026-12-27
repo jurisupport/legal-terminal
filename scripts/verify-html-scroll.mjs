@@ -20,6 +20,7 @@ assert.equal(declarations.includes('function HtmlView'), true)
 const source = String.raw`
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import DOMPurify from 'dompurify'
+import { watchPageBoundary } from './src/renderer/src/utils/pageBoundary'
 import { ReadButton } from './src/renderer/src/ReadAloud'
 import { createRoot } from 'react-dom/client'
 import './src/renderer/src/styles.css'
@@ -90,6 +91,16 @@ window.uiCheck = async (crossOriginUrl) => {
   frame().contentWindow.scrollTo(230, 2400)
   await wait(() => saved?.top === 2400 && saved?.left === 230)
   const before = pos()
+  const view = frame().contentWindow
+  const step = view.innerHeight - 80
+  view.document.body.dispatchEvent(new view.WheelEvent('wheel', { deltaY: step, bubbles: true }))
+  view.scrollBy(0, step)
+  await wait(() => document.querySelector('.page-boundary'))
+  const line = document.querySelector('.page-boundary')
+  const expectedTop = frame().getBoundingClientRect().top + frame().clientTop + 80
+  check(Math.abs(line.getBoundingClientRect().top - expectedTop) < 2, 'HTML marker uses the frame offset and actual overlap')
+  view.scrollTo(before.left, before.top)
+  await wait(() => saved?.top === before.top && !line.isConnected)
   check(frame().getAttribute('sandbox') === 'allow-same-origin', 'Iframe remains script-disabled')
   await refresh(original.replace('문단 149', '수정된 문단 149'), '수정된 문단 149')
   same(before, 'Remote refresh preserves vertical and horizontal offsets')

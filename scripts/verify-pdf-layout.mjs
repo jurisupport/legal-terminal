@@ -20,7 +20,7 @@ assert.doesNotMatch(
 
 assert.match(
   app,
-  /display:\s*doc\.id === activeDocForPane\?\.id \? 'flex' : 'none'/,
+  /display:\s*!canCompareGroup && doc\.id === activeDocForPane\?\.id \? 'flex' : 'none'/,
   'active mounted document tabs must keep doc-content as a flex container'
 )
 
