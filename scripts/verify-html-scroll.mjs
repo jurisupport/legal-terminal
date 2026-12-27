@@ -90,7 +90,6 @@ window.uiCheck = async (crossOriginUrl) => {
   await mount()
   frame().contentWindow.scrollTo(230, 2400)
   await wait(() => saved?.top === 2400 && saved?.left === 230)
-  await nextPaint()
   const before = pos()
   stage = 'page boundary'
   const view = frame().contentWindow

@@ -36,10 +36,16 @@ export function watchPageBoundary(viewport: HTMLElement | null): (() => void) | 
     marker.setAttribute('aria-hidden', 'true')
     const controller = new AbortController()
     const { signal } = controller
-    let timer = window.setTimeout(clear, 250)
+    // Hidden or busy windows can take longer than 250 ms to deliver their
+    // first scroll event. Start the no-movement timeout after the next paint.
+    let timer: number | undefined
+    const frameId = window.requestAnimationFrame(() => {
+      if (!marker.isConnected) timer = window.setTimeout(clear, 250)
+    })
 
     function clear(): void {
       controller.abort()
+      window.cancelAnimationFrame(frameId)
       window.clearTimeout(timer)
       marker.remove()
       dismiss = undefined
