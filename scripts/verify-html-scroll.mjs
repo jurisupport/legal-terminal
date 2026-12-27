@@ -90,13 +90,20 @@ window.uiCheck = async (crossOriginUrl) => {
   await mount()
   frame().contentWindow.scrollTo(230, 2400)
   await wait(() => saved?.top === 2400 && saved?.left === 230)
+  await nextPaint()
   const before = pos()
+  stage = 'page boundary'
   const view = frame().contentWindow
-  const step = view.innerHeight - 80
+  // innerHeight includes the horizontal scrollbar on Windows.
+  const height = view.document.scrollingElement.clientHeight
+  const step = height - 80
   view.document.body.dispatchEvent(new view.WheelEvent('wheel', { deltaY: step, bubbles: true }))
+  // A previous gesture may end after the new wheel but before its first move.
+  view.document.dispatchEvent(new view.Event('scrollend'))
   view.scrollBy(0, step)
-  await wait(() => document.querySelector('.page-boundary'))
+  await wait(() => saved?.top === before.top + step)
   const line = document.querySelector('.page-boundary')
+  check(!!line, 'A pending scrollend cannot clear the new boundary', JSON.stringify({height, step, top: view.scrollY, before}))
   const expectedTop = frame().getBoundingClientRect().top + frame().clientTop + 80
   check(Math.abs(line.getBoundingClientRect().top - expectedTop) < 2, 'HTML marker uses the frame offset and actual overlap')
   view.scrollTo(before.left, before.top)

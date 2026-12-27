@@ -280,7 +280,7 @@ async function checkInteraction({ root, temp, output, channels }) {
       const p = document.querySelector('.agent-timeline'), r = p.getBoundingClientRect()
       const mark = document.querySelector('.page-boundary')
       return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
-        top: p.scrollTop, height: p.clientHeight, line: mark?.getBoundingClientRect().top - r.top,
+        top: p.scrollTop, height: p.clientHeight, bottom: p.scrollHeight - p.clientHeight, line: mark?.getBoundingClientRect().top - r.top,
         header: [...p.querySelectorAll('.agent-msg.user')].at(-1).getBoundingClientRect().bottom - r.top }
     `)
     w.webContents.debugger.attach('1.3')
@@ -290,6 +290,9 @@ async function checkInteraction({ root, temp, output, channels }) {
       await w.webContents.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseWheel',
         x, y, deltaX: 0, deltaY: direction * (height - 80) })
       await wait(`document.querySelectorAll('.page-boundary').length === 1 && document.querySelector('.page-boundary').dataset.direction === '${direction > 0 ? 'down' : 'up'}'`)
+      // Wait for the native wheel animation to reach its clamped destination.
+      const destination = Math.min(before.bottom, Math.max(0, before.top + direction * (height - 80)))
+      await wait(`Math.abs(document.querySelector('.agent-timeline').scrollTop - ${destination}) < 2`)
       const after = await geometry()
       const edge = direction > 0 ? height : before.header
       check(Math.abs(after.line - (edge + before.top - after.top)) < 2, 'page marker must match the prior visible edge')

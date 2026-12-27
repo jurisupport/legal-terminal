@@ -25,7 +25,7 @@ legal-terminal은 사건 폴더, 전자소송기록 뷰어, 문서 에디터, AI
 | **일반 질문** | 사건을 선택하지 않고 질문하거나 글을 다듬을 때 | 앱 시작 시 열린 대화창 또는 사이드바 **일반 질문** |
 | **개별 사건** | 한 사건의 기록을 검토하고 서면을 작성할 때 | **사건 추가** 또는 사건 목록 |
 
-[빠른 설치](#빠른-설치) · [처음 쓰는 순서](#처음-쓰는-순서) · [문서 인용](#문서-인용) · [v0.1.419 주요 변경](#이번-업데이트)
+[빠른 설치](#빠른-설치) · [처음 쓰는 순서](#처음-쓰는-순서) · [문서 인용](#문서-인용) · [v0.1.420 주요 변경](#이번-업데이트)
 
 ## 미디어 작업
 
@@ -211,7 +211,7 @@ JuriSupport에 연결하면 등록된 사건·기일·당사자·할일을 가�
 
 ## 이번 업데이트
 
-[v0.1.419 다운로드](https://github.com/jurisupport/legal-terminal/releases/tag/v0.1.419) · [이전 버전과 변경 사항 비교](https://github.com/jurisupport/legal-terminal/compare/v0.1.418...v0.1.419)
+[v0.1.420 다운로드](https://github.com/jurisupport/legal-terminal/releases/tag/v0.1.420) · [이전 버전과 변경 사항 비교](https://github.com/jurisupport/legal-terminal/compare/v0.1.418...v0.1.420)
 
 - **울란지 D200**의 10번 ‘사건’을 길게 누르면 JuriSupport의 진행 중인 사건을 모두 불러옵니다. 최근에 열지 않은 사건과 할 일이 없는 사건도 포함합니다. 종결·보관 사건은 제외합니다.
 - **3번·8번**으로 이전·다음 쪽을 봅니다. 사건을 열어도 덱의 목록과 현재 쪽이 유지되어 바로 다른 사건을 선택할 수 있습니다. 10번을 짧게 누르면 덱이 사이드바 목록으로 돌아갑니다. 이 기능은 10번에 ‘길게 진행 사건’이 표시되는 덱 프로그램에서 동작합니다.
@@ -292,12 +292,12 @@ legal-terminal의 Claude Agent는 Claude Code 기반으로 동작합니다. [`ju
 
 ## 개발
 
-이 README의 사용자 기능 설명은 **배포 v0.1.419 기준**입니다. 같은 소스로 실행하려면 해당 릴리스 태그를 사용합니다.
+이 README의 사용자 기능 설명은 **배포 v0.1.420 기준**입니다. 같은 소스로 실행하려면 해당 릴리스 태그를 사용합니다.
 
 ```bash
 git clone https://github.com/jurisupport/legal-terminal.git
 cd legal-terminal
-git switch --detach v0.1.419
+git switch --detach v0.1.420
 npm ci
 npm run dev
 ```

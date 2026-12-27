@@ -51,6 +51,7 @@ export function watchPageBoundary(viewport: HTMLElement | null): (() => void) | 
     window.addEventListener('keydown', clear, { signal, capture: true })
     scrollTarget.addEventListener('scroll', () => {
       const delta = pane.scrollTop - start
+      if (!delta && !marker.isConnected) return
       if (!delta || (delta > 0) !== down || !viewport.isConnected) return clear()
       const rect = viewport.getBoundingClientRect()
       const y = Math.max(down ? coveredTop(pane) : 0, Math.min(height, edge - delta))
@@ -61,11 +62,12 @@ export function watchPageBoundary(viewport: HTMLElement | null): (() => void) | 
         document.body.append(marker)
         window.clearTimeout(timer)
         timer = window.setTimeout(clear, 1650)
+        // Ignore a prior scrollend queued before this wheel actually moved the pane.
+        scrollTarget.addEventListener('scrollend', () => {
+          scrollTarget.addEventListener('scroll', clear, { signal })
+        }, { once: true, signal })
       }
     }, { signal })
-    scrollTarget.addEventListener('scrollend', () => {
-      scrollTarget.addEventListener('scroll', clear, { signal })
-    }, { once: true, signal })
   }
 
   // Capture before Chromium's compositor applies the scroll. A passive listener
