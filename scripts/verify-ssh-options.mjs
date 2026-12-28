@@ -92,7 +92,8 @@ const indexSource = await readFile(new URL('../src/main/index.ts', import.meta.u
 const sshSource = await readFile(new URL('../src/main/ssh.ts', import.meta.url), 'utf8')
 
 assert.match(agentSource, /sshArgs\(session\.ssh, \{ usage: 'interactive' \}\), remoteCodexCommand/)
-assert.match(agentSource, /sshArgs\(ssh, \{ usage: 'interactive' \}\), remoteClaudeCommand/)
+assert.match(agentSource, /function remoteOptions\([^]*?sshArgs: sshArgs\(session\.ssh, \{ usage: 'interactive' \}\)/)
+assert.match(agentSource, /new RemoteAgentTransport\(\{ \.\.\.remoteOptions\(session\),\s*[^\n]*command: remoteClaudeCommand\(session\)/)
 assert.match(ptySource, /usage: 'interactive'/)
 assert.match(indexSource, /disposeSshControlMasters\(\)/)
 assert.match(sshSource, /command -v mdfind/)

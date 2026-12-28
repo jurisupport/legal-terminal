@@ -39,7 +39,7 @@ const context = vm.createContext({
   sshErrorMessage: error => error.message,
   asRecord: value => value && typeof value === 'object' ? value : undefined,
   stringValue: value => typeof value === 'string' ? value : undefined,
-  sshBin: 'ssh', sshArgs: () => [], remoteClaudeAuthStatusCommand: () => 'remote auth status',
+  sshBin: 'ssh', sshArgs: (_ssh, opts) => opts?.controlMaster ? ['ControlMaster=auto'] : [], remoteClaudeAuthStatusCommand: () => 'remote auth status',
   remoteClaudeAuthCommand: () => 'remote auth login', stopClaudeAuthCallbackForward() {},
   emitCurrentSessionStatus() {},
   handleAssistantMessage() {}, handleResultMessage() {}, emitProcessEvent() {},
@@ -184,6 +184,33 @@ const sshOpenCount = browserRequests.length
 sshLogin.stdout.emit('data', Buffer.from('__LT_CLAUDE_AUTH_PID__=42\r\n'))
 sshLogin.stdout.emit('data', Buffer.from(loginUrl + ' Paste code here if prompted > '))
 assert.deepEqual(browserRequests.slice(sshOpenCount), [{ url: loginUrl, activate: true }], 'manual SSH login opens immediately without waiting for port forwarding')
+sshLogin.emit('close', 0)
+launches.at(-1).child.stdout.emit('data', Buffer.from('{"loggedIn":true}'))
+launches.at(-1).child.emit('close', 0)
+
+const shortUrl = 'https://claude.ai/oauth/authorize?z-' + 'aB_7-'.repeat(8) + 'abc'
+for (const invalid of [shortUrl.slice(0, -1), shortUrl + 'x', shortUrl + '&extra=1', shortUrl + '#fragment',
+  shortUrl.replace('claude.ai', 'example.org'), shortUrl.replace('https:', 'http:'), shortUrl.replace('z-', 'x-')]) {
+  assert.equal(context.isCompleteClaudeAuthUrl(invalid), false)
+}
+assert.equal(context.startAgentAuthLogin(remote.id).ok, true)
+const shortLogin = launches.at(-1)
+const shortOpens = browserRequests.length
+shortLogin.child.stdout.emit('data', Buffer.from('__LT_CLAUDE_AUTH_PID__=43\r\nIf the browser didn\'t open, visit:\r\n' + shortUrl.slice(0, -4)))
+assert.equal(browserRequests.length, shortOpens)
+shortLogin.child.stdout.emit('data', Buffer.from(shortUrl.slice(-4) + '\r\nPaste code here if prompted > '))
+shortLogin.child.stderr.emit('data', Buffer.from(shortUrl + '\n'))
+assert.deepEqual(browserRequests.slice(shortOpens), [{ url: shortUrl, activate: true }], 'open a complete short Claude link only once')
+assert.ok(events.some(event => event.sessionId === remote.id && event.urls?.[0] === shortUrl))
+assert.ok(shortLogin.args[1].includes('none') && !shortLogin.args[1].includes('ControlMaster=auto'), 'keep login independent of shared SSH sessions')
+shortLogin.child.emit('close', 255)
+const failure = events.findLast(event => event.type === 'auth:done')
+assert.equal(failure.ok, false)
+assert.match(failure.message, /SSH.*\/login/)
+launches.at(-1).child.emit('close', 1)
+assert.equal(context.startAgentAuthLogin(remote.id).ok, true)
+launches.at(-1).child.stdout.emit('data', Buffer.from('__LT_CLAUDE_AUTH_PID__=44\n' + shortUrl + '\n'))
+assert.equal(browserRequests.length, shortOpens + 2, 'a new login can open the browser after SSH disconnects')
 assert.match(panel, /const usesAgentAuth = provider === 'claude' \|\| provider === 'codex'/)
 
 const require = createRequire(import.meta.url)

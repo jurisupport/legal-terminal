@@ -1073,6 +1073,8 @@ function completeAuthOutputLines({ buffer = '', chunk = '' } = {}) {
 }
 
 function isCompleteClaudeAuthUrl(value = '') {
+  // Claude Code also prints an opaque sign-in link without named OAuth parameters.
+  if (/^https:\/\/claude\.ai\/oauth\/authorize\?z-[A-Za-z0-9_-]{43}$/.test(value)) return true
   try {
     const url = new URL(value)
     if (url.protocol !== 'https:' || url.username || url.password || url.port) return false
@@ -1148,7 +1150,8 @@ function openClaudeAuthUrls(session: AgentSession, urls: string[]): void {
   const authProcess = session.authProcess
   execFile(
     sshBin,
-    [...sshArgs(session.ssh), remoteClaudeAuthPortCommand(session.authRemotePid)],
+    // Only this probe and its subsequent -O forward/cancel commands share a socket.
+    [...sshArgs(session.ssh, { controlMaster: true }), remoteClaudeAuthPortCommand(session.authRemotePid)],
     { windowsHide: true, timeout: 5_000, env: cleanEnv(), encoding: 'utf8' },
     (portError, stdout) => {
       if (!authProcess || session.authProcess !== authProcess) {
@@ -5305,7 +5308,9 @@ export function startAgentAuthLogin(sessionId: string): AgentCommandResult {
       proc = spawn(
         sshBin,
         [
-          ...sshArgs(session.ssh, { batchMode: false, tty: true, controlMaster: true }),
+          // Closing a shared connection must not interrupt a pending browser login.
+          ...(process.platform === 'win32' ? [] : ['-S', 'none']),
+          ...sshArgs(session.ssh, { batchMode: false, tty: true }),
           remoteClaudeAuthCommand()
         ],
         {
@@ -5376,7 +5381,11 @@ export function startAgentAuthLogin(sessionId: string): AgentCommandResult {
       sessionId: session.id,
       ok,
       exitCode: code,
-      message: ok ? `${label} 로그인이 완료되었습니다.` : `${label} 로그인 종료: code=${code ?? 'unknown'}`
+      message: ok
+        ? `${label} 로그인이 완료되었습니다.`
+        : session.source === 'ssh' && session.provider === 'claude' && code === 255
+          ? 'SSH 연결이 종료되었습니다(255). 연결을 확인한 뒤 /login으로 새 인증 주소를 받아 주세요.'
+          : `${label} 로그인 종료: code=${code ?? 'unknown'}`
     })
     if (ok) {
       emitAuthStatus(session, 'authenticated', `${label} 로그인이 완료되었습니다.`)
