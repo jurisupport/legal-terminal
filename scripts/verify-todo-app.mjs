@@ -171,6 +171,31 @@ function runApp({ root, temp, chosenDir, screenshot }) {
       await wait(() => evaluate(`!document.querySelector('.todo-work-pane')`), 'Switch away from todos unmounts pane')
       await evaluate(`smoke.click('.activity-item[title="할일"]')`)
       await wait(() => evaluate(`document.querySelectorAll('.todo-card').length === 3 && Math.abs((document.querySelector('.todo-work-pane')?.scrollTop ?? 0) - ${savedScroll}) <= 2`), 'Todo pane restores scroll position after returning from another tab')
+      const requestNewTodo = async () => {
+        win.webContents.send('deck:action', { type: 'todo_create' })
+        await wait(() => evaluate(`document.activeElement?.matches('.todo-create-input') && document.querySelectorAll('.todo-card').length === 3`), 'Deck focuses the independent todo form with all open tasks visible')
+      }
+      await evaluate(`smoke.click('.activity-item[title="사건"]')`)
+      await wait(() => evaluate(`!document.querySelector('.todo-work-pane')`), 'Leave dashboard before a new todo request')
+      await requestNewTodo()
+      await evaluate(`(() => {
+        const setValue = (selector, text) => {
+          const input = document.querySelector(selector)
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, text)
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        }
+        setValue('.todo-create-input', '작성 중인 제목')
+        setValue('.todo-dash .dash-search', '검색 결과 없음')
+        document.querySelector('.todo-dash .dash-search').focus()
+      })()`)
+      await wait(() => evaluate(`!document.querySelector('.todo-card')`), 'Dashboard search hides all tasks')
+      await requestNewTodo()
+      assert.equal(await evaluate(`document.activeElement.value`), '작성 중인 제목', 'Repeated requests preserve unsaved input')
+      assert.equal(calls.some(call => call.channel === 'todo:create'), false, 'Opening the form never submits a task')
+      win.webContents.send('deck:action', { type: 'todo_start', todoId: 'undated' })
+      await wait(() => evaluate(`document.querySelectorAll('.todo-card').length === 1 && document.querySelector('.todo-card').textContent.includes('기한 없는 할일')`), 'Open an unlinked item by title')
+      win.webContents.send('deck:action', { type: 'open_todos', filter: 'open' })
+      await wait(() => evaluate(`document.querySelectorAll('.todo-card').length === 3`), 'Open all clears stale dashboard filters')
       await checkRemovedActions()
       assert.equal(calls.some(call => call.channel === 'fs:mkdir'), false)
       assert.deepEqual(fs.readdirSync(chosenDir), ['existing.txt'])

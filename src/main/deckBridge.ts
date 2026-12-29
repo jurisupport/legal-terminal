@@ -95,7 +95,7 @@ export function startDeckBridge(opts: DeckBridgeOptions): () => void {
       win.on('focus', focus)
       win.once('closed', close)
     }
-    states.set(win, { ...snapshot, windowId: win.id, appVersion: opts.appVersion })
+    states.set(win, { ...snapshot, todoControls: true, windowId: win.id, appVersion: opts.appVersion })
     if (!owner || win.isFocused()) owner = win
   }
   opts.ipcMain.on('deck:state', onState)
@@ -109,6 +109,22 @@ export function startDeckBridge(opts: DeckBridgeOptions): () => void {
     const latestState = win && states.get(win)
     if (!win || win.isDestroyed() || !latestState || win.webContents.isDestroyed()) {
       return { ok: false, error: 'workspace unavailable' }
+    }
+    if (action.type === 'todo_create' || action.type === 'todo_run_ai' ||
+        action.type === 'todo_start' || action.type === 'todo_manual_next' ||
+        action.type === 'todo_set_status' || action.type === 'open_todos') {
+      const requireWindow = action.type === 'todo_run_ai' || action.type === 'todo_create'
+      if ((requireWindow || action.windowId !== undefined) && action.windowId !== win.id) {
+        return { ok: false, error: 'workspace changed' }
+      }
+      if (action.type !== 'open_todos' && action.type !== 'todo_create') {
+        const { todoId } = action
+        const todos = latestState.todos
+        if (!todos || todos.error || !todos.hasToken ||
+            !todos.items.some(t => t.id === todoId && t.status !== 'completed')) {
+          return { ok: false, error: 'todo changed' }
+        }
+      }
     }
     if (action.type === 'open_cases' && (action.windowId !== win.id ||
         typeof action.requestId !== 'string' || !action.requestId || action.requestId.length > 128)) {
@@ -183,6 +199,8 @@ export function startDeckBridge(opts: DeckBridgeOptions): () => void {
       action.type === 'todo_start' ||
       action.type === 'todo_manual_next' ||
       action.type === 'todo_start_ai' ||
+      action.type === 'todo_run_ai' ||
+      action.type === 'todo_create' ||
       action.type === 'open_todos'
 
     if (shouldFocusWindow) {
@@ -223,6 +241,11 @@ export function startDeckBridge(opts: DeckBridgeOptions): () => void {
     }
 
     if (method === 'POST' && url === '/action') {
+      // The hardware client posts JSON directly. Browser pages must not trigger agent runs.
+      if (req.headers.origin || req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+        sendJson(res, 403, { ok: false, error: 'invalid deck request' })
+        return
+      }
       void readJsonBody(req)
         .then((body) => {
           const result = dispatchAction(body as DeckActionCommand)

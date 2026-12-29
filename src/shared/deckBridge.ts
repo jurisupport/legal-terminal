@@ -109,7 +109,7 @@ export function buildDeckBoardSnapshot(
   quickFilter: SessionBoardQuickFilter,
   includesWorkLog: boolean
 ): DeckBoardSnapshot {
-  // 덱에서 완료 목록도 페이지 단위로 조회하므로 세 상태 모두 전달한다.
+  // 완료 처리 결과와 현재 탭의 완료 여부를 확인할 수 있도록 세 상태를 전달한다.
   const cards = items.map((item) => ({
     key: item.key,
     overrideKey: item.overrideKey,
@@ -157,9 +157,11 @@ export interface DeckTodoItem {
   reviewAt?: string
   waitingFor?: string
   reasons: string[]
+  overdueDays?: number
   isOverdue: boolean
   isToday: boolean
   isReviewDue: boolean
+  isImportant: boolean
   isFocus: boolean
   isAttention: boolean
   isCurrentCase: boolean
@@ -198,6 +200,7 @@ export interface DeckStateSnapshot {
   activeSessionStatus: string | null
   totalNoticeCount: number
   board: DeckBoardSnapshot
+  todoControls?: boolean
   todos?: DeckTodoSnapshot
   cases: DeckCaseItem[]
   /** Active cases pinned to this window's deck across workspace changes. */
@@ -258,11 +261,13 @@ export type DeckActionCommand =
   | { type: 'toggle_board'; view?: SessionBoardView }
   | { type: 'board_set_filter'; quickFilter: SessionBoardQuickFilter }
   | (SessionBoardTarget & { type: 'board_toggle_done'; done: boolean; windowId?: number; activeOnly?: boolean })
-  | { type: 'todo_start'; todoId: string }
-  | { type: 'todo_set_status'; todoId: string; status: 'pending' | 'in_progress' | 'completed' }
-  | { type: 'todo_manual_next'; todoId: string }
+  | { type: 'todo_start'; windowId?: number; todoId: string }
+  | { type: 'todo_set_status'; windowId?: number; todoId: string; status: 'pending' | 'in_progress' | 'completed' }
+  | { type: 'todo_manual_next'; windowId?: number; todoId: string }
+  | { type: 'todo_create'; windowId: number }
+  | { type: 'todo_run_ai'; windowId: number; todoId: string }
   | { type: 'todo_start_ai'; todoId: string }
-  | { type: 'open_todos'; filter?: TodoFilter }
+  | { type: 'open_todos'; windowId?: number; filter?: TodoFilter }
 
 export const DECK_BOARD_CONTROL_EVENT = 'lt:deck-board-control'
 export const DECK_BOARD_STATE_EVENT = 'lt:deck-board-state'

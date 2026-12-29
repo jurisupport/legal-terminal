@@ -140,7 +140,7 @@ import TodayTodos from './dashboard/TodayTodos'
 import TodoSummary, { TodoHeaderBadge } from './dashboard/TodoSummary'
 import TodoSidebar from './dashboard/TodoSidebar'
 import { ManualNextTodoDialog, TodoResolution } from './dashboard/TodoDetails'
-import { applyTodoStatusChange, hasKnownOpenChildren } from './dashboard/TodoStatusButtons'
+import { applyTodoStatusChange, hasKnownOpenChildren, isOpenTodoStatus } from './dashboard/TodoStatusButtons'
 import { buildCaseManagement, emptyCaseManagementUi, taskReasons } from '../../shared/caseManagement'
 import { todoAgentPrompt } from '../../shared/agentTodo'
 import { useTodoSnapshot, type TodoSnapshot } from './dashboard/useTodoSnapshot'
@@ -468,6 +468,7 @@ type SaveDirtyDocResult = { ok: true } | { ok: false; error: string }
 interface TermTab {
   todoManagement?: boolean
   selectedTaskId?: string
+  deckTaskId?: string
   contextKind?: AgentContextKind
   projectId?: string
   id: string
@@ -7984,6 +7985,8 @@ export default function App(): JSX.Element {
   const todoSnapshot = useTodoSnapshot(todoNonce)
   const caseUi = useCaseManagementUi(todoSnapshot)
   const taskStartPending = useRef(false)
+  const deckRunPending = useRef(false)
+  const deckAgentReady = useRef(new Map<string, (error?: string) => void>())
   const [todoCaseFilter, setTodoCaseFilter] = useState('')
   const [todoFolderLinks, setTodoFolderLinks] = useState<Record<string, TodoFolderLink>>({})
   const todoFolderLinksRef = useRef<Record<string, TodoFolderLink>>({})
@@ -8097,14 +8100,14 @@ export default function App(): JSX.Element {
     const selectionFor = (caseId?: string): string | undefined => {
       const id = caseId && caseUi.state!.ui.selectedTaskByCase[caseId]
       return id && todoSnapshot.todos!.some((todo) => todo.id === id && todo.caseId === caseId &&
-        todo.type !== 'memo' && ['pending', 'in_progress'].includes(todo.status)) ? id : undefined
+        todo.type !== 'memo' && isOpenTodoStatus(todo.status)) ? id : undefined
     }
     const folderSelectionFor = (existingTaskId?: string, folderPath?: string): string | undefined => {
       if (!existingTaskId || !folderPath) return undefined
       const linked = todoFolderLinks[existingTaskId]
       if (!linked || !sameTodoFolderPath(linked.path, folderPath)) return undefined
       return todoSnapshot.todos!.some((todo) => todo.id === existingTaskId && !todo.caseId &&
-        todo.type !== 'memo' && ['pending', 'in_progress'].includes(todo.status)) ? existingTaskId : undefined
+        todo.type !== 'memo' && isOpenTodoStatus(todo.status)) ? existingTaskId : undefined
     }
     const nextTermSelection = (tab: TermTab): string | undefined =>
       tab.jsId
@@ -8119,6 +8122,7 @@ export default function App(): JSX.Element {
   }, [caseUi.state, todoSnapshot.todos, todoSnapshot.error, todoFolderLinks, termTabs, caseTabs])
   const [todoFilter, setTodoFilter] = useState<TodoFilter>('open')
   const [todoFilterNonce, setTodoFilterNonce] = useState(0)
+  const deckTodoRequest = useRef<{ create?: boolean; search?: string } | null>(null)
   const [contextAppVersion, setContextAppVersion] = useState<string>()
   const [hearingSummary, setHearingSummary] = useState<{todayCount: number; weekCount: number; fetchedAt: string} | null>(null)
   const [summaryHearingsError, setSummaryHearingsError] = useState('')
@@ -8176,6 +8180,7 @@ export default function App(): JSX.Element {
     })
   }, [deckCasesRequest])
   useEffect(() => {
+    if (mode !== 'todos') deckTodoRequest.current = null
     if (mode !== 'cases') {
       setDeckCasesRequest('')
       setDeckCaseList(current => current?.loading ? undefined : current)
@@ -8188,6 +8193,7 @@ export default function App(): JSX.Element {
   useEffect(() => {
     const onTokenUpdated = (): void => {
       todoViewStateRef.current = null
+      deckTodoRequest.current = null
       casesViewStateRef.current = null
       setDeckCasesRequest('')
       setDeckCaseList(undefined)
@@ -8251,8 +8257,7 @@ export default function App(): JSX.Element {
     setSidebarView('files')
     setMode('todos')
   }
-  const sendTodoToWorkBoard = (todo: JsTodo): void => {
-    const linkedFolder = todoFolderLinksRef.current[todo.id]
+  const todoWorkPrompt = (todo: JsTodo, linkedFolder?: TodoFolderLink): string => {
     const caseInfo = [todo.court, todo.caseNumber, todo.caseName, todo.client].filter(Boolean).join(' · ')
     const recentProgress = todo.progress?.at(-1)?.text
     const lines = [
@@ -8266,7 +8271,11 @@ export default function App(): JSX.Element {
       todo.notes?.trim() ? `- 메모:\n${todo.notes.trim()}` : '',
       recentProgress ? `- 최근 진행 기록: ${recentProgress}` : ''
     ].filter((line, i) => line || i === 1)
-    const seedText = lines.join('\n').trim()
+    return lines.join('\n').trim()
+  }
+  const sendTodoToWorkBoard = (todo: JsTodo): void => {
+    const linkedFolder = todoFolderLinksRef.current[todo.id]
+    const seedText = todoWorkPrompt(todo, linkedFolder)
     const seedIntoTab = (tab?: TermTab): void => {
       if (!tab) return
       setAgentDrafts((current) => ({
@@ -8326,13 +8335,13 @@ export default function App(): JSX.Element {
     if (currentCase?.meta?.jsId) {
       const id = caseUi.state?.ui.selectedTaskByCase[currentCase.meta.jsId]
       return todos.find((todo) => todo.id === id && todo.caseId === currentCase.meta!.jsId &&
-        todo.type !== 'memo' && ['pending', 'in_progress'].includes(todo.status))
+        todo.type !== 'memo' && isOpenTodoStatus(todo.status))
     }
     if (currentCase?.drafts && !currentCase.meta?.jsId && currentCase.meta?.contextKind !== 'project') {
       const selectedId = activeCaseWorkspaceTab?.selectedTaskId
       if (selectedId) {
         const picked = todos.find((todo) => todo.id === selectedId && !todo.caseId &&
-          todo.type !== 'memo' && ['pending', 'in_progress'].includes(todo.status) &&
+          todo.type !== 'memo' && isOpenTodoStatus(todo.status) &&
           sameTodoFolderPath(todoFolderLinks[todo.id]?.path, currentCase.drafts))
         if (picked) return picked
       }
@@ -9825,7 +9834,7 @@ export default function App(): JSX.Element {
       if (account !== todoAccountGeneration.current) return null
       if (!live.ok || !live.todo) throw new Error(live.error || '현재 할일을 확인하지 못했습니다.')
       const task = live.todo
-      if (task.type === 'memo' || !['pending', 'in_progress'].includes(task.status)) {
+      if (task.type === 'memo' || !isOpenTodoStatus(task.status)) {
         todoSnapshot.refresh()
         throw new Error('이미 처리되었거나 변경된 할일입니다. 목록을 다시 확인해 주세요.')
       }
@@ -9868,6 +9877,87 @@ export default function App(): JSX.Element {
       todoSnapshot.refresh()
       return { tab, task }
     } finally { taskStartPending.current = false }
+  }
+
+  async function runDeckTodo(todo: JsTodo): Promise<void> {
+    // A case's selectedTaskId can change while another task is running.
+    if (deckRunPending.current || termTabsRef.current.some((term) =>
+      term.deckTaskId === todo.id && (Date.now() - (term.createdAt ?? 0) < 3000 ||
+        ['working', 'question'].includes(termStatusRef.current.get(term.id) ?? '')))) {
+      appToast('이미 AI 작업을 시작했거나 준비 중입니다.', 'info')
+      return
+    }
+    const account = todoAccountGeneration.current
+    const folder = !todo.caseId ? todoFolderLinksRef.current[todo.id] : undefined
+    deckRunPending.current = true
+    try {
+      const opened = todo.caseId || folder ? await openTaskWorkspace(todo) : null
+      if ((todo.caseId || folder) && !opened) throw new Error('작업환경을 확인한 뒤 다시 실행해 주세요.')
+      const live = opened ? { ok: true, todo: opened.task } : await window.lt.todo.get(todo.id)
+      if (account !== todoAccountGeneration.current) return
+      const task = live.ok && live.todo
+      if (!task || task.id !== todo.id || task.type === 'memo' || !isOpenTodoStatus(task.status) ||
+        (task.caseId || '') !== (todo.caseId || '') || task.title !== todo.title ||
+        (folder && !sameTodoFolderPath(folder.path, opened?.tab.drafts))) {
+        todoSnapshot.refresh()
+        throw new Error('할일 또는 연결된 사건이 변경되었습니다. 목록을 다시 확인해 주세요.')
+      }
+
+      // Use a fresh conversation so a hardware press can never send an existing draft or queue into an unrelated run.
+      let agent: TermTab
+      if (opened) {
+        agent = createInlineAgent(opened.tab.id, 'left')
+      } else {
+        if (!generalChatDirectory) throw new Error('일반 질문 폴더가 준비되지 않았습니다.')
+        const profileId = caseOpenProfileId(caseOpenTarget)
+        const profile = sshProfiles.find((item) => item.id === profileId)
+        if (profileId && !profile) throw new Error('일반 질문의 원격 연결 설정을 확인해 주세요.')
+        agent = profile
+          ? createRemoteCase(profile, generalChatDirectory, '일반 질문', { contextKind: 'folder' }, undefined, 'right', 'agent',
+            agentDefaultProvider === 'antigravity' ? 'antigravity' : 'claude')
+          : createCase(generalChatDirectory, '일반 질문', undefined, undefined, { contextKind: 'folder' })
+      }
+      setMode('explorer')
+      setTermTabs((tabs) => tabs.map((t) => t.id === agent.id
+        ? { ...t, selectedTaskId: opened ? task.id : undefined, deckTaskId: task.id, title: task.title } : t))
+      await new Promise<void>((resolve, reject) => {
+        const done = (error?: string): void => {
+          window.clearTimeout(timer)
+          deckAgentReady.current.delete(agent.id)
+          if (error) reject(new Error(error))
+          else resolve()
+        }
+        const timer = window.setTimeout(() => done('AI 연결 시간이 초과되었습니다. 연결 상태를 확인해 주세요.'), 20000)
+        deckAgentReady.current.set(agent.id, done)
+      })
+      if (account !== todoAccountGeneration.current) return
+      const target = termTabsRef.current.find((tab) => tab.id === agent.id)
+      const actions = inlineActionsRef.current.get(agent.id)
+      const expectedCase = opened?.tab.id ?? agent.caseTabId
+      if (!target || !actions?.broadcast || hasLocalTermWork(target) || target.deckTaskId !== task.id ||
+        target.selectedTaskId !== (opened ? task.id : undefined) || target.agentProvider !== agent.agentProvider ||
+        caseIdForTerm(target) !== expectedCase || activeCaseTabIdRef.current !== expectedCase ||
+        (target.jsId || '') !== (task.caseId || '') || target.cwd !== agent.cwd || target.profileId !== agent.profileId ||
+        (!task.caseId && todoFolderLinksRef.current[task.id]?.path !== folder?.path)) {
+        throw new Error('작업환경이나 입력 내용이 바뀌어 AI에 전송하지 않았습니다.')
+      }
+      const sent = await actions.broadcast({
+        text: todoWorkPrompt(task, folder) + '\n\n검토할 결과를 제시하고, 할일 완료 처리는 사용자에게 맡겨 주세요.'
+      })
+      if (!sent.ok) throw new Error(sent.error || 'AI 요청을 전송하지 못했습니다.')
+      if (account !== todoAccountGeneration.current || task.status === 'in_progress') return
+      try {
+        await applyTodoStatusChange(task, 'in_progress', () => {})
+      } catch (error) {
+        appToast(`AI 요청은 전송했지만 진행 상태를 저장하지 못했습니다. ${String(error)}`, 'error')
+      } finally {
+        if (account === todoAccountGeneration.current) todoSnapshot.refresh()
+      }
+    } catch (error) {
+      if (account === todoAccountGeneration.current) appToast(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      deckRunPending.current = false
+    }
   }
 
   async function startCaseTask(todo: JsTodo): Promise<void> { await openTaskWorkspace(todo) }
@@ -10408,6 +10498,7 @@ export default function App(): JSX.Element {
                 attachmentRequests={agentAttachmentRequests[t.id] ?? []}
                 onDraftChange={(draft) => handleAgentDraftChange(t.id, draft)}
                 onInlineActions={registerInlineActions}
+                onTaskReady={deckAgentReady.current.get(t.id)}
                 onAttachmentRequestsHandled={(requestIds) =>
                   handleAgentAttachmentRequestsHandled(t.id, requestIds)
                 }
@@ -10531,6 +10622,7 @@ export default function App(): JSX.Element {
             onOpenEvidenceFile={(path, label) => { openFile(path, label ?? fileNameFromPath(path)) }}
             initialFilter={todoFilter}
             filterNonce={todoFilterNonce}
+            deckRequestRef={deckTodoRequest}
             onFilterChange={setActiveTodoFilter}
             onCaseFilterChange={setTodoCaseFilter}
             viewStateRef={todoViewStateRef}
@@ -11202,6 +11294,7 @@ export default function App(): JSX.Element {
                   attachmentRequests={agentAttachmentRequests[t.id] ?? []}
                   onDraftChange={(draft) => handleAgentDraftChange(t.id, draft)}
                   onInlineActions={registerInlineActions}
+                  onTaskReady={deckAgentReady.current.get(t.id)}
                   onAttachmentRequestsHandled={(requestIds) =>
                     handleAgentAttachmentRequestsHandled(t.id, requestIds)
                   }
@@ -11969,7 +12062,7 @@ export default function App(): JSX.Element {
       if (isToday) todayTodoCount += 1
       if (normStatus === 'in_progress') inProgressTodoCount += 1
       if (isCurrentCase) currentCaseTodoCount += 1
-      if (isAttention || isFocus || normStatus === 'in_progress') priorityTodoCount += 1
+      if (isAttention || isFocus || todo.priority === 'high' || normStatus === 'in_progress') priorityTodoCount += 1
       return {
         id: todo.id,
         title: todo.title,
@@ -11978,12 +12071,14 @@ export default function App(): JSX.Element {
         caseLabel,
         folderPath: linkedFolder?.path,
         dueDate: dueKey ?? undefined,
+        overdueDays: isOverdue && dueKey ? (Date.parse(todayKey) - Date.parse(dueKey)) / 86400000 : undefined,
         reviewAt: reviewKey ?? undefined,
         waitingFor: todo.waitingFor ?? undefined,
         reasons: taskReasons(todo),
         isOverdue,
         isToday,
         isReviewDue,
+        isImportant: todo.priority === 'high',
         isFocus,
         isAttention,
         isCurrentCase,
@@ -12245,6 +12340,7 @@ export default function App(): JSX.Element {
             appToast(err instanceof Error ? err.message : String(err), 'error')
           })
         } else {
+          deckTodoRequest.current = { search: target.title }
           openTodoSummary('open')
         }
         return
@@ -12293,6 +12389,17 @@ export default function App(): JSX.Element {
         setManualNextTodo(target)
         return
       }
+      case 'todo_run_ai': {
+        const target = todoSnapshot.todos?.find((item) => item.id === action.todoId)
+        if (!target || target.type === 'memo' || !isOpenTodoStatus(target.status)) {
+          appToast('열린 할일을 다시 선택해 주세요.', 'error')
+          return
+        }
+        setSessionBoardView(null)
+        setCompareWideGroupId(null)
+        void runDeckTodo(target)
+        return
+      }
       case 'todo_start_ai': {
         setSessionBoardView(null)
         const target = todoSnapshot.todos?.find((item) => item.id === action.todoId)
@@ -12300,8 +12407,15 @@ export default function App(): JSX.Element {
         sendTodoToWorkBoard(target)
         return
       }
+      case 'todo_create': {
+        setSessionBoardView(null)
+        deckTodoRequest.current = { create: true }
+        openTodoSummary('open')
+        return
+      }
       case 'open_todos': {
         setSessionBoardView(null)
+        deckTodoRequest.current = {}
         openTodoSummary(action.filter ?? 'open')
         return
       }

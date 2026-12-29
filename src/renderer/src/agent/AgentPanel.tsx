@@ -201,6 +201,7 @@ interface AgentPanelProps {
   // 전송 직전 첨부를 바꿔치기할 기회 (예: 미저장 md 문서 → 임시저장 작업본). null이면 원본 유지.
   onPrepareAttachment?: (attachment: AgentAttachment) => Promise<AgentAttachment | null>
   onInlineActions?: (id: string, actions: AgentInlineActions | null) => void
+  onTaskReady?: (error?: string) => void
 }
 
 export interface AgentAttachmentRequest {
@@ -2240,7 +2241,8 @@ export default function AgentPanel({
   onOpenAttachmentSource,
   onAdoptCompareFile,
   onPrepareAttachment,
-  onInlineActions
+  onInlineActions,
+  onTaskReady
 }: AgentPanelProps): JSX.Element {
   const isGeneralChat = workspaceContext?.kind === 'global' && workspaceContext.todoManagement === undefined
   const isAntigravity = provider === 'antigravity'
@@ -3580,6 +3582,20 @@ export default function AgentPanel({
       onInlineActions?.(id, null)
     }
   }, [id, onInlineActions])
+
+  useEffect(() => {
+    if (!onTaskReady) return
+    if (error) return onTaskReady(error)
+    if (!sessionReady || authChecking) return
+    if (sendBlockedReason || (usesAgentAuth && authStatus !== 'authenticated')) {
+      return onTaskReady(sendBlockedReason || 'AI 로그인 상태를 확인해 주세요.')
+    }
+    if (queuesNewInput || input || attachments.length || quotedMessage || pendingHandoff) {
+      return onTaskReady('대화에 진행 중인 작업이나 입력 내용이 있어 AI에 전송하지 않았습니다.')
+    }
+    onTaskReady()
+  }, [onTaskReady, error, sessionReady, authChecking, sendBlockedReason, usesAgentAuth, authStatus,
+    queuesNewInput, input, attachments, quotedMessage, pendingHandoff])
 
   const send = async (delivery?: AgentSendDelivery, restoreOnFailure = false): Promise<void> => {
     const rawText = input.trim()

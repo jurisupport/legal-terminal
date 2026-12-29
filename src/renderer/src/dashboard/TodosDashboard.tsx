@@ -200,6 +200,7 @@ function TodosDashboardContent({
   onAskNextAction,
   initialFilter = 'open',
   filterNonce = 0,
+  deckRequestRef,
   onFilterChange,
   onCaseFilterChange,
   viewStateRef
@@ -218,6 +219,7 @@ function TodosDashboardContent({
   snapshot: SharedTodoSnapshot
   initialFilter?: TodoFilter
   filterNonce?: number
+  deckRequestRef?: MutableRefObject<{ create?: boolean; search?: string } | null>
   onFilterChange?: (filter: TodoFilter) => void
   onCaseFilterChange?: (caseId: string) => void
   viewStateRef?: MutableRefObject<PersistedTodoViewState | null>
@@ -268,6 +270,7 @@ function TodosDashboardContent({
   }, [viewStateRef, status, history, todayCompleted, search, sortMode, groupMode, assigneeFilter, collapsed, filterNonce])
   const [capabilities, setCapabilities] = useState<TodoCapabilities | null>(null)
   const [availableCases, setAvailableCases] = useState<JsCase[]>([])
+  const newTitleRef = useRef<HTMLInputElement>(null)
   const [newTitle, setNewTitle] = useState('')
   const [newCaseId, setNewCaseId] = useState(initialCaseId && !isTodoFolderGroupKey(initialCaseId) ? initialCaseId : '')
   const [newFolder, setNewFolder] = useState<TodoFolderLink | null>(() => {
@@ -589,6 +592,21 @@ function TodosDashboardContent({
       setStatus('open')
     }
   }, [initialFilter, filterNonce])
+  // Consume each deck request once, even when this dashboard stays mounted.
+  useEffect(() => {
+    const request = deckRequestRef?.current
+    if (!request || caseFilter || busyId || (request.create && !newTitleRef.current)) return
+    deckRequestRef.current = null
+    setSearch(request.search ?? '')
+    setAssigneeFilter('')
+    setCollapsed({})
+    if (!request.create) return
+    if (!newTitle && !newNotes) {
+      setNewCaseId('')
+      setNewFolder(null)
+    }
+    newTitleRef.current?.focus()
+  }, [deckRequestRef, filterNonce, caseFilter, busyId, newTitle, newNotes, tokenReady])
   useEffect(() => {
     if (!isOpenView && tokenReady) load()
   }, [status, nonce, tokenReady])
@@ -1149,6 +1167,7 @@ function TodosDashboardContent({
 
       <fieldset className="todo-create" disabled={!!busyId}>
         <input
+          ref={newTitleRef}
           className="todo-create-input"
           placeholder="새 할일"
           value={newTitle}

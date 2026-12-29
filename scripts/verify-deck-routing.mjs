@@ -22,7 +22,7 @@ const start = vm.runInNewContext(src.slice(first,src.indexOf('\n}', first)+2)+'\
   resolvePort: () => 17420, readJsonBody: async req=>req.body, sendJson: (resolve,status,body)=>resolve(body)
 })
 const stop = start({ipcMain,appVersion:'0.1.412'})
-const request = (url,body) => new Promise(resolve=>handler({url,method:body?'POST':'GET',body},resolve))
+const request = (url,body,headers={'content-type':'application/json'}) => new Promise(resolve=>handler({url,method:body?'POST':'GET',body,headers},resolve))
 const publish = (w, activeSessionId = "tab"+w.id, activeSessionStatus = "done") => ipcMain.emit('deck:state',{sender:w.webContents},{
   activeSessionId, activeSessionStatus,
   board:{items:[{isLive:true,overrideKey:'sid:example',lastTs:4,lane:'review',tabId:'tab'+w.id}]}
@@ -69,6 +69,20 @@ assert.equal((await request('/action',{...select,requestId:'stale'})).ok,false)
 assert.equal((await request('/action',{...select,caseId:'registered-0'})).ok,false)
 assert.deepEqual(focused,[2,2,2])
 assert.equal(log.at(-1).action.caseId,select.caseId)
+const run = {type:'todo_run_ai',todoId:'t',windowId:2}
+assert.equal((await request('/action',run)).ok,false)
+ipcMain.emit('deck:state',{sender:b.webContents},{board:{items:[]},todos:{hasToken:true,items:[{id:'t',status:'pending'}]}})
+for (const action of [{...run,windowId:1},{...run,windowId:undefined},{...run,todoId:'missing'},
+                      {type:'todo_create',windowId:1},{type:'todo_set_status',todoId:'t',windowId:1,status:'completed'}]) {
+  assert.equal((await request('/action',action)).ok,false)
+}
+assert.equal((await request('/action',run,{'content-type':'text/plain'})).ok,false)
+assert.equal((await request('/action',run,{'content-type':'application/json',origin:'https://example.com'})).ok,false)
+for (const action of [run,{type:'todo_create',windowId:2}]) {
+  assert.equal((await request('/action',action)).ok,true)
+  assert.equal(log.at(-1).action.type,action.type)
+  assert.equal(focused.at(-1),2)
+}
 stop()
 assert.equal(b.listenerCount('focus'),0)
 assert.equal(ipcMain.listenerCount('deck:state'),0)
