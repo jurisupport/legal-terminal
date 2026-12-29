@@ -1025,10 +1025,11 @@ function TodosDashboardContent({
 
   const runBulkStatus = (nextStatus: 'pending' | 'in_progress' | 'completed'): void => {
     if (!selectedTodos.length) return
-    if (nextStatus === 'completed' && !window.confirm(`선택한 할일 ${selectedTodos.length}건을 일괄 완료 처리할까요? (열린 자식 할일이 있는 항목은 건너뜁니다.)`)) {
-      return
-    }
     void runMutation('bulk', async () => {
+      if (nextStatus === 'completed') {
+        const accepted = await window.lt.dialog.confirm(`선택한 할일 ${selectedTodos.length}건을 일괄 완료 처리할까요? (열린 자식 할일이 있는 항목은 건너뜁니다.)`)
+        if (!accepted) return
+      }
       let okCount = 0
       let nextTaskCount = 0
       let skippedChildren = 0

@@ -418,13 +418,18 @@ function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boo
   win.webContents.on('did-navigate', () => { closeGuardReady = false })
   let lastRendererRecoveryAt = 0
   let rendererRecoveryRequested = false
-  let unresponsiveDialogOpen = false
+  let unresponsiveDialog: AbortController | null = null
 
   win.on('focus', () => {
     stopWindowAttention(win)
     focusWindowInput(win)
   })
+  // 탭 분리 직후에는 네이티브 드래그가 끝나며 먼저 받은 포커스가 풀릴 수 있다.
+  // 창이 실제로 표시된 다음, 여전히 활성 창인 경우에만 입력을 다시 연결한다.
+  win.on('show', () => setImmediate(() => focusWindowInput(win)))
   win.on('blur', () => macDictationRequests.delete(win))
+  // macOS 시트가 닫힐 때는 창의 focus 이벤트 없이 입력만 다시 허용될 수 있다.
+  win.on('sheet-end', () => focusWindowInput(win))
   win.webContents.on('did-navigate', () => macDictationRequests.delete(win))
   win.webContents.on('before-mouse-event', (_event, input) => {
     // 이미 활성인 창에서도 클릭 전에 입력 위젯을 연결한다.
@@ -488,6 +493,7 @@ function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boo
   })
 
   win.webContents.on('render-process-gone', (_event, details) => {
+    unresponsiveDialog?.abort()
     if (details.reason === 'clean-exit' || win.isDestroyed() || forceClosingWindowIds.has(win.id)) return
     if (rendererRecoveryRequested) {
       rendererRecoveryRequested = false
@@ -530,12 +536,18 @@ function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boo
       })
   })
 
-  win.webContents.on('unresponsive', () => {
-    if (unresponsiveDialogOpen || win.isDestroyed()) return
-    unresponsiveDialogOpen = true
+  win.webContents.on('responsive', () => {
+    // 응답이 돌아온 화면을 이전 경고창이 계속 가로막지 않게 한다.
+    unresponsiveDialog?.abort()
+  })
+  win.webContents.on('unresponsive', async () => {
+    if (unresponsiveDialog || win.isDestroyed()) return
+    const controller = new AbortController()
+    unresponsiveDialog = controller
     console.error('[renderer] unresponsive')
-    void dialog
-      .showMessageBox(win, {
+    try {
+      const { response } = await dialog.showMessageBox(win, {
+        signal: controller.signal,
         type: 'warning',
         title: 'legal-terminal 화면 멈춤',
         message: '화면이 응답하지 않습니다.',
@@ -544,13 +556,16 @@ function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boo
         defaultId: 0,
         cancelId: 0
       })
-      .then(({ response }) => {
-        unresponsiveDialogOpen = false
-        if (response !== 1 || win.isDestroyed() || win.webContents.isDestroyed()) return
-        closeGuardReady = false
-        rendererRecoveryRequested = true
-        win.webContents.forcefullyCrashRenderer()
-      })
+      if (controller.signal.aborted || response !== 1 || win.isDestroyed() || win.webContents.isDestroyed()) return
+      closeGuardReady = false
+      rendererRecoveryRequested = true
+      win.webContents.forcefullyCrashRenderer()
+    } catch (error) {
+      if (!controller.signal.aborted) console.error('[renderer] recovery failed', error)
+    } finally {
+      unresponsiveDialog = null
+      if (!rendererRecoveryRequested) focusWindowInput(win)
+    }
   })
 
   let revealed = false
@@ -890,7 +905,10 @@ ipcMain.handle('tabs:endDrag', async (e, onlyTab = false): Promise<TabMoveResult
     if (drag.completed) return drag.completed
     return await finishTabDrag(drag, source, onlyTab)
   } finally {
-    if (pendingTabDrag === drag) pendingTabDrag = null
+    if (pendingTabDrag === drag) {
+      pendingTabDrag = null
+      focusWindowInput(source)
+    }
   }
 })
 

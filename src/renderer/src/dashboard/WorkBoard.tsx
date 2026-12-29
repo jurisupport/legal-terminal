@@ -735,11 +735,12 @@ function SkillEditorModal({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const set = (patch: Partial<BoardSkillFile>) => setFile((cur) => ({ ...cur, ...patch }))
-  const run = async (work: () => Promise<void>) => {
+  const run = async (work: () => Promise<void>, confirmation?: string) => {
     if (busy) return
     setBusy(true)
     setError('')
     try {
+      if (confirmation && !(await window.lt.dialog.confirm(confirmation))) return
       await work()
       close()
     } catch (err) {
@@ -800,10 +801,7 @@ function SkillEditorModal({
               type="button"
               className="wb-btn wb-remove"
               disabled={busy}
-              onClick={() => {
-                if (!window.confirm(`스킬 「${file.name}」을(를) 삭제할까요?`)) return
-                void run(() => remove(file.name))
-              }}
+              onClick={() => void run(() => remove(file.name), `스킬 「${file.name}」을(를) 삭제할까요?`)}
             >
               스킬 삭제
             </button>

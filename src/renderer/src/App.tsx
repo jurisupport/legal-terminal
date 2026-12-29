@@ -2342,6 +2342,8 @@ export default function App(): JSX.Element {
   }, [])
 
   useEffect(() => {
+    // 분리 창은 전달받은 탭만 연다. 새 창 위에 전체 문서 복구 확인창을 다시 띄우지 않는다.
+    if (docOnly || termOnly) return
     let alive = true
     window.lt.fs
       .listDocumentDrafts()
@@ -2374,7 +2376,7 @@ export default function App(): JSX.Element {
     return () => {
       alive = false
     }
-  }, [setWorkActive])
+  }, [docOnly, termOnly, setWorkActive])
 
   const [workFocusRequest, setWorkFocusRequest] = useState<{ side: DockSide; key: WorkTabKey | ''; force: boolean }>()
   const focusWorkTargetSoon = useCallback((side: DockSide, key: WorkTabKey | '', force = false): void => {

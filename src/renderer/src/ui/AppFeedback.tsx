@@ -41,9 +41,7 @@ export function appConfirm(
   options?: { title?: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean }
 ): Promise<boolean> {
   if (!activeListener) {
-    return window.lt?.dialog?.confirm
-      ? window.lt.dialog.confirm(message)
-      : Promise.resolve(window.confirm(message))
+    return window.lt?.dialog?.confirm?.(message) ?? Promise.resolve(false)
   }
   return new Promise<boolean>((resolve) => {
     activeListener!.openConfirm({

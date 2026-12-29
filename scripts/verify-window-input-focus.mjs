@@ -120,3 +120,46 @@ focusedWindow = null
 click({}, undefined)
 assert.deepEqual(mainWindow.calls, recovered, 'without a focused window, do nothing')
 console.log('window input recovery preserves window ownership, native modal guards and developer-tool focus')
+
+// Run the actual listeners together so the warning and its asynchronous reply
+// share the same per-window state, just as they do inside createWindow.
+const start = source.indexOf('  let lastRendererRecoveryAt')
+const end = source.indexOf('  let revealed =', start)
+assert.ok(start >= 0 && end > start)
+const listeners = ts.transpileModule(source.slice(start, end), {
+  compilerOptions: { target: ts.ScriptTarget.ES2022 }
+}).outputText
+const events = new Map()
+const on = (name, fn) => events.set(name, fn)
+const prompts = []
+const win = makeWindow(5)
+win.on = win.webContents.on = on
+win.webContents.forcefullyCrashRenderer = () => win.calls.push('restart')
+vm.runInNewContext(listeners, {
+  win, focusWindowInput, AbortController, closeGuardReady: true, setImmediate,
+  console: { error: () => {} },
+  dialog: { showMessageBox: (owner, opts) => new Promise(resolve => {
+    assert.equal(owner, win)
+    prompts.push({ opts, resolve })
+  }) }
+})
+const settle = () => new Promise(resolve => setImmediate(resolve))
+events.get('unresponsive')()
+events.get('unresponsive')()
+assert.equal(prompts.length, 1, 'a stall opens just one warning')
+assert.ok(events.has('responsive'), 'a recovered renderer must dismiss its stale modal warning')
+events.get('responsive')()
+assert.equal(prompts[0].opts.signal.aborted, true)
+prompts[0].resolve({ response: 1 })
+await settle()
+assert.ok(!win.calls.includes('restart'), 'a late reload response cannot restart a recovered renderer')
+assert.ok(win.calls.includes('focusOnWebView'), 'the recovered window accepts input again')
+events.get('unresponsive')()
+prompts[1].resolve({ response: 0 })
+await settle()
+assert.ok(!win.calls.includes('restart'), 'waiting preserves unsaved work')
+events.get('unresponsive')()
+prompts[2].resolve({ response: 1 })
+await settle()
+assert.equal(win.calls.filter(call => call === 'restart').length, 1, 'explicit reload still works during a hang')
+console.log('renderer recovery releases the stale warning and ignores a late reload')

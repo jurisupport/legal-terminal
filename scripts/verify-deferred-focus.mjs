@@ -111,7 +111,7 @@ async function checkMarkdown({ name, moveDuring, canceledDuring, newDocument = f
     destroy() {}
   }
   const context = {
-    Promise, clearTimeout, document, EditorView, viewRef,
+    Promise, clearTimeout, document, EditorView, viewRef, watchPageBoundary: () => noop,
     hostRef: { current: {} }, pathRef: { current: newDocument ? null : '/tmp/example.md' },
     savedContentRef: { current: '' }, remoteSigRef: { current: null },
     initialScrollRef: { current: null }, saveTimer: { current: null },

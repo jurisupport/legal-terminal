@@ -21,6 +21,7 @@ let lastWindow
 let nextId = 1
 const context = {
   workspaceWindows, detachedWindows, setTimeout,
+  focusWindowInput: win => { win.focusChecks++ },
   ipcMain: { handle: (key, fn) => { handlers[key] = fn } },
   screen: { getCursorScreenPoint: () => cursor },
   BrowserWindow: {
@@ -41,7 +42,7 @@ function makeWindow(x, opts = {}) {
   const docOnly = !!opts.docOnly
   const detached = docOnly || !!opts.termOnly
   const win = {
-    id, received: [], minimized: false,
+    id, received: [], minimized: false, focusChecks: 0,
     isDestroyed: () => false, isVisible: () => true,
     isMinimized: () => win.minimized, restore: () => { win.minimized = false },
     getBounds: () => ({ x, y: 0, width: 900, height: 700 }),
@@ -82,6 +83,8 @@ async function detach(win, payload) {
   return detached
 }
 const child = await detach(original, agent)
+assert.equal(original.focusChecks, 1, 'reconnect input in the source when the native drag ends')
+assert.equal(main.focusChecks, 0, 'leave unrelated workspaces alone')
 assert.equal(owners.get('agent'), child.webContents.id)
 call(child, 'beginDrag', agent)
 assert.equal((await call(main, 'endDrag')).action, 'none')

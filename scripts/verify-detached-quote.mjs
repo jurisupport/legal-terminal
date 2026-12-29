@@ -200,6 +200,8 @@ function runApp({ root, temp }) {
       const detached = windows[1]
       await wait('source document removed', () => evaluate(main, `![...document.querySelectorAll('.tab')].some(tab => tab.innerText.includes(${JSON.stringify(title)}))`))
       assert.ok((await evaluate(detached, 'location.hash')).includes('docOnly'))
+      assert.ok(!calls.some(call => call.channel === 'fs:listDocumentDrafts' && call.windowId === detached.id),
+        'the document-only window must not request unrelated draft recovery')
       await evaluate(detached, "document.querySelector('.tab-quote').click()")
       await wait('whole-document attachment in the main window', () => evaluate(main,
         `document.querySelector('.agent-attachments.pending .agent-attachment-chip')?.title.includes(${JSON.stringify(docPath)})`))

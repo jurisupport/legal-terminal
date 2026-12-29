@@ -44,12 +44,16 @@ function runApp({ root, temp, closeMode }) {
   const home = require('node:path').join(temp, closeMode, 'home')
   require('node:fs').mkdirSync(home, { recursive: true })
   app.setPath('home', home)
-  // Keep the real windows hidden. Focus refresh uses backend ownership state,
-  // which belongs to the separate workspace regression rather than this mock.
-  BrowserWindow.prototype.show = function () {}
+  const checkInput = closeMode === 'input'
+  // Most cases run hidden. Only the input test exercises native activation.
+  if (!checkInput) {
+    BrowserWindow.prototype.show = function () {}
+    BrowserWindow.prototype.focus = function () {}
+  }
   BrowserWindow.prototype.maximize = function () {}
-  BrowserWindow.prototype.focus = function () {}
-  app.whenReady().then(() => { screen.getCursorScreenPoint = () => ({ x: 30000, y: -30000 }) })
+  app.whenReady().then(() => {
+    screen.getCursorScreenPoint = () => checkInput ? { x: 500, y: 550 } : { x: 30000, y: -30000 }
+  })
   global.fetch = async () => { throw Error('External network blocked by test') }
   const handle = ipcMain.handle.bind(ipcMain)
   const on = ipcMain.on.bind(ipcMain)
@@ -87,7 +91,7 @@ function runApp({ root, temp, closeMode }) {
     if (channel === 'todo:listFolderLinks') return { ok: true, links: {} }
     if (channel === 'todo:setFolderLink') return { ok: true, links: {} }
     if (['fs:list', 'fs:listPdfs', 'sessions:list'].includes(channel)) return []
-    if (channel === 'fs:listDocumentDrafts') return { ok: true, entries: [] }
+    if (channel === 'fs:listDocumentDrafts') return { ok: true, drafts: [] }
     if (channel === 'fs:readText') return { kind: 'text', text: 'Document focus regression fixture.' }
     if (channel === 'case:pairingsForCase') return []
     if (channel === 'sessions:saveBoardState') return { ok: true }
@@ -138,6 +142,11 @@ function runApp({ root, temp, closeMode }) {
   ))
   app.on('browser-window-created', (_event, win) => {
     windows.push(win)
+    if (checkInput && windows.length === 2) {
+      // Simulate the native drag ending after the window received focus.
+      // Electron may still report isFocused() while the document has lost it.
+      win.once('show', () => win.blurWebView())
+    }
     win.webContents.on('console-message', (details) => {
       if (details.level === 'error') errors.push(details.message)
     })
@@ -165,12 +174,33 @@ function runApp({ root, temp, closeMode }) {
   }))`)
   const tearOut = async (source, { blockSave = false } = {}) => {
     const before = windows.length
-    await dragStart(source, '이동할 대화')
-    await dragEnd(source)
+    if (checkInput) {
+      const start = await evaluate(source, `(() => {
+        const tab = [...document.querySelectorAll('.tab-title')].find(t => t.innerText.includes('이동할 대화'))
+        const rect = tab.getBoundingClientRect()
+        return { x: Math.round(rect.x + 15), y: Math.round(rect.y + 6) }
+      })()`)
+      const mouse = (type, dy, modifiers = []) => source.webContents.sendInputEvent({
+        type, x: start.x, y: start.y + dy, button: 'left', clickCount: 1, modifiers
+      })
+      mouse('mouseMove', 0)
+      mouse('mouseDown', 0)
+      for (let i = 1; i <= 9; i++) {
+        await new Promise(resolve => setTimeout(resolve, 35))
+        mouse('mouseMove', i * 20, ['leftButtonDown'])
+      }
+      mouse('mouseUp', 180)
+    } else {
+      await dragStart(source, '이동할 대화')
+      await dragEnd(source)
+    }
     await wait('new detached window', () => windows.length === before + 1)
     const detached = windows.at(-1)
     if (blockSave) blockedSaveWindow = detached.id
     await wait('detached tab received', async () => (await tabTitles(detached)).includes('이동할 대화'))
+    assert.ok(calls.some(call => call.channel === 'fs:listDocumentDrafts' && call.windowId === source.id))
+    assert.ok(!calls.some(call => call.channel === 'fs:listDocumentDrafts' && call.windowId === detached.id),
+      'detaching a conversation must not reopen the global draft recovery dialog')
     await wait('source tab removed', async () => !(await tabTitles(source)).includes('이동할 대화'))
     assert.deepEqual((await tabTitles(source)).filter((title) => title.includes('대화')), ['남아 있을 대화'])
     await wait('detached automatic save after debounce', () => saves(detached).length > 0)
@@ -191,6 +221,33 @@ function runApp({ root, temp, closeMode }) {
       await wait('two source conversations', async () => (await tabTitles(source)).filter((title) => title.includes('대화')).length === 2)
       await wait('initial source workspace save', () => saves(source).length > 0)
       assert.equal(await evaluate(source, `document.querySelector('.agent-ask-beside') !== null || [...document.querySelectorAll('button')].some(button => button.textContent.includes('옆에서 물어보기'))`), false, 'removed side-question action is absent')
+
+      if (checkInput) {
+        const detached = await tearOut(source)
+        assert.equal(detached.isFocused(), true)
+        assert.equal(await evaluate(detached, 'document.hasFocus()'), true, 'new window must receive input before first click')
+        const input = `document.querySelector('.agent-panel[data-visible="true"] textarea')`
+        for (const [win, expected] of [[detached, 'z'], [source, 'z'], [detached, 'zz']]) {
+          if (!win.isFocused()) win.focus()
+          await wait('window activation', () => win.isFocused() && evaluate(win, 'document.hasFocus()'))
+          const point = await evaluate(win, `(() => {
+            const input = ${input}
+            input.blur()
+            const rect = input.getBoundingClientRect()
+            return { x: Math.round(rect.left + 12), y: Math.round(rect.top + 10) }
+          })()`)
+          for (const type of ['mouseDown', 'mouseUp']) {
+            win.webContents.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 })
+          }
+          await wait('click focuses composer', () => evaluate(win, `document.activeElement === ${input}`))
+          for (const type of ['keyDown', 'char', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode: 'z' })
+          await wait('typing survives the window switch', () => evaluate(win, `${input}.value === '${expected}'`))
+        }
+        assert.deepEqual(errors, [])
+        console.log('PASS: mouse drag, detached window activation and typing in both windows')
+        app.exit(0)
+        return
+      }
 
       if (closeMode === 'main-close' || closeMode === 'app-quit') {
         const id = source.id
@@ -469,7 +526,9 @@ function runApp({ root, temp, closeMode }) {
 const env = { ...process.env }
 delete env.ELECTRON_RUN_AS_NODE
 try {
-  for (const closeMode of ['main-close', 'app-quit', 'native', 'tab', 'fork', 'fork-codex', 'fork-failure', 'document-focus']) {
+  const modes = ['main-close', 'app-quit', 'native', 'tab', 'fork', 'fork-codex', 'fork-failure', 'document-focus']
+  if (process.platform === 'darwin') modes.push('input')
+  for (const closeMode of modes) {
     const entry = path.join(temp, `${closeMode}.cjs`)
     await fs.writeFile(entry, `(${runApp.toString()})(${JSON.stringify({ root, temp, closeMode })})`)
     const code = await new Promise((resolve, reject) => {
