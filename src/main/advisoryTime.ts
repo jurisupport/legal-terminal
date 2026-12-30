@@ -107,7 +107,7 @@ function project(raw: string, provider: TimeProvider, id: string): unknown[] {
       if (type === 'USER_INPUT') {
         events.push([item.created_at, typeof item.content === 'string' && isHuman(item.content) ? 'user' : 'break'])
       } else if (type === 'PLANNER_RESPONSE') {
-        const k = item.error ? 'break' : Array.isArray(item.tool_calls) && item.tool_calls.length ? 'tool'
+        const k = item.error || (item.status != null && item.status !== 'DONE') ? 'break' : Array.isArray(item.tool_calls) && item.tool_calls.length ? 'tool'
           : typeof item.content === 'string' && item.content.trim() ? 'assistant' : 'break'
         events.push([item.created_at, k])
       } else if (item.created_at != null) events.push([item.created_at, 'tool'])
@@ -133,8 +133,17 @@ function verifiedEvents(pairs: unknown, provider: TimeProvider): AdvisoryTimeEve
     if (typeof t === 'string' && !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)$/.test(t)) return fail()
     const at = typeof t === 'number' ? t : Date.parse(t)
     const previous = events.at(-1)
-    if (!Number.isSafeInteger(at) || at < 1000000000000 || at > now || (previous && at < previous.at)) return fail()
+    if (!Number.isSafeInteger(at) || at < 1000000000000 || at > now) return fail()
     if (typeof t === 'string' && new Date(t.slice(0, 10)).toISOString().slice(0, 10) !== t.slice(0, 10)) return fail()
+    if (previous && at < previous.at) {
+      if (provider !== 'antigravity') return fail()
+      // Antigravity may append an earlier input after a newer step. Drop both
+      // edges of the ambiguous interval and retain its high-water mark. This
+      // prevents charging a newly adjacent pair, including on a second reversal.
+      while (events.length && events[events.length - 1].at >= at) events.pop()
+      events.push({ at: previous.at, kind: 'break' })
+      continue
+    }
     if (k === 'user' && pendingStart && previous && at - previous.at <= 5000) events.pop()
     pendingStart = k === 'start'
     const kind = k === 'start' ? 'tool' : k

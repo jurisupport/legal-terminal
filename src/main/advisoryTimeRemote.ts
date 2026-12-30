@@ -121,7 +121,7 @@ for n,line in enumerate(raw.decode('utf-8-sig').strip().split('\\n',${MAX_TIME_L
         if t=='USER_INPUT': emit(ts,'user' if human(d.get('content')) else 'break')
         elif t=='PLANNER_RESPONSE':
             text=d.get('content')
-            kind='break' if d.get('error') else 'tool' if d.get('tool_calls') else 'assistant' if isinstance(text,str) and text.strip() else 'break'
+            kind='break' if d.get('error') or d.get('status') not in (None,'DONE') else 'tool' if d.get('tool_calls') else 'assistant' if isinstance(text,str) and text.strip() else 'break'
             emit(ts,kind)
         elif ts is not None: emit(ts,'tool')
 print(json.dumps({'provider':provider,'events':events} if discover else events,separators=(',',':')))

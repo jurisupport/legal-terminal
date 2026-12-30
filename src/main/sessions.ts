@@ -1,8 +1,9 @@
 import { app } from 'electron'
 import { randomUUID } from 'crypto'
 import { homedir, hostname } from 'os'
-import { dirname, join } from 'path'
-import { mkdir, open, readFile, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from 'fs/promises'
+import { dirname, join, relative } from 'path'
+import { constants } from 'fs'
+import { lstat, mkdir, open, readFile, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from 'fs/promises'
 import { execFile, spawn } from 'child_process'
 import type { SshProfile } from './settings'
 import { buildSshArgs, execPooledSsh } from './sshOptions'
@@ -76,7 +77,7 @@ import {
   type CasePairingRecord
 } from './caseSyncData'
 import { getSettings } from './settings'
-import { remoteTimingScript, type TimeProvider } from './advisoryTimeRemote'
+import { MAX_TIME_BYTES, remoteTimingScript, type TimeProvider } from './advisoryTimeRemote'
 
 // claude Code 세션 transcript: ~/.claude/projects/<인코딩폴더>/<sessionId>.jsonl
 // 폴더 인코딩이 비영숫자→'-'(한글 충돌)이라, 폴더명 계산 대신 transcript 내부 cwd로 매칭한다.
@@ -988,7 +989,7 @@ interface TranscriptRead {
   truncated: boolean
 }
 
-const localTranscriptReadCache = new Map<string, { file: string; mtime: number; size: number; read: TranscriptRead }>()
+const localTranscriptReadCache = new Map<string, { file: string; mtime: number; size: number; read: TranscriptRead; sourceStamp?: string }>()
 const remoteTranscriptReadCache = new Map<string, { remotePath: string; mtimeRaw: string; sizeRaw: string; read: TranscriptRead }>()
 const parsedSessionTranscriptCache = new Map<string, { mtime: number; size: number; transcript: SessionTranscript }>()
 
@@ -1026,12 +1027,19 @@ async function execSessionSsh(
   })
 }
 
-async function readTail(file: string, bytes = MAX_SESSION_TRANSCRIPT_BYTES, preStated?: { size: number; mtimeMs: number }): Promise<TranscriptRead> {
+async function readTail(
+  file: string, bytes = MAX_SESSION_TRANSCRIPT_BYTES, preStated?: { size: number; mtimeMs: number },
+  sourceStamp?: string
+): Promise<TranscriptRead> {
   const s = preStated ?? await stat(file)
   const length = Math.min(s.size, bytes)
   const start = Math.max(0, s.size - length)
-  const fh = await open(file, 'r')
+  const flags = sourceStamp ? constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0) : 'r'
+  const fh = await open(file, flags)
   try {
+    if (sourceStamp && antigravityStamp(file, await fh.stat()) !== sourceStamp) {
+      throw new Error('세션 기록의 파일이 변경되었습니다.')
+    }
     const buf = Buffer.alloc(length)
     const { bytesRead } = await fh.read(buf, 0, length, start)
     return {
@@ -1197,14 +1205,34 @@ function parseTranscriptMessages(
   return { messages: messages.slice(-MAX_SESSION_HISTORY_MESSAGES), model }
 }
 
-function antigravityTranscriptCandidates(sessionId: string): string[] {
-  const home = homedir()
-  return [
-    join(home, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs', 'transcript_full.jsonl'),
-    join(home, '.gemini', 'antigravity', 'brain', sessionId, '.system_generated', 'logs', 'transcript_full.jsonl'),
-    join(home, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl'),
-    join(home, '.gemini', 'antigravity', 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl')
-  ]
+const antigravityRoots = ['antigravity-cli', 'antigravity'].map(name => join(homedir(), '.gemini', name, 'brain'))
+
+type AntigravityRef = TranscriptRef & { info: import('fs').Stats; sourceStamp: string }
+
+function antigravityStamp(file: string, info: import('fs').Stats): string | undefined {
+  if (!info.isFile() || info.nlink !== 1) return
+  return [relative(homedir(), file), info.dev, info.ino, info.size, info.ctimeMs].join(':')
+}
+
+// One local identity per ID. Never combine the full log from one root with a preview from another.
+async function localAntigravityRef(sessionId: string): Promise<AntigravityRef | undefined> {
+  if (!safeSessionId(sessionId) || sessionId.startsWith('.')) return
+  let result: AntigravityRef | undefined
+  for (const root of antigravityRoots) {
+    for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) {
+      const file = join(root, sessionId, '.system_generated', 'logs', name)
+      try {
+        const info = await lstat(file)
+        const sourceStamp = antigravityStamp(file, info)
+        if (result || !sourceStamp || await realpath(file) !== join(await realpath(homedir()), relative(homedir(), file))) return
+        result = { sessionId, file, mtime: info.mtimeMs, info, sourceStamp }
+        break
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return
+      }
+    }
+  }
+  return result
 }
 
 function unquoteToolArg(value: unknown): string | undefined {
@@ -1419,29 +1447,16 @@ printf '\\n'
 }
 
 async function readLocalAntigravityTranscript(sessionId: string): Promise<TranscriptRead | null> {
-  if (!safeSessionId(sessionId)) return null
+  const ref = await localAntigravityRef(sessionId)
+  if (!ref) return null
   const cacheKey = `antigravity:${sessionId}`
-  let file: string | undefined
-  let fileStat: { size: number; mtimeMs: number } | undefined
-  for (const candidate of antigravityTranscriptCandidates(sessionId)) {
-    const st = await stat(candidate).catch(() => undefined)
-    if (st && st.isFile()) {
-      file = candidate
-      fileStat = st
-      break
-    }
-  }
-  if (!file || !fileStat) return null
   const cached = localTranscriptReadCache.get(cacheKey)
-  if (cached && cached.file === file && cached.mtime === fileStat.mtimeMs && cached.size === fileStat.size) {
-    return cached.read
-  }
-  const read = await readTail(file, MAX_SESSION_TRANSCRIPT_BYTES, fileStat)
+  if (cached?.sourceStamp === ref.sourceStamp && cached.mtime === ref.mtime) return cached.read
+  const read = await readTail(ref.file, MAX_SESSION_TRANSCRIPT_BYTES, ref.info, ref.sourceStamp)
+  // The parsed cache otherwise only compares size and mtime, which can match across copies.
+  parsedSessionTranscriptCache.delete(`antigravity:local:${sessionId}`)
   setBoundedCache(localTranscriptReadCache, cacheKey, {
-    file,
-    mtime: fileStat.mtimeMs,
-    size: fileStat.size,
-    read
+    file: ref.file, mtime: ref.mtime, size: ref.info.size, sourceStamp: ref.sourceStamp, read
   })
   return read
 }
@@ -1577,14 +1592,7 @@ async function recoverCodexProvider(entries: SessionMeta[], scans: WorkLogScanSo
 export async function findAdvisorySessionFile(provider: TimeProvider, id: string): Promise<string | undefined> {
   if (!safeSessionId(id) || id.startsWith('.')) return
   if (provider === 'codex') return findLocalCodexTranscriptFile(id, true)
-  if (provider === 'antigravity') {
-    const candidates = antigravityTranscriptCandidates(id)
-    for (const pair of [candidates.slice(0, 2), candidates.slice(2)]) {
-      const matches = (await Promise.all(pair.map(async f => (await stat(f).catch(() => null))?.isFile() ? f : null))).filter(Boolean)
-      if (matches.length) return matches.length === 1 ? matches[0] ?? undefined : undefined
-    }
-    return
-  }
+  if (provider === 'antigravity') return (await localAntigravityRef(id))?.file
   if (provider !== 'claude') return
   const refs = (await listTranscripts()).filter(ref => ref.sessionId === id)
   return refs.length === 1 ? refs[0].file : undefined
@@ -2048,6 +2056,7 @@ const REMOTE_WORK_LOG_TIMEOUT_MS = 45_000 // 서버 캐시가 비어 있으면 �
 
 interface WorkLogScanCacheEntry {
   mtime: number
+  sourceStamp?: string
   cwd?: string
   provider?: WorkLogProvider
   originDevice?: 'android' | 'desktop'
@@ -2055,32 +2064,22 @@ interface WorkLogScanCacheEntry {
   end?: SessionEnd
 }
 
-async function listLocalAntigravityTranscripts(): Promise<{ sessionId: string; file: string; mtime: number }[]> {
-  const roots = [join(homedir(), '.gemini', 'antigravity-cli', 'brain')]
-  const out: { sessionId: string; file: string; mtime: number }[] = []
-  const seen = new Set<string>()
-  for (const root of roots) {
-    let dirs: string[]
+async function listLocalAntigravityTranscripts(): Promise<AntigravityRef[]> {
+  const ids = new Set<string>()
+  for (const root of antigravityRoots) {
     try {
-      dirs = await readdir(root)
-    } catch {
-      continue
-    }
-    for (const sid of dirs) {
-      if (!safeSessionId(sid) || seen.has(sid)) continue
-      for (const name of ['transcript.jsonl', 'transcript_full.jsonl']) {
-        const candidate = join(root, sid, '.system_generated', 'logs', name)
-        try {
-          const info = await stat(candidate)
-          if (!info.isFile()) continue
-          seen.add(sid)
-          out.push({ sessionId: sid, file: candidate, mtime: info.mtimeMs })
-          break
-        } catch {
-          /* next candidate */
-        }
+      if (await realpath(root) !== join(await realpath(homedir()), relative(homedir(), root))) continue
+      for (const dir of await readdir(root, { withFileTypes: true })) {
+        if (dir.isDirectory()) ids.add(dir.name)
       }
+    } catch {
+      // Desktop and CLI are independently optional.
     }
+  }
+  const out: AntigravityRef[] = []
+  for (const id of ids) {
+    const ref = await localAntigravityRef(id)
+    if (ref) out.push(ref)
   }
   return out
 }
@@ -2167,11 +2166,13 @@ async function scanLocalWorkLog(days: number): Promise<SessionDayScan[]> {
       /* 깨진 파일은 건너뛴다 */
     }
   }
+  // mergeWorkLog includes the full local calendar day of the cutoff.
+  const firstDay = new Date(cutoff).setHours(0, 0, 0, 0)
   for (const ref of agRefs) {
-    if (ref.mtime < cutoff) continue
+    if (ref.mtime < firstDay) continue
     const cacheKey = `antigravity:${ref.sessionId}`
     const cached = cache[cacheKey]
-    if (cached && cached.mtime === ref.mtime) {
+    if (cached && cached.mtime === ref.mtime && cached.sourceStamp === ref.sourceStamp) {
       nextCache[cacheKey] = cached
       if (cached.days.length) {
         out.push({
@@ -2186,10 +2187,11 @@ async function scanLocalWorkLog(days: number): Promise<SessionDayScan[]> {
       continue
     }
     try {
-      const read = await readTail(ref.file)
+      const read = await readTail(ref.file, MAX_TIME_BYTES, ref.info, ref.sourceStamp)
       const scan = daysFromAntigravityTranscriptContent(read.content)
       const entry: WorkLogScanCacheEntry = {
         mtime: ref.mtime,
+        sourceStamp: ref.sourceStamp,
         cwd: scan.cwd,
         provider: 'antigravity',
         ...(scan.originDevice ? { originDevice: scan.originDevice } : {}),

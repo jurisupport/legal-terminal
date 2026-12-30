@@ -89,6 +89,38 @@ try {
     assert.deepEqual(await readAdvisoryTime(ref(provider,'profile:host1')),local)
     assert(!JSON.stringify(local).includes(sessionId)&&!JSON.stringify(local).includes(privateText))
   }
+  // Queued inputs can be written after a later tool step. Never sort these
+  // into a billable pair; keep intact work on either side of the disputed window.
+  async function checkAg(rows, minutes, kinds) {
+    put(file.antigravity, rows)
+    const local = await readAdvisoryTime(ref('antigravity'))
+    assert.deepEqual(local.events.map(e=>e.kind), kinds)
+    assert.deepEqual(local.events.map(e=>(e.at-start)/60000), minutes)
+    assert.deepEqual(await readAdvisoryTime(ref('antigravity','profile:host1')), local)
+  }
+  const user = n=>ag(n,'USER_INPUT')
+  const completed = n=>ag(n,'PLANNER_RESPONSE',{status:'DONE'})
+  await checkAg([user(0),completed(1),user(4),completed(5),ag(8,'GENERIC'),user(6),completed(9),user(11)],
+    [0,1,4,5,8,9,11],['user','assistant','user','assistant','break','assistant','user'])
+  await checkAg([user(0),completed(2),user(5),completed(7),user(3),user(1),user(6),user(9),completed(10),user(12)],
+    [0,7,9,10,12],['user','break','user','assistant','user'])
+  await checkAg([user(0),completed(1),user(4),ag(6,'PLANNER_RESPONSE',{status:'ERROR'}),user(9)],
+    [0,1,4,6,9],['user','assistant','user','break','user'])
+  for (const broken of [
+    [...fixtures.antigravity,ag(7,'USER_INPUT',{created_at:'2026-02-31T05:00:11Z'})],
+    [...fixtures.antigravity,ag(12,'USER_INPUT',{created_at:Date.now()+60000})],
+    [...fixtures.antigravity,ag(7,'USER_INPUT',{created_at:'bad'})],
+    [...fixtures.antigravity,ag(6,'USER_INPUT',{sessionId:'different'})],
+  ]) {
+    put(file.antigravity,broken)
+    await rejectBoth('antigravity')
+  }
+  put(file.codex,[...fixtures.codex,codex(9,'user_message')])
+  await rejectBoth('codex')
+  put(file.codex, fixtures.codex)
+  put(file.antigravity, fixtures.antigravity)
+  console.log('PASS Antigravity time reversals and error boundaries, strict invalid/future/mixed session rejection')
+
   // Legacy remote rows have no provider. Resolve one exact identity or decline.
   const unknown = {...ref('claude', 'profile:host1'),discover:true}
   await reject(unknown) // fixture has the same ID in all three providers

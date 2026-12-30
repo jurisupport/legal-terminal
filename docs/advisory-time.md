@@ -8,4 +8,10 @@
 
 세션 시간을 그대로 청구하지 않습니다. **웹에서 월별 정산 열기**로 해당 사건과 계약을 열어 실제 검토 시간과 안내 문구를 확인하세요. 세션에 없는 업무는 직접 추가할 수 있습니다. 자동 전송 이후에 쥬리서포트에서 검토하고 승인한 기록만 정산됩니다.
 
-검증에는 `npm run typecheck`, `npm run build`와 `scripts/verify-advisory-time-extraction.mjs`, `scripts/verify-advisory-time-provenance.mjs`, `scripts/verify-work-time-link.mjs`, `scripts/verify-work-time-ui.mjs`를 사용합니다. 검증용 스크립트는 임시 홈과 모의 연결을 사용합니다.
+## Antigravity 기록을 확인할 때
+
+- 로컬 작업일지는 Antigravity 앱과 CLI의 기본 기록 폴더를 함께 찾습니다. 같은 폴더에 전체본과 축약본이 있으면 전체본을 우선하고, 두 폴더에 같은 ID가 있으면 잘못 연결할 수 있어 제외합니다. 파일이 발견돼도 지시나 작업 기록이 없거나 조회 기간 밖이면 목록에 표시되지 않을 수 있습니다.
+- 로컬과 SSH에서 Antigravity의 시각이 거꾸로 기록되면 순서를 임의로 바꾸지 않습니다. 역전된 시각부터 직전 최고 시각까지의 구간을 끊고 그 앞뒤의 정상 활동만 산정합니다. 오류로 끝난 응답도 검토 시작점에서 제외합니다. 자동 전송한 활동의 앞부분이 나중에 바뀌면 자동 반영을 멈추므로 기존 기록을 먼저 검토하세요.
+- 추정 구간이 없거나 1분 미만인 경우 실제 업무가 없었다고 단정할 수 없습니다. 실제 작업 여부와 약정에 맞춰 확인하세요.
+
+로컬 검색과 시간 추출 회귀시험은 `npm run verify:advisory-time`으로 실행합니다. 모의 SSH 시험은 Python 3와 /bin/sh가 필요합니다. 전체 검증에는 `npm run typecheck`, `npm run build`와 `scripts/verify-advisory-time-extraction.mjs`, `scripts/verify-advisory-time-provenance.mjs`, `scripts/verify-work-time-link.mjs`, `scripts/verify-work-time-ui.mjs`를 사용합니다. 검증용 스크립트는 임시 홈과 모의 연결을 사용합니다.
