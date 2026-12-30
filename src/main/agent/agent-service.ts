@@ -2894,6 +2894,7 @@ function flushSessionPromptMeta(session: AgentSession, mtime?: number): void {
   if (promptAt) session.recordedPromptAt = promptAt
   void rememberSessionMeta({
     sessionId: session.resumeSessionId,
+    provider: session.provider,
     cwd: session.cwd,
     ...(promptAt ? { lastPromptAt: promptAt } : {}),
     mtime: mtime ?? promptAt ?? Date.now(),
@@ -3029,6 +3030,7 @@ function recordTurnCost(session: AgentSession, message: Record<string, unknown>)
   const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
   void rememberSessionMeta({
     sessionId: session.resumeSessionId,
+    provider: session.provider,
     cwd: session.cwd,
     costDelta: { date, usd },
     ssh: session.source === 'ssh' ? session.ssh : undefined
@@ -3262,6 +3264,7 @@ async function generateSessionTitle(session: AgentSession): Promise<void> {
   if (session.resumeSessionId) {
     await rememberSessionMeta({
       sessionId: session.resumeSessionId,
+      provider: session.provider,
       cwd: session.cwd,
       generatedTitle: title,
       ssh: session.source === 'ssh' ? session.ssh : undefined
@@ -3351,6 +3354,7 @@ async function generateWorkSummary(session: AgentSession, turns: number): Promis
   session.workSummaryAtTurn = turns
   await rememberSessionMeta({
     sessionId: session.resumeSessionId,
+    provider: session.provider,
     cwd: session.cwd,
     workSummary: summary,
     workSummaryAt: Date.now(),
@@ -3497,6 +3501,7 @@ async function flushPendingDepartment(session: AgentSession): Promise<{ ok: bool
   if (!choice || !session.resumeSessionId) return { ok: true }
   const saved = await rememberSessionMeta({
     sessionId: session.resumeSessionId,
+    provider: session.provider,
     cwd: session.cwd,
     ...choice,
     ssh: session.source === 'ssh' ? session.ssh : undefined
@@ -3823,6 +3828,8 @@ async function ensureCodexThread(session: AgentSession, protectExecution = false
   if (!threadId) throw new Error('Codex thread를 시작하지 못했습니다.')
   session.codexThreadId = threadId
   session.resumeSessionId = threadId
+  // The first prompt was dispatched before Codex assigned its durable thread ID.
+  if (typeof flushSessionPromptMeta === 'function') flushSessionPromptMeta(session)
   session.freshSession = undefined
   session.codexThreadReady = true
   session.codexMcpMode = session.permissionMode
@@ -4421,6 +4428,7 @@ function handleCodexJsonLine(session: AgentSession, line: string): void {
     if (threadId) {
       session.codexThreadId = threadId
       session.resumeSessionId = threadId
+      if (typeof flushSessionPromptMeta === 'function') flushSessionPromptMeta(session)
       session.codexThreadReady = true
       emit(session, { type: 'session:init', sessionId: session.id, cwd: session.cwd, provider: session.provider, source: session.source })
     }
@@ -4954,6 +4962,7 @@ async function runAntigravityMessage(
     if (running.signal.aborted || session.detached || session.running !== running) return
     if (message.event === 'init') {
       session.resumeSessionId = stringValue(message.conversation_id) ?? session.resumeSessionId
+      if (typeof flushSessionPromptMeta === 'function') flushSessionPromptMeta(session)
       emit(session, { type: 'session:init', sessionId, cwd: session.cwd, provider: session.provider, source: session.source })
     } else if (message.event === 'step_update') {
       const step = asRecord(message.step_update)

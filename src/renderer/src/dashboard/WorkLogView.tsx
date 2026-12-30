@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import type { SessionTranscript, SshProfile, WorkLogDay, WorkLogFile, WorkLogItem, WorkLogStatus } from '../env'
+import { WorkTimeConnection } from './WorkTimeConnection'
 import { BoardMarkdown } from './BoardMarkdown'
 
 const WORK_LOG_DAYS = 30
@@ -554,6 +555,9 @@ function WorkLogDetail({
             </button>
           )}
         </div>
+      )}
+      {!item.board && typeof window.lt?.sessions?.advisoryTime === 'function' && (
+        <WorkTimeConnection key={itemKey(item) + item.provider} item={item} date={date} />
       )}
       <section>
         <h3>시킨 일</h3>

@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import ts from 'typescript'
+
+// Load the real main-process modules, but replace both the home directory and SSH transport.
+// No Electron profile or developer transcripts are opened.
+const home = mkdtempSync(join(tmpdir(), 'lt-time-fixture-'))
+const require = createRequire(import.meta.url)
+const mockProfile = { id: 'host1', host: 'example.invalid', user: 'fixture' }
+const privateText = 'private-name-body-or-path'
+const sessionId = 'test-0123456789'
+const start = Date.parse('2026-06-01T01:00:00Z')
+const iso = n => new Date(start + n * 60000).toISOString()
+let remoteCalls = 0
+let forged
+const loaded = new Map()
+const special = {
+  os: {homedir: () => home}, 'node:os': {homedir: () => home},
+  './settings': { getSettings: async () => ({ sshProfiles: [mockProfile] }) },
+  './sshOptions': {
+    async execPooledSsh(ssh, script, opts) {
+      assert.equal(ssh, mockProfile)
+      remoteCalls++
+      if (forged) return {code:0, stdout:forged}
+      const child = spawnSync('/bin/sh', ['-c', script], {
+        env:{HOME:home,PATH:process.env.PATH},encoding:'utf8',timeout:opts.timeoutMs,maxBuffer:opts.maxOutputBytes
+      })
+      if (child.error) throw child.error
+      assert(!child.stdout.includes(privateText) && !child.stdout.includes(sessionId) && !child.stdout.includes(home))
+      return {code:child.status,stdout:child.stdout,stderr:child.stderr}
+    }
+  }
+}
+function load(name) {
+  if (loaded.has(name)) return loaded.get(name)
+  const {outputText}=ts.transpileModule(readFileSync(new URL('../src/main/'+name+'.ts',import.meta.url),'utf8'), {
+    compilerOptions: {target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}
+  })
+  const module={exports:{}}
+  const dep = key => {
+    if (Object.hasOwn(special,key)) return special[key]
+    if (key==='./advisoryTimeRemote' || key==='./sessions') return load(key.slice(2))
+    if (/^(?:node:)?(?:fs(?:\/promises)?|path|crypto)$/.test(key)) return require(key)
+    return {}
+  }
+  new Function('require','module','exports',outputText)(dep,module,module.exports)
+  loaded.set(name,module.exports)
+  return module.exports
+}
+const file = {
+  claude:join(home,'.claude','projects','-example',sessionId+'.jsonl'),
+  codex:join(home,'.codex','sessions','2026','06','01','rollout-2026-06-01T01-00-00-'+sessionId+'.jsonl'),
+  antigravity:join(home,'.gemini','antigravity-cli','brain',sessionId,'.system_generated','logs','transcript_full.jsonl')
+}
+const put = (f,rows) => {
+  mkdirSync(dirname(f),{recursive:true})
+  writeFileSync(f,Array.isArray(rows)?rows.map(r=>JSON.stringify(r)).join('\n'):rows)
+}
+const claude = (n,type,override={})=>({type,timestamp:iso(n),sessionId,
+  message:{role:type,stop_reason:'end_turn',content:privateText},...override})
+const codex = (n,type,params={})=>({type:'event_msg',timestamp:iso(n),payload:{type,...params,message:privateText}})
+const ag = (n,type,extra={})=>({type,created_at:start+n*60000,content:privateText,...extra})
+const fixtures={
+  claude:[claude(0,'user'),claude(1,'assistant',{message:{role:'assistant',content:[{type:'tool_use'}]}}),
+    claude(1,'user',{isSidechain:true}),claude(1,'user',{isMeta:true}),
+    claude(2,'user',{toolUseResult:privateText}),claude(3,'assistant'),claude(10,'user')],
+  codex:[{type:'session_meta',payload:{id:sessionId,cwd:privateText}},
+    codex(0,'task_started'),codex(0,'user_message'),codex(1,'agent_message',{phase:'commentary'}),
+    codex(2,'exec_command_end'),codex(3,'task_complete'),codex(10,'task_started'),codex(10,'user_message')],
+  antigravity:[ag(0,'USER_INPUT'),ag(1,'PLANNER_RESPONSE',{tool_calls:[{name:'read_file'}]}),
+    ag(2,'TOOL_RESULT'),ag(3,'PLANNER_RESPONSE'),ag(10,'USER_INPUT')]
+}
+try {
+  const {readAdvisoryTime}=load('advisoryTime')
+  const ref=(provider,sourceKey='local')=>({provider,sessionId,sourceKey})
+  const noLeak=err=>{assert.doesNotMatch(err.message,/private-name|test-012345|[.]jsonl|[.]claude|[.]codex/);return true}
+  const reject=async input=>assert.rejects(readAdvisoryTime(input),noLeak)
+  const rejectBoth=async provider=>{for (const scope of ['local','profile:host1'])await reject(ref(provider,scope))}
+  for(const [provider,rows] of Object.entries(fixtures)){
+    put(file[provider],rows)
+    const local=await readAdvisoryTime(ref(provider))
+    assert.deepEqual(local,{provider,sessionKey:createHash('sha256').update(provider+':'+sessionId).digest('hex'),
+      events:['user','tool','tool','assistant','user'].map((kind,i)=>({kind,at:start+[0,1,2,3,10][i]*60000}))})
+    assert.deepEqual(await readAdvisoryTime(ref(provider,'profile:host1')),local)
+    assert(!JSON.stringify(local).includes(sessionId)&&!JSON.stringify(local).includes(privateText))
+  }
+  // A partial Codex turn between scans must not change the previously approved event prefix.
+  const previous = await readAdvisoryTime(ref('codex'))
+  put(file.codex,[...fixtures.codex,codex(11,'task_started')])
+  assert.deepEqual(await readAdvisoryTime(ref('codex')),previous)
+  assert.deepEqual(await readAdvisoryTime(ref('codex','profile:host1')),previous)
+  put(file.codex,[...fixtures.codex,codex(11,'task_started'),codex(11,'user_message')])
+  const appended=await readAdvisoryTime(ref('codex'))
+  assert.deepEqual(appended.events.slice(0,-1),previous.events)
+  assert.deepEqual(appended.events.at(-1),{kind:'user',at:start+11*60000})
+  const calls=remoteCalls
+  for (const sourceKey of ['', 'profile:missing', 'ssh:user@host', 'profile:bad;echo'])await reject(ref('codex',sourceKey))
+  for (const id of ['../foobar', 'bad;whoami', 'bad"session', 'x\nidowned', 'a', '$HOME/codex']) {
+    await reject({...ref('codex','profile:host1'),sessionId:id})
+    await reject({...ref('claude'),sessionId:id})
+  }
+  await reject(ref('other'))
+  assert.equal(remoteCalls,calls)
+  for (const rows of [
+    [claude(1,'user'),claude(2,'assistant',{sessionId:'other'})],
+    [claude(1,'user'),claude(2,'assistant',{timestamp:new Date(Date.now()+86400000).toISOString()})],
+    [claude(1,'user'),claude(0,'assistant')],
+    [claude(0,'user',{userId:'a'}),claude(2,'assistant',{userId:'b'})],
+    [claude(0,'user',{isMeta:true}),claude(2,'assistant')],
+    [claude(0,'user',{timestamp:'2026-02-31T02:00:00Z'}),claude(2,'assistant')],
+    Array.from({length:5001},(_,i)=>claude(i,'user')),
+    '{"invalid":"'+privateText,
+    ' '.repeat(16*1024*1024+1)
+  ]) {
+    put(file.claude,rows)
+    await rejectBoth('claude')
+  }
+  const outside=join(home,'outside.jsonl')
+  put(outside,fixtures.claude)
+  rmSync(file.claude)
+  symlinkSync(outside,file.claude,'file')
+  await rejectBoth('claude')
+  put(join(home,'.codex','sessions',sessionId+'.jsonl'),fixtures.codex)
+  await rejectBoth('codex')
+  forged=JSON.stringify([[iso(0),'user'],[iso(1),'assistant',privateText]])
+  await reject(ref('claude','profile:host1'))
+  console.log('PASS local + simulated SSH Claude, Codex, Antigravity timing parity, hashed identity, no content, profile/session scope, invalid/oversize/mixed/future/duplicate/symlink rejection')
+}finally{rmSync(home,{force:true,recursive:true})}

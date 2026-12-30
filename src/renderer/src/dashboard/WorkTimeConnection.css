@@ -1,0 +1,35 @@
+.wlog-time {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  padding: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.wlog-time-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.wlog-time-title strong { font-size: 13px; color: var(--fg-strong); }
+.wlog-time-title span { color: var(--fg-muted); }
+.wlog-time select {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin-top: 4px;
+  color: var(--fg);
+  font: inherit;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 6px;
+}
+.wlog-time > label { min-width: 0; }
+.wlog-time-confirm { display: flex; align-items: flex-start; gap: 6px; }
+.wlog-time input { margin: 3px 0 0; }
+.wlog-time .wlog-detail-actions { align-items: center; }
+.wlog-time button:disabled { opacity: .5; cursor: default; }
+.wlog-time-web { justify-self: start; color: var(--fg-strong); text-decoration: underline; text-underline-offset: 3px; padding: 0; font: inherit; cursor: pointer; border: 0; background: none; }
+.wlog-time [role="status"]:empty { display: none; }

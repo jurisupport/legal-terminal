@@ -182,7 +182,8 @@ async function rawPost(
   token: string,
   body: unknown,
   sid: string | null | undefined,
-  epoch: number
+  epoch: number,
+  allowed?: () => boolean
 ): Promise<{ status: number; sid: string | null; text: string }> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
@@ -195,6 +196,7 @@ async function rawPost(
       await new Promise<void>((resolve) => setTimeout(resolve, Math.min(nextMcpPostAt - Date.now(), 60_000)))
     }
     if (changingCredentials || epoch !== accountEpoch) throw new Error('계정이 변경되었습니다. 다시 조회해 주세요.')
+    if (allowed && !allowed()) throw new Error('연결이 변경되었습니다.')
     nextMcpPostAt = Date.now() + MCP_REQUEST_INTERVAL_MS
     // Only the network attempt has a timeout; pacing/backoff must not consume it.
     const ctrl = new AbortController()
@@ -292,7 +294,7 @@ async function openSession(token: string, epoch: number): Promise<string> {
 }
 
 // 도구 호출 본체. 세션 만료 시 1회 재수립 후 재시도.
-async function callToolNow(name: string, args: Record<string, unknown>, epoch: number, boardAccount?: string): Promise<unknown> {
+async function callToolNow(name: string, args: Record<string, unknown>, epoch: number, boardAccount?: string, allowed?: () => boolean): Promise<unknown> {
   const saved = await getToken()
   if (boardAccount && (!saved || boardAccountKey(saved) !== boardAccount || epoch !== accountEpoch)) throw boardAccountChanged()
   if (!saved) throw new Error('JuriSupport 토큰이 설정되지 않았습니다.')
@@ -309,7 +311,8 @@ async function callToolNow(name: string, args: Record<string, unknown>, epoch: n
       token,
       { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } },
       sessionId,
-      epoch
+      epoch,
+      allowed
     )
 
   let resp = await call()
@@ -395,6 +398,21 @@ async function callTool(name: string, args: Record<string, unknown>, epoch = acc
 
 async function listMcpTools(epoch = accountEpoch): Promise<McpToolInfo[]> {
   return enqueueMcp(() => listMcpToolsNow(epoch))
+}
+
+// Keep the contract list and subsequent dispatch on the same credential, including queue delays.
+// This capability never crosses IPC. It has no grant to approve time or issue invoices.
+export async function advisoryTimeConnection() {
+  const pin = await getBoardTodoAccount()
+  const epoch = accountEpoch
+  const list = await callTool('list_advisory_time_contracts', {}, epoch, pin)
+  return {
+    list,
+    sync: (payload: Record<string, unknown>, allowed: () => boolean) => enqueueMcp(async () => {
+      if (!allowed() || changingCredentials || accountEpoch !== epoch) throw new Error('연결이 변경되었습니다.')
+      return callToolNow('sync_advisory_time_session', payload, epoch, pin, allowed)
+    })
+  }
 }
 
 export interface JsTodoProgress {

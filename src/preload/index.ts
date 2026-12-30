@@ -1375,6 +1375,8 @@ const api = {
       ipcRenderer.invoke('sessions:byCase', q),
     workLog: (days?: number, options?: { quick?: boolean; force?: boolean }): Promise<WorkLogDay[]> =>
       ipcRenderer.invoke('sessions:workLog', { days, quick: options?.quick, force: options?.force }),
+    advisoryTime: (input: import('../main/workTimeLink').WorkTimeRequest): Promise<import('../main/workTimeLink').WorkTimeResult> =>
+      ipcRenderer.invoke('sessions:advisoryTime', input),
     workLogDepartments: (): Promise<WorkLogDepartment[]> => ipcRenderer.invoke('sessions:workLogDepartments'),
     loadBoardState: (): Promise<{
       version: 1

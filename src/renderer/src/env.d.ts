@@ -1252,6 +1252,7 @@ export interface LtApi {
     remember: (input: SessionRememberInput) => Promise<{ ok: boolean; error?: string }>
     byCase: (q: CaseActivityQuery) => Promise<Record<string, CaseActivity>>
     workLog: (days?: number, options?: { quick?: boolean; force?: boolean }) => Promise<WorkLogDay[]>
+    advisoryTime: import('../../main/workTimeLink').WorkTimeApi
     workLogDepartments: () => Promise<WorkLogDepartment[]>
     loadBoardState: () => Promise<{
       version: 1

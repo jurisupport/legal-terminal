@@ -76,6 +76,7 @@ import {
   type CasePairingRecord
 } from './caseSyncData'
 import { getSettings } from './settings'
+import { remoteTimingScript, type TimeProvider } from './advisoryTimeRemote'
 
 // claude Code 세션 transcript: ~/.claude/projects/<인코딩폴더>/<sessionId>.jsonl
 // 폴더 인코딩이 비영숫자→'-'(한글 충돌)이라, 폴더명 계산 대신 transcript 내부 cwd로 매칭한다.
@@ -134,6 +135,7 @@ export interface SessionSearchContext {
 }
 
 export interface SessionMetaInput extends SessionSearchContext {
+  provider?: WorkLogProvider
   originDevice?: 'android' | 'desktop'
   sessionId: string
   cwd: string
@@ -1523,31 +1525,77 @@ export function parseCodexTranscriptMessages(
   return { messages: messages.slice(-MAX_SESSION_HISTORY_MESSAGES), model }
 }
 
-async function findLocalCodexTranscriptFile(sessionId: string): Promise<string | undefined> {
+// Visit filenames only. Recovering an old index entry must never open other Codex chats.
+async function visitCodexFiles(visit: (name: string, file: string) => boolean): Promise<void> {
   const root = join(homedir(), '.codex', 'sessions')
-  const suffix = `-${sessionId}.jsonl`
-  const exact = `${sessionId}.jsonl`
-  const walk = async (dir: string, depth: number): Promise<string | undefined> => {
-    if (depth > 4) return undefined
-    let entries
-    try {
-      entries = await readdir(dir, { withFileTypes: true })
-    } catch {
-      return undefined
+  const walk = async (dir: string, depth: number): Promise<boolean> => {
+    if (depth > 4) return false
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+    for (const ent of entries) {
+      if (ent.isFile() && ent.name.endsWith('.jsonl') && visit(ent.name, join(dir, ent.name))) return true
     }
     for (const ent of entries) {
-      if (ent.isFile() && (ent.name.endsWith(suffix) || ent.name === exact)) {
-        return join(dir, ent.name)
-      }
+      if (ent.isDirectory() && await walk(join(dir, ent.name), depth + 1)) return true
     }
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue
-      const found = await walk(join(dir, ent.name), depth + 1)
-      if (found) return found
-    }
-    return undefined
+    return false
   }
-  return walk(root, 0)
+  await walk(root, 0)
+}
+
+async function findLocalCodexTranscriptFile(sessionId: string, requireUnique = false): Promise<string | undefined> {
+  let candidate: string | undefined
+  const suffix = '-'+sessionId+'.jsonl'
+  const exact = sessionId+'.jsonl'
+  await visitCodexFiles((name, file) => {
+    if (name !== exact && !name.endsWith(suffix)) return false
+    if (candidate) throw new Error('세션 기록이 중복됩니다.')
+    candidate = file
+    return !requireUnique
+  })
+  return candidate
+}
+
+// Only classify provider-less, locally indexed sessions not already matched by a transcript scan.
+// Preserve the original index, and refuse ambiguous filenames. No title or cwd heuristics.
+async function recoverCodexProvider(entries: SessionMeta[], scans: WorkLogScanSource[]): Promise<void> {
+  const scanned = new Set(scans.find(s => s.sourceKey === 'local')?.sessions.map(s => s.sessionId))
+  const candidates = new Map(entries.filter(e =>
+    e.sourceKey === 'local' && !e.provider && !e.ssh && !e.sshLabel && !e.profileId &&
+    safeSessionId(e.sessionId) && !scanned.has(e.sessionId)
+  ).map(e => [e.sessionId, e]))
+  if (!candidates.size) return
+  const matches = new Map<string, number>()
+  await visitCodexFiles(name => {
+    const id = name.slice(0, -6).replace(/^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-/, '')
+    if (candidates.has(id)) matches.set(id, (matches.get(id) ?? 0) + 1)
+    return false
+  })
+  for (const [id, entry] of candidates) if (matches.get(id) === 1) entry.provider = 'codex'
+}
+
+// Billing reads accept only a session ID and a saved source. No caller-supplied path or SSH command.
+export async function findAdvisorySessionFile(provider: TimeProvider, id: string): Promise<string | undefined> {
+  if (!safeSessionId(id) || id.startsWith('.')) return
+  if (provider === 'codex') return findLocalCodexTranscriptFile(id, true)
+  if (provider === 'antigravity') {
+    const candidates = antigravityTranscriptCandidates(id)
+    for (const pair of [candidates.slice(0, 2), candidates.slice(2)]) {
+      const matches = (await Promise.all(pair.map(async f => (await stat(f).catch(() => null))?.isFile() ? f : null))).filter(Boolean)
+      if (matches.length) return matches.length === 1 ? matches[0] ?? undefined : undefined
+    }
+    return
+  }
+  if (provider !== 'claude') return
+  const refs = (await listTranscripts()).filter(ref => ref.sessionId === id)
+  return refs.length === 1 ? refs[0].file : undefined
+}
+
+export async function readRemoteAdvisoryTiming(source: string, provider: TimeProvider, id: string): Promise<unknown> {
+  if (!safeSessionId(id) || !/^profile:[A-Za-z0-9._-]{1,160}$/.test(source)) return null
+  const profiles = ((await getSettings()).sshProfiles ?? []).filter(p => p.id === source.slice(8))
+  if (profiles.length !== 1 || !/^[^\s@-][^\s@]*$/.test(profiles[0].user) || !profiles[0].host) return null
+  const raw = await execSessionSsh(profiles[0], remoteTimingScript(provider, id), 30000, 3 * 1024 * 1024)
+  return raw ? JSON.parse(raw) : null
 }
 
 async function readLocalCodexTranscript(sessionId: string): Promise<TranscriptRead | null> {
@@ -2564,7 +2612,8 @@ async function collectWorkLogScans(days: number, waitRemote: boolean, force = fa
       return { sourceKey: remoteSourceKey(p), profileId: p.id, sshLabel: p.label, sessions }
     })
   )
-  scans.push(...remotes.filter((r) => r.sessions.length))
+  // Index-only sessions (including Codex) still need the saved profile for this source.
+  scans.push(...remotes)
   return scans
 }
 
@@ -2606,6 +2655,7 @@ export async function listWorkLog(
   const scans = await collectWorkLogScans(days, !options.quick, options.force === true)
   // 인덱스는 원격 동기화(collectWorkLogScans 내)가 끝난 뒤 읽어야 방금 당겨온 제목·요약이 보인다.
   const entries = await readSessionIndex()
+  await recoverCodexProvider(entries, scans)
   return mergeWorkLog(scans, entries, Date.now(), days, cards)
 }
 

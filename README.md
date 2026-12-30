@@ -25,7 +25,7 @@ legal-terminal은 사건 폴더, 전자소송기록 뷰어, 문서 에디터, AI
 | **일반 질문** | 사건을 선택하지 않고 질문하거나 글을 다듬을 때 | 앱 시작 시 열린 대화창 또는 사이드바 **일반 질문** |
 | **개별 사건** | 한 사건의 기록을 검토하고 서면을 작성할 때 | **사건 추가** 또는 사건 목록 |
 
-[빠른 설치](#빠른-설치) · [처음 쓰는 순서](#처음-쓰는-순서) · [문서 인용](#문서-인용) · [v0.1.423 주요 변경](#이번-업데이트)
+[빠른 설치](#빠른-설치) · [처음 쓰는 순서](#처음-쓰는-순서) · [문서 인용](#문서-인용) · [v0.1.424 주요 변경](#이번-업데이트)
 
 ## 미디어 작업
 
@@ -211,14 +211,22 @@ JuriSupport에 연결하면 등록된 사건·기일·당사자·할일을 가�
 
 ## 이번 업데이트
 
-[v0.1.423 다운로드](https://github.com/jurisupport/legal-terminal/releases/tag/v0.1.423) · [이전 버전과 변경 사항 비교](https://github.com/jurisupport/legal-terminal/compare/v0.1.422...v0.1.423)
+[v0.1.424 다운로드](https://github.com/jurisupport/legal-terminal/releases/tag/v0.1.424) · [이전 버전과 변경 사항 비교](https://github.com/jurisupport/legal-terminal/compare/v0.1.423...v0.1.424)
+
+### 자문계약별 업무 시간 정산
+
+- **세션 보드 → 날짜별 기록**에서 작업 세션을 열고 쥬리서포트에 등록한 자문계약을 선택합니다. 세션 전체가 해당 계약의 업무인지 확인한 뒤 한 번만 전송하거나 자동 연동을 켭니다.
+- 자동 연동을 켜면 작업일지를 갱신할 때 연결된 세션의 변경을 확인합니다. 대화 본문이나 파일은 보내지 않습니다.
+- 쥬리서포트 웹에서 추정 시간을 검토하고 조정할 수 있습니다. 승인한 시간만 월별 정산에 반영합니다. [연동 방법과 전송 범위](docs/advisory-time.md)
+
+### v0.1.423 변경 사항
 
 - **창을 분리하거나 다시 붙인 뒤** 원래 창과 새 창에서 클릭과 키보드 입력을 이어갈 수 있도록 수정했습니다. 분리 창에는 다른 문서의 복구 안내가 뜨지 않습니다.
 - **화면이 다시 응답하면** 멈춤 경고가 닫힙니다. 할 일 일괄 완료와 스킬 삭제는 앱의 확인 창에서 취소할 수 있습니다.
 
 ### 울란지 D200 작업 탭
 
-Windows에서 [리걸터미널](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.423/legal-terminal-Setup.exe)과 [울란지 덱 프로그램](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.423/Ulanzi-Deck-Tasks-x64.exe)을 모두 업데이트하세요. 먼저 작업을 저장하고 기존 앱과 덱, Ulanzi Studio를 종료합니다. 덱을 쓰지 않는 분은 앱만 설치하면 됩니다.
+Windows에서 [리걸터미널](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.424/legal-terminal-Setup.exe)과 [울란지 덱 프로그램](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.423/Ulanzi-Deck-Tasks-x64.exe)을 모두 업데이트하세요. 먼저 작업을 저장하고 기존 앱과 덱, Ulanzi Studio를 종료합니다. 덱을 쓰지 않는 분은 앱만 설치하면 됩니다.
 
 | 버튼 | 짧게 누르기 | 길게 누르기 |
 |---|---|---|
@@ -313,12 +321,12 @@ legal-terminal의 Claude Agent는 Claude Code 기반으로 동작합니다. [`ju
 
 ## 개발
 
-이 README의 사용자 기능 설명은 **배포 v0.1.423 기준**입니다. 같은 소스로 실행하려면 해당 릴리스 태그를 사용합니다.
+이 README의 사용자 기능 설명은 **배포 v0.1.424 기준**입니다. 같은 소스로 실행하려면 해당 릴리스 태그를 사용합니다.
 
 ```bash
 git clone https://github.com/jurisupport/legal-terminal.git
 cd legal-terminal
-git switch --detach v0.1.423
+git switch --detach v0.1.424
 npm ci
 npm run dev
 ```

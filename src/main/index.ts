@@ -69,6 +69,8 @@ import { previewHomeCaseSessionMoves, runHomeCaseSessionMoves } from './caseSess
 import { configureProjectAgent, getProjectWorkspace, disposeProjectMcp } from './projectAgent'
 import type { ProjectFolderLink, ProjectInput } from '../shared/project'
 import * as js from './jurisupport'
+import { readAdvisoryTime } from './advisoryTime'
+import { WorkTimeLinks, type WorkTimeRequest } from './workTimeLink'
 import { pairedFileEvidence, containsCaseNumber, FILE_EVIDENCE_ENTRY_LIMIT } from './todoFileEvidence'
 import { setupStatus } from './setupCheck'
 import {
@@ -1040,6 +1042,13 @@ ipcMain.handle('dialog:openCase', async () => {
 })
 
 // ── JuriSupport(본체) MCP IPC ──
+const timeLinks = new WorkTimeLinks(() => join(app.getPath('userData'), 'advisory-work-links.json'),
+  js.advisoryTimeConnection, readAdvisoryTime)
+js.onAgentMcpAccountChange(() => timeLinks.reset())
+ipcMain.handle('sessions:advisoryTime', async (_event, input: WorkTimeRequest) => {
+  try { return await timeLinks.request(input) }
+  catch { return { linked: false, error: '시간 연동 상태를 확인할 수 없습니다.' } }
+})
 function broadcastJuriSupportTokenChange(): void {
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('js:tokenChanged')
@@ -1303,10 +1312,12 @@ ipcMain.handle('sessions:saveActivityState', (_e, patch: Parameters<typeof saveT
 ipcMain.handle('sessions:setDepartment', (_e, input: Parameters<typeof setSessionDepartment>[0]) => setSessionDepartment(input))
 ipcMain.handle('sessions:workLog', async (_e, p: { days?: number; quick?: boolean; force?: boolean } | undefined) => {
   const days = p?.days ?? 30
-  return listWorkLog(days, await boardWorkLogCards(Date.now() - days * 86_400_000), {
+  const log = await listWorkLog(days, await boardWorkLogCards(Date.now() - days * 86_400_000), {
     quick: p?.quick === true,
     force: p?.force === true
   })
+  timeLinks.observe(log, p?.quick === true)
+  return log
 })
 // 사건 미연결 폴더 작업 그룹
 ipcMain.handle('sessions:byFolder', (_e, q: CaseActivityQuery) => listFolderActivity(q))

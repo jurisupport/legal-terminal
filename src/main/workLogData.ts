@@ -756,13 +756,15 @@ export function mergeWorkLog(
     const date = dateKeyLocal(ts)
     if (date < cutoffKey) continue
     const cost = meta.costByDay?.[date]
+    const remote = !!meta.sourceKey && meta.sourceKey !== 'local'
+    const host = remote ? scans.find(s => s.sourceKey === meta.sourceKey) : undefined
     push(date, {
       sessionId: meta.sessionId,
       originDevice: meta.originDevice === 'android' || meta.originDevice === 'desktop' ? meta.originDevice : undefined,
       ...(meta.provider ? { provider: meta.provider } : {}),
       cwd: meta.cwd,
-      profileId: meta.profileId,
-      sshLabel: meta.sshLabel,
+      profileId: remote ? host?.profileId : meta.profileId,
+      sshLabel: remote ? host?.sshLabel || meta.sshLabel || '원격 세션' : meta.sshLabel,
       caseNumber: meta.caseNumber,
       caseName: meta.caseName,
       client: meta.client,
