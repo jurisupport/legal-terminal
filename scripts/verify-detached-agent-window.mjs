@@ -174,7 +174,10 @@ function runApp({ root, temp, closeMode }) {
   }))`)
   const tearOut = async (source, { blockSave = false } = {}) => {
     const before = windows.length
-    if (checkInput) {
+    // The hosted macOS window server can keep the native drag loop open
+    // after a synthetic mouse-up. Dispatch the same drag events there, then
+    // verify real window activation, mouse clicks and typing on both hosts.
+    if (checkInput && process.env.GITHUB_ACTIONS !== 'true') {
       const start = await evaluate(source, `(() => {
         const tab = [...document.querySelectorAll('.tab-title')].find(t => t.innerText.includes('이동할 대화'))
         const rect = tab.getBoundingClientRect()
@@ -224,6 +227,9 @@ function runApp({ root, temp, closeMode }) {
 
       if (checkInput) {
         const detached = await tearOut(source)
+        for (const channel of ['tabs:beginDrag', 'tabs:endDrag']) {
+          assert.ok(calls.some(call => call.windowId === source.id && call.channel === channel), channel)
+        }
         assert.equal(detached.isFocused(), true)
         assert.equal(await evaluate(detached, 'document.hasFocus()'), true, 'new window must receive input before first click')
         const input = `document.querySelector('.agent-panel[data-visible="true"] textarea')`
@@ -244,7 +250,7 @@ function runApp({ root, temp, closeMode }) {
           await wait('typing survives the window switch', () => evaluate(win, `${input}.value === '${expected}'`))
         }
         assert.deepEqual(errors, [])
-        console.log('PASS: mouse drag, detached window activation and typing in both windows')
+        console.log('PASS: tab drag, detached window activation and typing in both windows')
         app.exit(0)
         return
       }
