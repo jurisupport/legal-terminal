@@ -3,18 +3,21 @@ export const MAX_TIME_BYTES = 16 * 1024 * 1024
 export const MAX_TIME_LINES = 50_000
 
 export const timeCodes = {
-  ignore: ['token_count', 'agent_reasoning', 'context_compacted'],
+  ignore: ['thread_settings_applied', 'token_count', 'agent_reasoning', 'context_compacted'],
   user: ['user_message'],
   assistant: ['task_complete'],
   tool: ['exec_command_begin', 'exec_command_end', 'mcp_tool_call_begin', 'mcp_tool_call_end'],
+  codexIgnore: ['response_item', 'turn_context', 'compacted', 'world_state', 'token_usage_record'],
   claudeIgnore: ['system', 'progress', 'file-history-snapshot', 'queue-operation', 'summary', 'last-prompt',
     'attachment', 'pr-link', 'custom-title', 'ai-title', 'agent-name', 'agent-color', 'tag', 'permission-mode',
+    'session-owner', 'api-request-route', 'data-flow-records', 'atis-latch', 'api-request-shape',
+    'api-request-blob', 'api-request', 'call-started', 'tools-used', 'cost-state', 'derived-from',
     'mode', 'worktree-state', 'attribution-snapshot', 'bridge-state', 'agent-setting', 'link'],
   noise: '^\\[Request interrupted|^/(usage|context|cost|compact|clear|exit|login|logout|model|status|help|doctor|resume)$|<local-command-|<command-name>|<command-message>|원본 대화 transcript입니다'
 }
 
 // SSH timing never needs a remote transcript download. Only allowlisted [timestamp, kind] pairs leave the host.
-export function remoteTimingScript(provider: TimeProvider, sessionId: string): string {
+export function remoteTimingScript(provider: TimeProvider, sessionId: string, discover = false): string {
   if (!['claude', 'codex', 'antigravity'].includes(provider) || !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]{7,199}$/.test(sessionId) || sessionId.includes('..')) {
     throw new Error('세션 식별 정보를 확인하세요.')
   }
@@ -27,7 +30,7 @@ home = Path.home().resolve()
 max_bytes = ${MAX_TIME_BYTES}
 def reject():
     raise SystemExit(2)
-def files():
+def files(provider):
     if provider == 'claude':
         return list((home/'.claude/projects').glob('*/'+sid+'.jsonl'))
     if provider == 'codex':
@@ -43,7 +46,14 @@ def files():
         valid = [f for f in matches if f.is_file()]
         if valid: return valid
     return []
-paths = files()
+discover = ${discover ? 'True' : 'False'}
+if discover:
+    matches = [(source,path) for source in ('claude','codex','antigravity') for path in files(source)]
+    if len(matches)!=1: reject()
+    provider, target = matches[0]
+    paths = [target]
+else:
+    paths = files(provider)
 if len(paths) != 1 or paths[0].resolve() != paths[0]: reject()
 fd = os.open(paths[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 with os.fdopen(fd,'rb') as src:
@@ -83,11 +93,17 @@ for n,line in enumerate(raw.decode('utf-8-sig').strip().split('\\n',${MAX_TIME_L
             k=p.get('type')
             if not isinstance(k,str): reject()
             if k in codes['ignore']: continue
-            if k=='agent_message': kind='assistant' if p.get('phase')=='final_answer' else 'tool'
+            if k=='item_completed':
+                item=p.get('item')
+                if not isinstance(item,dict): reject()
+                if item.get('type')=='UserMessage': kind='user'
+                elif item.get('type') in ('AgentMessage','McpToolCall','CommandExecution','Reasoning','Extension'): kind='tool'
+                else: kind='break'
+            elif k=='agent_message': kind='assistant' if p.get('phase')=='final_answer' else 'tool'
             elif k=='task_started': kind='start'
             else: kind=next((key for key in ['user','assistant','tool'] if k in codes[key]),'break')
             emit(ts,kind)
-        elif t not in ('response_item','turn_context','compacted'): reject()
+        elif t not in codes['codexIgnore']: reject()
     elif provider=='claude':
         if t in codes['claudeIgnore']: continue
         m=d.get('message')
@@ -108,6 +124,6 @@ for n,line in enumerate(raw.decode('utf-8-sig').strip().split('\\n',${MAX_TIME_L
             kind='break' if d.get('error') else 'tool' if d.get('tool_calls') else 'assistant' if isinstance(text,str) and text.strip() else 'break'
             emit(ts,kind)
         elif ts is not None: emit(ts,'tool')
-print(json.dumps(events,separators=(',',':')))
+print(json.dumps({'provider':provider,'events':events} if discover else events,separators=(',',':')))
 LT_ADVISORY_TIME`
 }

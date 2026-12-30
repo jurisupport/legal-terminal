@@ -1590,11 +1590,11 @@ export async function findAdvisorySessionFile(provider: TimeProvider, id: string
   return refs.length === 1 ? refs[0].file : undefined
 }
 
-export async function readRemoteAdvisoryTiming(source: string, provider: TimeProvider, id: string): Promise<unknown> {
+export async function readRemoteAdvisoryTiming(source: string, provider: TimeProvider, id: string, discover = false): Promise<unknown> {
   if (!safeSessionId(id) || !/^profile:[A-Za-z0-9._-]{1,160}$/.test(source)) return null
   const profiles = ((await getSettings()).sshProfiles ?? []).filter(p => p.id === source.slice(8))
   if (profiles.length !== 1 || !/^[^\s@-][^\s@]*$/.test(profiles[0].user) || !profiles[0].host) return null
-  const raw = await execSessionSsh(profiles[0], remoteTimingScript(provider, id), 30000, 3 * 1024 * 1024)
+  const raw = await execSessionSsh(profiles[0], remoteTimingScript(provider, id, discover), 30000, 3 * 1024 * 1024)
   return raw ? JSON.parse(raw) : null
 }
 

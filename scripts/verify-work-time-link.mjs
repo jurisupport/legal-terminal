@@ -23,6 +23,21 @@ try {
   ] }]
   const start = { at: origin, kind: 'user' }
   let events = [start, { at: origin + 60000, kind:'assistant' }, { at: origin + 120000, kind:'user' }]
+  let resolved = 'codex'
+  const linkedPayloads=[]
+  const old = new WorkTimeLinks(()=>join(dir,'legacy.json'),async()=>({ list,
+    sync:async arg=>{linkedPayloads.push(arg);return {created:1,minutes:1,locked:0,duplicates:0}}}),
+    async source=>{
+      assert.equal(source.discover,true)
+      return {provider:resolved,sessionKey:'0'.repeat(64),events}
+    })
+  old.observe([{items:[{...item,provider:undefined}]}],true)
+  const legacyInput={...scope,...ref,provider:'claude',action:'link'}
+  assert((await old.request(legacyInput)).linked)
+  assert.equal(linkedPayloads[0].provider,'codex')
+  resolved='claude'
+  assert((await old.request(legacyInput)).error)
+  assert.equal(linkedPayloads.length,1)
   const payloads=[], reads=[]
   let lookups=0, blocker=null
   const create = () => new WorkTimeLinks(() => storage, async () => {

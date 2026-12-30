@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import type { WorkLogDay, WorkLogItem, WorkLogProvider } from './workLogData'
 
-type Ref = { sessionId: string; sourceKey: string; provider: WorkLogProvider }
+type Ref = { discover?: boolean; sessionId: string; sourceKey: string; provider: WorkLogProvider }
 type Event = { at: number; kind: 'user' | 'assistant' | 'tool' | 'work' | 'break' }
 type Projection = { sessionKey: string; provider: WorkLogProvider; events: Event[] }
 type Scope = { accountId: string; contractId: string }
@@ -42,7 +42,7 @@ const kind = new Set(['user', 'assistant', 'tool', 'work', 'break'])
 
 function refFrom(item: WorkLogItem): Ref | undefined {
   if (item.board || !item.sessionId || (item.sshLabel && !item.profileId)) return
-  return { sessionId: item.sessionId, sourceKey: item.profileId ? 'profile:' + item.profileId : 'local', provider: item.provider ?? 'claude' }
+  return { ...(!item.provider && item.profileId ? { discover: true } : {}), sessionId: item.sessionId, sourceKey: item.profileId ? 'profile:' + item.profileId : 'local', provider: item.provider ?? 'claude' }
 }
 
 function normalizeList(value: unknown) {
@@ -172,13 +172,15 @@ export class WorkTimeLinks {
     try {
       if (!allowed()) throw new Error()
       const projection = await this.extract(ref)
-      if (!allowed() || !hex(projection.sessionKey) || projection.provider !== ref.provider || projection.events.length < 2) throw new Error()
+      if (!allowed() || !hex(projection.sessionKey) || !['claude', 'codex', 'antigravity'].includes(projection.provider) ||
+          (!ref.discover && projection.provider !== ref.provider) || projection.events.length < 2) throw new Error()
       if (projection.events.length > 5000) throw new Error(tooLong)
       const events = projection.events.map(({ at, kind: k }) => ({ at, kind: k }))
       if (events.some((v,i) => !kind.has(v.kind) || !Number.isSafeInteger(v.at) || v.at < 0 ||
           v.at > Date.now() || (i > 0 && v.at < events[i-1].at))) throw new Error()
-      const digest = hash(events)
-      if (previous && hash(events.slice(0, previous.length)) !== previous.digest) {
+      const fingerprint = (items: Event[]) => hash(ref.discover ? [projection.provider, items] : items)
+      const digest = fingerprint(events)
+      if (previous && fingerprint(events.slice(0, previous.length)) !== previous.digest) {
         this.messages.set(key, changed)
         return { linked: true, error: changed }
       }
@@ -191,7 +193,7 @@ export class WorkTimeLinks {
       const delta = previous ? events.slice(previous.length - 1) : events
       problem = failure
       const result = totals(await account.sync({ accountId: account.accountId, contractId,
-        sessionKey: projection.sessionKey, provider: ref.provider, events: delta }, allowed))
+        sessionKey: projection.sessionKey, provider: projection.provider, events: delta }, allowed))
       if (!allowed()) throw new Error()
       if (!link) this.once.add(receipt)
       if (link) {

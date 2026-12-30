@@ -89,6 +89,40 @@ try {
     assert.deepEqual(await readAdvisoryTime(ref(provider,'profile:host1')),local)
     assert(!JSON.stringify(local).includes(sessionId)&&!JSON.stringify(local).includes(privateText))
   }
+  // Legacy remote rows have no provider. Resolve one exact identity or decline.
+  const unknown = {...ref('claude', 'profile:host1'),discover:true}
+  await reject(unknown) // fixture has the same ID in all three providers
+  rmSync(file.claude); rmSync(file.antigravity)
+  const modern = [
+    fixtures.codex[0],codex(0,'task_started'),codex(0,'thread_settings_applied'),
+    {type:'world_state',payload:{note:privateText}},
+    codex(0,'item_completed',{item:{type:'UserMessage',content:privateText}}),
+    codex(1,'item_completed',{item:{type:'CommandExecution',command:privateText}}),
+    codex(2,'item_completed',{item:{type:'AgentMessage'}}),
+    {type:'token_usage_record',payload:{text:privateText}},codex(3,'task_complete'),
+    codex(10,'task_started'),codex(10,'item_completed',{item:{type:'UserMessage'}})
+  ]
+  put(file.codex,modern)
+  const resolved = await readAdvisoryTime(unknown)
+  assert.equal(resolved.provider,'codex')
+  assert.deepEqual(resolved,await readAdvisoryTime(ref('codex')))
+  assert.deepEqual(resolved.events.map(e=>e.kind),['user','tool','tool','assistant','user'])
+  put(file.codex,modern.slice(0,-2))
+  assert.equal((await readAdvisoryTime(unknown)).events.filter(e=>e.kind==='user').length,1)
+  rmSync(file.codex)
+  const metadata=['session-owner','api-request-route','data-flow-records','atis-latch','api-request-shape',
+    'api-request-blob','api-request','call-started','tools-used','cost-state','derived-from']
+  put(file.claude,[...metadata.map(type=>({type,content:privateText})),...fixtures.claude])
+  const resolvedClaude=await readAdvisoryTime(unknown)
+  assert.equal(resolvedClaude.provider,'claude')
+  assert.deepEqual(resolvedClaude,await readAdvisoryTime(ref('claude')))
+  assert.equal(resolvedClaude.events.length,5)
+  put(file.claude,[...fixtures.claude,{type:'unrecognized-activity'}])
+  await reject(unknown)
+  put(file.claude,fixtures.claude)
+  put(file.codex,fixtures.codex)
+  put(file.antigravity,fixtures.antigravity)
+  console.log('PASS legacy SSH identity, current Claude metadata and Codex UserMessage events, ambiguous source rejection')
   // A partial Codex turn between scans must not change the previously approved event prefix.
   const previous = await readAdvisoryTime(ref('codex'))
   put(file.codex,[...fixtures.codex,codex(11,'task_started')])

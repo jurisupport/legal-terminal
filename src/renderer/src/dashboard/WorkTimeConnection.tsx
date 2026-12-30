@@ -92,6 +92,8 @@ export function WorkTimeConnection({ item, date }: { item: WorkLogItem; date: st
       </div>}
       <div role="status" aria-live="polite">
         {busy ? '확인 중…' : status.error || (status.unchanged ? '추가된 활동이 없습니다.' : status.result ?
+          (!status.result.created && !status.result.minutes && !status.result.duplicates && !status.result.locked) ?
+          '계약 기간 안에서 추가로 산정할 구간이 없습니다. 마지막 입력 뒤에는 시간을 더하지 않습니다.' :
           '새 추정 ' + status.result.created + '건 · ' + status.result.minutes + '분 · 중복 ' + status.result.duplicates + '건 · 마감 ' + status.result.locked + '건' : '')}
       </div>
     </>}

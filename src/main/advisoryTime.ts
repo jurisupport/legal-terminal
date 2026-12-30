@@ -10,6 +10,7 @@ export interface AdvisoryTimeInput {
   provider: string
   sessionId: string
   sourceKey: string
+  discover?: boolean
 }
 
 type TimeKind = 'user' | 'assistant' | 'tool' | 'break'
@@ -72,7 +73,12 @@ function project(raw: string, provider: TimeProvider, id: string): unknown[] {
         if (!isEntry(payload) || typeof payload.type !== 'string') return fail()
         if (payload.agent_id || payload.is_subagent) continue
         if (payload.session_id != null && payload.session_id !== id) return fail()
-        if (payload.type === 'agent_message') {
+        if (payload.type === 'item_completed') {
+          const item = payload.item
+          if (!isEntry(item)) return fail()
+          events.push([timestamp, item.type === 'UserMessage' ? 'user'
+            : ['AgentMessage', 'McpToolCall', 'CommandExecution', 'Reasoning', 'Extension'].includes(String(item.type)) ? 'tool' : 'break'])
+        } else if (payload.type === 'agent_message') {
           events.push([timestamp, payload.phase === 'final_answer' ? 'assistant' : 'tool'])
         } else if (!timeCodes.ignore.includes(payload.type)) {
           const k = timeCodes.user.includes(payload.type) ? 'user'
@@ -81,7 +87,7 @@ function project(raw: string, provider: TimeProvider, id: string): unknown[] {
             : payload.type === 'task_started' ? 'start' : 'break'
           events.push([timestamp, k])
         }
-      } else if (!['response_item', 'turn_context', 'compacted'].includes(String(type))) return fail()
+      } else if (!timeCodes.codexIgnore.includes(String(type))) return fail()
     } else if (provider === 'claude') {
       if (type !== 'user' && type !== 'assistant') {
         if (!timeCodes.claudeIgnore.includes(String(type))) return fail()
@@ -150,11 +156,18 @@ function verifiedEvents(pairs: unknown, provider: TimeProvider): AdvisoryTimeEve
 
 export async function readAdvisoryTime(input: AdvisoryTimeInput): Promise<AdvisoryTimeResult> {
   try {
-    const { provider, sessionId, sourceKey } = input
-    if (provider !== 'claude' && provider !== 'codex' && provider !== 'antigravity') return fail()
+    const { sessionId, sourceKey } = input
+    if (input.provider !== 'claude' && input.provider !== 'codex' && input.provider !== 'antigravity') return fail()
+    let provider: TimeProvider = input.provider
     if (typeof sessionId !== 'string' || typeof sourceKey !== 'string') return fail()
-    const pairs = sourceKey === 'local' ? await readLocal(provider, sessionId)
-      : await readRemoteAdvisoryTiming(sourceKey, provider, sessionId)
+    const discover = sourceKey !== 'local' && input.discover === true
+    let pairs = sourceKey === 'local' ? await readLocal(provider, sessionId)
+      : await readRemoteAdvisoryTiming(sourceKey, provider, sessionId, discover)
+    if (discover) {
+      if (!isEntry(pairs) || (pairs.provider !== 'codex' && pairs.provider !== 'claude' && pairs.provider !== 'antigravity')) return fail()
+      provider = pairs.provider
+      pairs = pairs.events
+    }
     const events = verifiedEvents(pairs, provider)
     const sessionKey = createHash('sha256').update(provider + ':' + sessionId).digest('hex')
     return { sessionKey, provider, events }
