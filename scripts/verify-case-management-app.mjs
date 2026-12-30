@@ -23,6 +23,7 @@ function runApp({ root, temp, chosenDir, screenshot }) {
   const cases = ['a','b','corrupt','cancel','switch'].map(id => ({ id, caseName: '통합 사건 '+id, status: 'active', caseNumber: null, court: null, division: null, caseType: null, parties: [], hearings: [] }))
   const rows = cases.map(c => ({ id: 'task-'+c.id, type:'todo', title: '통합 할일 '+c.id, status:'pending', caseId:c.id, caseName:c.caseName, dueDate:'2020-01-01', version:1 }))
   const pairs = new Map()
+  let holdTask, failTask = false
   let picker = 'normal', releasePicker, delayedLoad = false, releaseLoad, freshTitle = ''
   require('node:os').homedir = () => require('node:path').join(temp, 'home')
   const settings = { draftsRoot: chosenDir, sshProfiles: [], agentDefaultProvider: 'codex', agentDefaultPermissionMode: 'ask', notifyDone: false }
@@ -57,6 +58,8 @@ function runApp({ root, temp, chosenDir, screenshot }) {
     if (channel === 'js:tokenStatus') return 'ok'
     if (channel === 'js:listCases') return { ok: true, cases }
     if (channel === 'js:getCase') return { ok:true, case: cases.find(c=>c.id===args[0]) }
+    if (channel === 'todo:get' && failTask) return {ok:false, error:'synthetic timeout'}
+    if (channel === 'todo:get' && args[0] === 'task-slow') await new Promise(resolve => { holdTask = resolve })
     if (channel === 'todo:get') { const todo=rows.find(t=>t.id===args[0]);return {ok:true,todo:{...todo,...(freshTitle&&todo?.caseId==='a'?{title:freshTitle,version:2}:{})}} }
     if (channel === 'todo:create') { const todo={...args[0],id:'new-'+rows.length,type:'todo',status:'pending',version:1};rows.push(todo);return {ok:true,todo} }
     if (channel === 'case:getJsPairing') return pairs.get(args[0]) || null
@@ -154,11 +157,42 @@ function runApp({ root, temp, chosenDir, screenshot }) {
       releasePicker();await evaluate(`new Promise(r=>setTimeout(r,60))`)
       assert.equal(pairs.has('switch'),false,'Old-account picker result cannot pair case')
       assert.deepEqual(await selected(),{},'Old-account picker result cannot select task')
-      picker='normal';delayedLoad=true;await clickTask('a');await wait(()=>!!releaseLoad,'Automatic restore is pending')
+      picker='normal';delayedLoad=true
+      const previousReads = counts('js:getCase')
+      win.webContents.send('deck:action', {type:'todo_start', todoId:'task-a', windowId:win.id})
+      await wait(()=>!!releaseLoad,'Automatic restore is pending')
+      assert.equal(counts('js:getCase') - previousReads, 1, 'Deck opens a case without fetching its details twice')
       assert.deepEqual(await selected(),{},'Start waits for pending automatic restore before saving selection')
       releaseLoad();await wait(async()=> (await selected()).a==='task-a','Task starts after restore finishes')
       assert.equal(counts('agent:create'),0,'Start remains AI-free')
       assert.equal(counts('agent:send'),0,'Start never sends prompt')
+      // Same case, distinct task. The open workspace must remain usable while reads fail.
+      rows.push({...rows[0], id:'task-nine', title:'다른 할 일'}, {...rows[1], id:'task-slow', title:'지연 조회'})
+      await enterTodos()
+      await evaluate(`smoke.click('.todo-refresh')`)
+      await wait(()=>evaluate(`!!document.querySelector('[data-todo-id="task-nine"]')`),'New tasks visible')
+      const pressDeck = (todoId, showCard=false) => win.webContents.send('deck:action',{type:'todo_start',todoId,windowId:win.id,showCard})
+      const beforeReads = counts('todo:get')
+      const concurrent = await evaluate(`window.lt.caseManagement.get().then(r=>window.lt.caseManagement.update({
+        generation:r.state.generation, revision:r.state.revision,
+        patch:{selectedTaskByCase:{...r.state.ui.selectedTaskByCase,switch:'task-switch'}}
+      }))`)
+      assert.equal(concurrent.ok, true)
+      failTask = true
+      pressDeck('task-nine',true)
+      await wait(()=>evaluate(`!document.querySelector('.todo-work-pane') && document.querySelector('[aria-label="현재 사건의 다음 행동"]')?.textContent.includes('다른 할 일')`),'Cached task returns to already open case')
+      assert.equal(counts('todo:get'),beforeReads,'Opening an existing case from the deck does not fetch task details')
+      assert.equal((await selected()).switch, 'task-switch', 'A concurrent selection in another case survives')
+      failTask = false
+      pressDeck('task-slow')
+      await wait(()=>!!holdTask,'First navigation is waiting for the server')
+      pressDeck('task-a')
+      await evaluate(`new Promise(r=>setTimeout(r,60))`)
+      holdTask()
+      await wait(async()=> (await selected()).a==='task-a','Latest request wins even when the previous one was busy')
+      assert.equal(pairs.has('b'),false)
+      assert.equal(counts('agent:send'),0)
+      rows.splice(-2)
       const pickCount=counts('dialog:pickFolder');await clickTask('a');await wait(()=>evaluate(`document.querySelector('[aria-label="현재 사건의 다음 행동"]')?.textContent.includes('통합 할일 a')`),'Existing case reuse')
       assert.equal(counts('dialog:pickFolder'),pickCount,'Same-case repeat reuses workspace')
       await evaluate(`smoke.click('button[title="현재 작업환경 저장"]')`)

@@ -261,7 +261,7 @@ export type DeckActionCommand =
   | { type: 'toggle_board'; view?: SessionBoardView }
   | { type: 'board_set_filter'; quickFilter: SessionBoardQuickFilter }
   | (SessionBoardTarget & { type: 'board_toggle_done'; done: boolean; windowId?: number; activeOnly?: boolean })
-  | { type: 'todo_start'; windowId?: number; todoId: string }
+  | { type: 'todo_start'; windowId?: number; todoId: string; showCard?: boolean }
   | { type: 'todo_set_status'; windowId?: number; todoId: string; status: 'pending' | 'in_progress' | 'completed' }
   | { type: 'todo_manual_next'; windowId?: number; todoId: string }
   | { type: 'todo_create'; windowId: number }

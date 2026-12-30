@@ -83,6 +83,17 @@ for (const action of [run,{type:'todo_create',windowId:2}]) {
   assert.equal(log.at(-1).action.type,action.type)
   assert.equal(focused.at(-1),2)
 }
+const cached = {hasToken:true, error:'timeout', items:[{id:'t',status:'pending'}]}
+const pending = {type:'todo_start',todoId:'t',windowId:2}
+ipcMain.emit('deck:state',{sender:b.webContents},{board:{items:[]},todos:cached})
+assert.equal((await request('/action',pending)).ok,true,'Cached items must remain navigable')
+assert.equal(log.at(-1).action.showCard,true)
+for (const action of [run,{...pending,windowId:1},{...pending,todoId:'deleted'},
+                      {...pending,type:'todo_set_status',status:'completed'}]) {
+  assert.equal((await request('/action',action)).ok,false)
+}
+ipcMain.emit('deck:state',{sender:b.webContents},{board:{items:[]},todos:{...cached,hasToken:false}})
+assert.equal((await request('/action',pending)).ok,false)
 stop()
 assert.equal(b.listenerCount('focus'),0)
 assert.equal(ipcMain.listenerCount('deck:state'),0)

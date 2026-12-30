@@ -7984,7 +7984,10 @@ export default function App(): JSX.Element {
   const todoAccountGeneration = useRef(0)
   const todoSnapshot = useTodoSnapshot(todoNonce)
   const caseUi = useCaseManagementUi(todoSnapshot)
-  const taskStartPending = useRef(false)
+  const taskStartPending = useRef<Promise<void> | null>(null)
+  const latestTodos = useRef(todoSnapshot.todos)
+  latestTodos.current = todoSnapshot.todos
+  const deckOpenSequence = useRef(0)
   const deckRunPending = useRef(false)
   const deckAgentReady = useRef(new Map<string, (error?: string) => void>())
   const [todoCaseFilter, setTodoCaseFilter] = useState('')
@@ -8122,7 +8125,7 @@ export default function App(): JSX.Element {
   }, [caseUi.state, todoSnapshot.todos, todoSnapshot.error, todoFolderLinks, termTabs, caseTabs])
   const [todoFilter, setTodoFilter] = useState<TodoFilter>('open')
   const [todoFilterNonce, setTodoFilterNonce] = useState(0)
-  const deckTodoRequest = useRef<{ create?: boolean; search?: string } | null>(null)
+  const deckTodoRequest = useRef<{ create?: boolean; todoId?: string } | null>(null)
   const [contextAppVersion, setContextAppVersion] = useState<string>()
   const [hearingSummary, setHearingSummary] = useState<{todayCount: number; weekCount: number; fetchedAt: string} | null>(null)
   const [summaryHearingsError, setSummaryHearingsError] = useState('')
@@ -9657,12 +9660,13 @@ export default function App(): JSX.Element {
   const openCaseRemote = async (
     c: JsCase,
     profile: SshProfile,
-    remotePath?: string
+    remotePath?: string,
+    detailLoaded = false
   ): Promise<{ id: string; title: string; source: CurrentCase } | undefined> => {
     const account = todoAccountGeneration.current
     // 사건 선택 즉시 탐색기로 전환 — 상세 조회·원격 폴더 매칭(SSH)이 끝날 때까지 대시보드에 머물지 않는다
     setMode('explorer')
-    c = await loadCaseDetail(c)
+    if (!detailLoaded) c = await loadCaseDetail(c)
     if (account !== todoAccountGeneration.current) return undefined
     const court = c.court || ''
     const client = c.parties
@@ -9738,7 +9742,7 @@ export default function App(): JSX.Element {
     }
   }
 
-  const openCaseDefault = async (c: JsCase): Promise<CurrentCase | null> => {
+  const openCaseDefault = async (c: JsCase, detailLoaded = false): Promise<CurrentCase | null> => {
     const account = todoAccountGeneration.current
     let profiles = sshProfiles
     let target = resolveCaseOpenTarget(caseOpenTarget, profiles)
@@ -9754,8 +9758,8 @@ export default function App(): JSX.Element {
     if (account !== todoAccountGeneration.current) return null
     const profileId = caseOpenProfileId(target)
     const profile = profileId ? profiles.find((p) => p.id === profileId) : undefined
-    if (profile) return (await openCaseRemote(c, profile))?.source ?? null
-    return openCaseWorkspace(c)
+    if (profile) return (await openCaseRemote(c, profile, undefined, detailLoaded))?.source ?? null
+    return openCaseWorkspace(c, detailLoaded)
   }
 
   async function openFolderWorkspaceForTask(
@@ -9825,16 +9829,35 @@ export default function App(): JSX.Element {
     await openFolderWorkspaceForTask(folder, todo)
   }
 
-  async function openTaskWorkspace(todo: JsTodo): Promise<{ tab: CaseWorkspaceTab; task: JsTodo } | null> {
-    if (taskStartPending.current) return null
+  async function openTaskWorkspace(todo: JsTodo, deckSequence?: number): Promise<{ tab: CaseWorkspaceTab; task: JsTodo } | null> {
+    const navigating = deckSequence !== undefined
+    if (taskStartPending.current && !navigating) return null
     const account = todoAccountGeneration.current
-    taskStartPending.current = true
-    try {
+    const outdated = (): boolean => account !== todoAccountGeneration.current ||
+      (navigating && deckSequence !== deckOpenSequence.current)
+    const loadTask = async (): Promise<JsTodo> => {
       const live = await window.lt.todo.get(todo.id)
-      if (account !== todoAccountGeneration.current) return null
       if (!live.ok || !live.todo) throw new Error(live.error || '현재 할일을 확인하지 못했습니다.')
-      const task = live.todo
-      if (task.type === 'memo' || !isOpenTodoStatus(task.status)) {
+      return live.todo
+    }
+
+    // Deck navigation can reuse an already open case. AI submission and regular
+    // task starts always revalidate against the server before doing any work.
+    const reuse = navigating && todo.caseId && caseTabsRef.current.some(tab => tab.meta?.jsId === todo.caseId)
+    // An obsolete network read must not block the next key. Serialize only
+    // workspace changes and keep the most recent navigation after a restore.
+    const prepared = navigating ? (reuse ? todo : await loadTask()) : undefined
+    if (outdated()) return null
+    if (taskStartPending.current) await taskStartPending.current
+    if (outdated()) return null
+    let finish!: () => void
+    taskStartPending.current = new Promise<void>(resolve => { finish = resolve })
+    try {
+      const task = prepared ?? await loadTask()
+      if (outdated()) return null
+      const listed = navigating ? latestTodos.current?.find(item => item.id === todo.id) : todo
+      if (!listed || !isOpenTodoStatus(listed.status) || listed.caseId !== todo.caseId ||
+          task.id !== todo.id || task.type === 'memo' || !isOpenTodoStatus(task.status)) {
         todoSnapshot.refresh()
         throw new Error('이미 처리되었거나 변경된 할일입니다. 목록을 다시 확인해 주세요.')
       }
@@ -9844,39 +9867,46 @@ export default function App(): JSX.Element {
           throw new Error('이 할일에 사건이나 관련 폴더가 연결되어 있지 않습니다. 사건 또는 관련 폴더를 지정한 뒤 작업환경을 열어 주세요.')
         }
         const folderTab = await openFolderWorkspaceForTask(linkedFolder, task)
-        if (!folderTab || account !== todoAccountGeneration.current) return null
-        todoSnapshot.refresh()
+        if (!folderTab || outdated()) return null
+        if (!navigating) todoSnapshot.refresh()
         return { tab: folderTab, task }
       }
       if (todo.caseId && todo.caseId !== task.caseId) throw new Error('할일의 연결 사건이 변경되었습니다. 목록을 다시 확인해 주세요.')
-      const current = await window.lt.js.getCase(task.caseId)
-      if (account !== todoAccountGeneration.current) return null
-      if (!current.ok || !current.case) throw new Error(current.error || '사건에 접근할 수 없습니다.')
-      let tab = caseTabsRef.current.find((item) => item.meta?.jsId === task.caseId)
+      let tab = caseTabsRef.current.find(item => item.meta?.jsId === task.caseId)
+      const current = navigating && tab ? undefined : await window.lt.js.getCase(task.caseId)
+      if (outdated()) return null
+      if (current && (!current.ok || current.case?.id !== task.caseId)) {
+        throw new Error(current.error || '사건에 접근할 수 없습니다.')
+      }
       if (tab) {
         openCaseTab(tab)
         await autoRestoreWorkspaceRef.current(currentCaseFromCaseTab(tab))
-        if (account !== todoAccountGeneration.current) return null
+        if (outdated()) return null
         tab = caseTabsRef.current.find((item) => item.meta?.jsId === task.caseId)
       }
-      else {
-        const opened = await openCaseDefault(current.case)
-        if (!opened || account !== todoAccountGeneration.current) return null
+      else if (current?.case) {
+        const opened = await openCaseDefault(current.case, true)
+        if (!opened || outdated()) return null
         await autoRestoreWorkspaceRef.current(opened)
-        if (account !== todoAccountGeneration.current) return null
+        if (outdated()) return null
         tab = caseTabsRef.current.find((item) => item.meta?.jsId === task.caseId)
       }
       if (!tab) throw new Error('사건 작업환경을 확인하지 못했습니다.')
-      if (!await caseUi.update((ui) => ({ selectedTaskByCase: {
-        ...ui.selectedTaskByCase, [task.caseId!]: task.id
-      } }))) throw new Error('다음 할일 선택을 저장하지 못했습니다. 개인 선택을 새로 불러온 뒤 다시 시도해 주세요.')
-      if (account !== todoAccountGeneration.current) return null
+      const caseId = task.caseId
+      const saved = await caseUi.update(ui => ({
+        selectedTaskByCase: { ...ui.selectedTaskByCase, [caseId]: task.id }
+      }), navigating ? () => !outdated() : undefined)
+      if (!saved) throw new Error('다음 할일 선택을 저장하지 못했습니다. 개인 선택을 새로 불러온 뒤 다시 시도해 주세요.')
+      if (outdated()) return null
       openCaseTab(tab)
       setCaseTabs((tabs) => tabs.map((item) => item.id === tab!.id ? { ...item, selectedTaskId: task.id } : item))
       setTermTabs((tabs) => tabs.map((item) => item.jsId === task.caseId ? { ...item, selectedTaskId: task.id } : item))
-      todoSnapshot.refresh()
+      if (!navigating) todoSnapshot.refresh()
       return { tab, task }
-    } finally { taskStartPending.current = false }
+    } finally {
+      taskStartPending.current = null
+      finish()
+    }
   }
 
   async function runDeckTodo(todo: JsTodo): Promise<void> {
@@ -12328,21 +12358,32 @@ export default function App(): JSX.Element {
         return
       }
       case 'todo_start': {
-        setSessionBoardView(null)
-        const target = todoSnapshot.todos?.find((item) => item.id === action.todoId)
-        if (!target) {
-          openTodoSummary('open')
+        const sequence = ++deckOpenSequence.current
+        const account = todoAccountGeneration.current
+        const target = todoSnapshot.todos?.find(item => item.id === action.todoId)
+        if (!target || target.type === 'memo' || !isOpenTodoStatus(target.status)) {
+          appToast('열린 할일을 다시 선택해 주세요.', 'error')
           return
         }
-        const linkedFolder = todoFolderLinksRef.current[target.id]
-        if (target.caseId || linkedFolder) {
-          void startCaseTask(target).catch((err) => {
-            appToast(err instanceof Error ? err.message : String(err), 'error')
-          })
-        } else {
-          deckTodoRequest.current = { search: target.title }
+        setSessionBoardView(null)
+        setCompareWideGroupId(null)
+        const showCard = (): void => {
+          deckTodoRequest.current = { todoId: target.id }
           openTodoSummary('open')
         }
+        const alreadyOpen = target.caseId && caseTabsRef.current.some(tab => tab.meta?.jsId === target.caseId)
+        if (((action.showCard || todoSnapshot.error) && !alreadyOpen) ||
+            (!target.caseId && !todoFolderLinksRef.current[target.id])) {
+          showCard()
+          return
+        }
+        void openTaskWorkspace(target, sequence).then(opened => {
+          if (!opened && account === todoAccountGeneration.current && sequence === deckOpenSequence.current) showCard()
+        }).catch(err => {
+          if (account !== todoAccountGeneration.current || sequence !== deckOpenSequence.current) return
+          showCard()
+          appToast(err instanceof Error ? err.message : String(err), 'error')
+        })
         return
       }
       case 'todo_set_status': {
@@ -12408,12 +12449,14 @@ export default function App(): JSX.Element {
         return
       }
       case 'todo_create': {
+        deckOpenSequence.current++
         setSessionBoardView(null)
         deckTodoRequest.current = { create: true }
         openTodoSummary('open')
         return
       }
       case 'open_todos': {
+        deckOpenSequence.current++
         setSessionBoardView(null)
         deckTodoRequest.current = {}
         openTodoSummary(action.filter ?? 'open')

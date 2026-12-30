@@ -120,10 +120,14 @@ export function startDeckBridge(opts: DeckBridgeOptions): () => void {
       if (action.type !== 'open_todos' && action.type !== 'todo_create') {
         const { todoId } = action
         const todos = latestState.todos
-        if (!todos || todos.error || !todos.hasToken ||
+        // A list refresh may time out while the selected card is still visible.
+        // Only navigation can use the last snapshot, never AI or status changes.
+        if (!todos || !todos.hasToken || (todos.error && action.type !== 'todo_start') ||
             !todos.items.some(t => t.id === todoId && t.status !== 'completed')) {
           return { ok: false, error: 'todo changed' }
         }
+        // Focusing the window can start a refresh and clear the error before the renderer runs.
+        if (action.type === 'todo_start' && todos.error) action = { ...action, showCard: true }
       }
     }
     if (action.type === 'open_cases' && (action.windowId !== win.id ||

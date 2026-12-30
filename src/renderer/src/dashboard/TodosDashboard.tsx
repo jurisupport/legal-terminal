@@ -219,7 +219,7 @@ function TodosDashboardContent({
   snapshot: SharedTodoSnapshot
   initialFilter?: TodoFilter
   filterNonce?: number
-  deckRequestRef?: MutableRefObject<{ create?: boolean; search?: string } | null>
+  deckRequestRef?: MutableRefObject<{ create?: boolean; todoId?: string } | null>
   onFilterChange?: (filter: TodoFilter) => void
   onCaseFilterChange?: (caseId: string) => void
   viewStateRef?: MutableRefObject<PersistedTodoViewState | null>
@@ -244,6 +244,8 @@ function TodosDashboardContent({
   const [notice, setNotice] = useState('')
   const [loading, setLoading] = useState(false)
   const [search, setSearch] = useState(() => saved?.search ?? '')
+  const [deckTarget, setDeckTarget] = useState<string>()
+  const deckCard = useRef<HTMLFieldSetElement>(null)
   const [caseFilter, setCaseFilter] = useState(initialCaseId || '')
   useEffect(() => { setCaseFilter(initialCaseId || '') }, [initialCaseId, filterNonce])
   const [status, setStatus] = useState(() => (nonceChangedOnMount ? 'open' : saved.status))
@@ -597,7 +599,8 @@ function TodosDashboardContent({
     const request = deckRequestRef?.current
     if (!request || caseFilter || busyId || (request.create && !newTitleRef.current)) return
     deckRequestRef.current = null
-    setSearch(request.search ?? '')
+    setSearch('')
+    setDeckTarget(request.todoId)
     setAssigneeFilter('')
     setCollapsed({})
     if (!request.create) return
@@ -607,6 +610,18 @@ function TodosDashboardContent({
     }
     newTitleRef.current?.focus()
   }, [deckRequestRef, filterNonce, caseFilter, busyId, newTitle, newNotes, tokenReady])
+  // Focus the requested ID after filters and collapsed groups reset. Bulk selection stays separate.
+  useEffect(() => {
+    if (!deckTarget) return
+    const card = deckCard.current
+    if (card) {
+      card.focus({ preventScroll: true })
+      card.scrollIntoView({ block: 'center', inline: 'nearest' })
+    } else {
+      setNotice('선택한 할 일이 목록에서 사라졌습니다.')
+    }
+    setDeckTarget(undefined)
+  }, [deckTarget])
   useEffect(() => {
     if (!isOpenView && tokenReady) load()
   }, [status, nonce, tokenReady])
@@ -1501,6 +1516,9 @@ function TodosDashboardContent({
                   return (
                     <fieldset
                       key={todo.id}
+                      data-todo-id={todo.id}
+                      tabIndex={-1}
+                      ref={todo.id === deckTarget ? deckCard : undefined}
                       disabled={isCardDisabled}
                       className={`todo-card todo-${todo.status} ${caseContext ? 'has-case' : ''} ${linkedFolder ? 'has-folder' : ''} ${isSelected ? 'selected' : ''}${isExiting ? ' is-exiting' : ''}${isRestoring ? ' is-restoring' : ''}`}
                       onClick={() => { if (!isExiting && hasWorkspace) openDefault(todo) }}

@@ -25,7 +25,7 @@ legal-terminal은 사건 폴더, 전자소송기록 뷰어, 문서 에디터, AI
 | **일반 질문** | 사건을 선택하지 않고 질문하거나 글을 다듬을 때 | 앱 시작 시 열린 대화창 또는 사이드바 **일반 질문** |
 | **개별 사건** | 한 사건의 기록을 검토하고 서면을 작성할 때 | **사건 추가** 또는 사건 목록 |
 
-[빠른 설치](#빠른-설치) · [처음 쓰는 순서](#처음-쓰는-순서) · [문서 인용](#문서-인용) · [v0.1.424 주요 변경](#이번-업데이트)
+[빠른 설치](#빠른-설치) · [처음 쓰는 순서](#처음-쓰는-순서) · [문서 인용](#문서-인용) · [v0.1.425 주요 변경](#이번-업데이트)
 
 ## 미디어 작업
 
@@ -211,7 +211,13 @@ JuriSupport에 연결하면 등록된 사건·기일·당사자·할일을 가�
 
 ## 이번 업데이트
 
-[v0.1.424 다운로드](https://github.com/jurisupport/legal-terminal/releases/tag/v0.1.424) · [이전 버전과 변경 사항 비교](https://github.com/jurisupport/legal-terminal/compare/v0.1.423...v0.1.424)
+[v0.1.425 다운로드](https://github.com/jurisupport/legal-terminal/releases/tag/v0.1.425) · [이전 버전과 변경 사항 비교](https://github.com/jurisupport/legal-terminal/compare/v0.1.423...v0.1.425)
+
+### 울란지 작업 이동과 대화 스크롤
+
+- 작업 탭에서 **0·1번을 짧게 누르면** 해당 할 일을 열고, **0.55초 이상 누르면** 덱에서만 선택합니다. 연속으로 누르면 마지막으로 누른 할 일로 이동합니다.
+- 이미 열어 둔 사건은 할 일 목록의 정보로 전환합니다. 작업공간을 열 수 없으면 목록에서 제목이 같은 다른 항목과 구분해 해당 카드를 표시합니다.
+- 고정된 질문이 있는 대화에서 한 쪽씩 넘길 때 이전 문맥이 이어지도록 스크롤 거리를 조정했습니다.
 
 ### 자문계약별 업무 시간 정산
 
@@ -226,12 +232,15 @@ JuriSupport에 연결하면 등록된 사건·기일·당사자·할일을 가�
 
 ### 울란지 D200 작업 탭
 
-Windows에서 [리걸터미널](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.424/legal-terminal-Setup.exe)과 [울란지 덱 프로그램](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.423/Ulanzi-Deck-Tasks-x64.exe)을 모두 업데이트하세요. 먼저 작업을 저장하고 기존 앱과 덱, Ulanzi Studio를 종료합니다. 덱을 쓰지 않는 분은 앱만 설치하면 됩니다.
+작업을 저장한 뒤 기존 앱과 덱, Ulanzi Studio를 종료하세요. v0.1.423 정식판에서 전환하는 경우 버튼 변경을 적용하려면 앱과 덱을 모두 업데이트하세요. 덱을 쓰지 않는 분은 앱만 설치하면 됩니다.
+
+- **Windows x64**는 [리걸터미널](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.425/legal-terminal-Setup.exe)과 [울란지 덱](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.425/Ulanzi-Deck-Tasks-x64.exe)을 순서대로 설치한 뒤 리걸터미널과 **Ulanzi Deck Tasks**를 실행합니다.
+- **Mac**은 리걸터미널 v0.1.425 이상을 먼저 실행합니다. [울란지 덱 ZIP](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.425/Ulanzi-Deck-Tasks-macOS.zip)을 풀고 안에 있는 **Start-Ulanzi.command**를 실행하세요. Python 3.11~3.15와 첫 실행 시 인터넷 연결이 필요합니다.
 
 | 버튼 | 짧게 누르기 | 길게 누르기 |
 |---|---|---|
 | 11 작업 | 할 일 목록 첫 페이지 | PC의 전체 미완료 할 일 열기 |
-| 0·1 | 할 일 선택 | 작업공간 열기 |
+| 0·1 | 해당 할 일 열기 | 덱에서만 선택 |
 | 5 | 우선·도과·오늘·현재 사건·진행 중·전체 보기 전환 | 새 할 일 입력 |
 | 6 | 선택한 할 일을 AI에 바로 전송 | 예정과 진행 중 전환 |
 | 7 | 완료 확인 후 7번으로 확정, 6번으로 취소 | 즉시 완료 요청 |
@@ -321,12 +330,12 @@ legal-terminal의 Claude Agent는 Claude Code 기반으로 동작합니다. [`ju
 
 ## 개발
 
-이 README의 사용자 기능 설명은 **배포 v0.1.424 기준**입니다. 같은 소스로 실행하려면 해당 릴리스 태그를 사용합니다.
+이 README의 사용자 기능 설명은 **배포 v0.1.425 기준**입니다. 같은 소스로 실행하려면 해당 릴리스 태그를 사용합니다.
 
 ```bash
 git clone https://github.com/jurisupport/legal-terminal.git
 cd legal-terminal
-git switch --detach v0.1.424
+git switch --detach v0.1.425
 npm ci
 npm run dev
 ```

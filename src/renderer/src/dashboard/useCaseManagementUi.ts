@@ -29,14 +29,29 @@ export function useCaseManagementUi(snapshot?: TodoSnapshot) {
     window.addEventListener('lt-js-token-updated', reset)
     return () => { generation.current++; window.removeEventListener('lt-js-token-updated', reset) }
   }, [refresh])
-  const update = useCallback(async (patch: Partial<CaseManagementUi> | ((ui: CaseManagementUi) => Partial<CaseManagementUi>)): Promise<boolean> => {
+  const update = useCallback(async (
+    patch: Partial<CaseManagementUi> | ((ui: CaseManagementUi) => Partial<CaseManagementUi>),
+    retryIfCurrent?: () => boolean
+  ): Promise<boolean> => {
     const previous = current.current
     if (!previous || saving.current) return false
     const expected = generation.current
     saving.current = true; setBusy(true); setError('')
     try {
-      const result = await window.lt.caseManagement.update({ generation: previous.generation, revision: previous.revision,
-        patch: typeof patch === 'function' ? patch(previous.ui) : patch })
+      const save = (base: CaseManagementState) => window.lt.caseManagement.update({
+        generation: base.generation, revision: base.revision,
+        patch: typeof patch === 'function' ? patch(base.ui) : patch
+      })
+      let result = await save(previous)
+      // A deck selection may race a different window. Reapply only the requested
+      // change once, using that window's latest choices and the same account.
+      if (!result.ok && typeof patch === 'function' && expected === generation.current && retryIfCurrent?.()) {
+        const fresh = await window.lt.caseManagement.get()
+        if (expected !== generation.current || !retryIfCurrent()) return false
+        if (fresh.ok && fresh.state?.generation === previous.generation && fresh.state.revision > previous.revision) {
+          result = await save(fresh.state)
+        }
+      }
       if (expected !== generation.current) return false
       if (!result.ok || !result.state) throw new Error(result.error || '선택 저장 실패. 다시 불러온 뒤 재시도하세요.')
       current.current = result.state; setState(result.state)

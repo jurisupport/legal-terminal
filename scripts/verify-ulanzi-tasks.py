@@ -65,13 +65,14 @@ class TaskKeys(unittest.TestCase):
         self.d.state.pending_permissions = [dict(sessionId="s", requestId="r")]
         tiles = self.press(11)
         self.assertIn("응답", tiles[12].sub)
-        self.press(1)
+        self.press(1, True)
+        self.assertEqual(self.d.selected_todo_id, "b")
         self.bridge.send_action.assert_not_called()
         self.press(13, True)
         self.sent("todo_manual_next", "b")
         self.press(13)
         self.sent("todo_start", "b")
-        self.press(0, True)
+        self.press(0)
         self.sent("todo_start", "a")
         self.press(5, True)
         self.sent("todo_create")
@@ -79,6 +80,61 @@ class TaskKeys(unittest.TestCase):
         self.assertTrue(self.d.prompt_mode)
         self.press(11)
         self.assertFalse(self.d.prompt_mode)
+
+    def test_short_opens_long_only_selects_for_both_slots(self):
+        self.press(11)
+        for key, target in [(1, "b"), (0, "a")]:
+            self.press(key)
+            self.sent("todo_start", target)
+            self.assertEqual(self.d.selected_todo_id, target)
+        for key, target in [(1, "b"), (0, "a")]:
+            self.press(key, True)
+            self.assertEqual(self.d.selected_todo_id, target)
+            self.bridge.send_action.assert_not_called()
+
+    def test_timeout_allows_navigation_but_not_mutation(self):
+        self.d.state.todos_error = "timeout"
+        self.press(11)
+        self.press(1)
+        self.sent("todo_start", "b")
+        self.press(6)
+        self.press(6, True)
+        self.press(7, True)
+        self.bridge.send_action.assert_not_called()
+        self.d.state.todos_has_token = False
+        self.press(0)
+        self.bridge.send_action.assert_not_called()
+
+    def test_card_refresh_accepts_same_id_but_not_a_replacement(self):
+        self.press(11)
+        for change in ({"isCurrentCase": True}, {"id": "x"}):
+            self.d.handle_input(deck.InputEvent(1, "button", "press", 0))
+            self.d.state.todo_items[1] = {**self.d.state.todo_items[1], **change}
+            self.render()
+            self.d.handle_input(deck.InputEvent(1, "button", "release", 0))
+        self.bridge.send_action.assert_called_once()
+        self.sent("todo_start", "b")
+
+    def test_35_priority_pages_and_repeated_case(self):
+        self.d.state.todo_items = [
+            dict(id=str(i), title=f"검토 {i}", isToday=i < 70,
+                 caseId="same" if i in (1, 9) else f"case-{i}") for i in range(118)
+        ]
+        self.press(11)
+        self.press(2)
+        self.press(2)
+        for page in range(35):
+            self.assertEqual(self.d.todo_page_idx, page)
+            for key in (0, 1):
+                target = str(page * 2 + key)
+                self.press(key, True)
+                self.bridge.send_action.assert_not_called()
+                self.press(key)
+                self.sent("todo_start", target)
+            self.press(8)
+        self.assertEqual(self.d.todo_page_idx, 0)
+        self.press(3)
+        self.assertEqual(self.d.todo_page_idx, 34)
 
     def test_run_toggle_and_confirm(self):
         self.press(11)
@@ -92,7 +148,7 @@ class TaskKeys(unittest.TestCase):
         self.bridge.send_action.assert_not_called()
         self.press(7)
         self.assertEqual(self.sent("todo_set_status", "a")["status"], "completed")
-        self.press(1)
+        self.press(1, True)
         self.press(7, True)
         self.assertEqual(self.sent("todo_set_status", "b")["status"], "completed")
 

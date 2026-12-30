@@ -26,5 +26,5 @@ if ! /usr/sbin/lsof -a -p "$pid" -d txt -Fn 2>/dev/null | grep -Fx "n$app/Conten
   echo "기존 앱이 포트 $port 사용 중입니다. 작업을 저장하고 기존 legal-terminal을 ⌘Q로 종료한 뒤 다시 실행하세요."
   exit 1
 fi
-echo "legal-terminal 2번 길게 전체 지우기 · 4번 받아쓰기 시작/종료 · 11번 작업 · 작업에서 6번 AI 실행, 7번 할 일 완료 · 12번 보드에서 세션 확인 · 이 창에서 Ctrl+C를 누르면 덱이 종료됩니다."
+echo "legal-terminal 2번 길게 전체 지우기 · 4번 받아쓰기 시작/종료 · 11번 작업 · 0·1번 짧게 열기, 길게 선택 · 6번 AI 실행, 7번 할 일 완료 · 12번 보드에서 세션 확인 · 이 창에서 Ctrl+C를 누르면 덱이 종료됩니다."
 exec "$deck" -B "$runner" "$@"
