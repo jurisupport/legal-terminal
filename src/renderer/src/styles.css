@@ -3688,6 +3688,7 @@ body {
   min-height: 0;
   min-width: 0;
   overflow-y: auto;
+  overscroll-behavior-y: none;
   overflow-x: hidden;
   padding: 10px;
   -webkit-user-select: text;
@@ -8330,6 +8331,7 @@ fieldset.todo-card { margin: 0; min-width: 0; max-width: 100%; box-sizing: borde
 .todo-bulk-date input[type=date] { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 2px 6px; font-size: 11px; max-width: 100%; }
 .todo-notice { color: var(--success, #4ade80); font-size: 12px; margin: 2px 0; }
 
+.todo-card:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .todo-card.selected { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 .todo-card .todo-top { justify-content: flex-start; gap: 6px; flex-wrap: wrap; }
 .todo-card .todo-top .todo-dday { margin-left: auto; }

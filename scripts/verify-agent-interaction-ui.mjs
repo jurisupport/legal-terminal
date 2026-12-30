@@ -270,7 +270,7 @@ async function checkInteraction({ root, temp, output, channels }) {
     await wait("!document.querySelector('.agent-auth-banner') && !document.querySelector('.agent-auth-input')")
     // D200 emits one large wheel event. Exercise Chromium's native scroll order,
     // including a short last step and the pinned question above the response.
-    send({ type: 'message:user', messageId: 'reading', text: '검토 항목을 순서대로 정리해 주세요.' })
+    send({ type: 'message:user', messageId: 'reading', text: '검토 항목을 순서대로 정리해 주세요.\n누락 없이\n항목별로\n확인해 주세요.' })
     send({ type: 'message:assistant_delta', messageId: 'reading-reply',
       text: Array.from({ length: 90 }, (_, i) => `검토 항목 ${i + 1}을 확인했습니다.`).join('\n\n') })
     send({ type: 'message:assistant_done', messageId: 'reading-reply' })
@@ -304,6 +304,31 @@ async function checkInteraction({ root, temp, output, channels }) {
     await page(1)
     await capture('reading-down')
     await wait("!document.querySelector('.page-boundary')")
+    // On macOS the deck estimates a page from the window, even when the
+    // expanded question covers several lines of the actual chat viewport.
+    await run(`
+      const p = document.querySelector('.agent-timeline')
+      const question = [...p.querySelectorAll('.agent-msg.user')].at(-1)
+      question.querySelector('.agent-user-question-toggle').click()
+      p.scrollTop = 0
+      p.scrollTop = question.getBoundingClientRect().top - p.getBoundingClientRect().top - 115
+    `)
+    await pause()
+    await capture('reading-before-question')
+    for (const direction of [1, -1]) {
+      const before = await geometry()
+      await w.webContents.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseWheel',
+        x: before.x, y: before.y, deltaX: 0, deltaY: direction * (before.height + 100) })
+      await wait(`document.querySelector('.page-boundary')?.dataset.direction === '${direction > 0 ? 'down' : 'up'}'`)
+      await capture(direction > 0 ? 'reading-expanded-down' : 'reading-expanded-up')
+      const after = await geometry()
+      const moved = direction * (after.top - before.top)
+      const visible = before.height - (direction > 0 ? after.header : before.header)
+      check(moved >= visible / 2 && moved <= visible - 24,
+        `one chat page must retain a line of context: ${JSON.stringify({ direction, moved, visible })}`)
+      check(Math.abs(after.line - (direction > 0 ? before.height - moved : before.header + moved)) < 2,
+        'the boundary must match the previous edge even on oversized input')
+    }
     const { x, y, top } = await geometry()
     await w.webContents.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY: -32 })
     await wait(`document.querySelector('.agent-timeline').scrollTop < ${top}`)

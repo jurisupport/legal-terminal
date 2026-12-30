@@ -6,6 +6,13 @@ function coveredTop(pane: Element): number {
   return header && pane.contains(header) ? header.getBoundingClientRect().bottom - rect.top : 0
 }
 
+function hasInnerScroller(target: EventTarget | null, pane: Element): boolean {
+  for (let el = target instanceof Element ? target : null; el && el !== pane; el = el.parentElement) {
+    if (el.scrollHeight > el.clientHeight && /^(auto|scroll)$/.test(getComputedStyle(el).overflowY)) return true
+  }
+  return false
+}
+
 // The D200 sends one vertical wheel event per page. Its estimate uses OS window
 // dimensions, so measure the actual movement, including short final pages.
 export function watchPageBoundary(viewport: HTMLElement | null): (() => void) | undefined {
@@ -29,7 +36,20 @@ export function watchPageBoundary(viewport: HTMLElement | null): (() => void) | 
     const down = input.deltaY > 0
     const start = pane.scrollTop
     if (down ? start + height >= pane.scrollHeight - 1 : start <= 0) return
+    const chat = pane.matches('.agent-timeline')
+    if (chat && hasInnerScroller(input.target, pane)) return
     const edge = down ? height : coveredTop(pane)
+    if (chat && input.cancelable) {
+      // The top of the overlap is hidden by the old question when paging up,
+      // but by the *new* question when paging down. Measure it before paint.
+      input.preventDefault()
+      if (down) pane.scrollTop = start + Math.min(distance, height)
+      const pinned = down ? coveredTop(pane) : edge
+      const visible = pinned < height ? height - pinned : height
+      const limit = Math.max(1, Math.floor(visible - Math.min(40, visible / 4)))
+      const step = Math.min(distance, limit)
+      pane.scrollTop = start + (down ? step : -step)
+    }
     const marker = document.createElement('div')
     marker.className = 'page-boundary'
     marker.dataset.direction = down ? 'down' : 'up'
