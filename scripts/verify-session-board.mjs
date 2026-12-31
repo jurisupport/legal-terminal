@@ -189,6 +189,17 @@ assert.equal(summary.doneCount, 1)
 assert.equal(filterSessionBoardItems(weekItems, { query: '최임대' }).length, 1)
 assert.equal(filterSessionBoardItems(weekItems, { quickFilter: 'review' }).length, 3)
 
+const searchable = [
+  { ...weekItems[0], provider: 'antigravity', title: '배포 Check'.normalize('NFD') },
+  { ...weekItems[0], provider: 'codex', title: '다른 제목', summary: '배포 Check' },
+  { ...weekItems[0], provider: undefined, title: '배포 Check' }
+]
+assert.deepEqual(filterSessionBoardItems(searchable, { provider: 'antigravity', titleOnly: true, query: ' 배포 CHECK ' }), [searchable[0]])
+assert.deepEqual(filterSessionBoardItems(searchable, { provider: 'codex', titleOnly: true, query: '배포' }), [])
+assert.deepEqual(filterSessionBoardItems(searchable, { provider: 'codex', query: '배포' }), [searchable[1]])
+assert.deepEqual(filterSessionBoardItems(searchable, { provider: 'other' }), [searchable[2]])
+assert.deepEqual(filterSessionBoardItems(searchable, { provider: '', query: '   ' }), searchable)
+
 const groups = groupSessionBoardByCase(weekItems)
 assert.equal(groups[0].caseLabel, '2026가단12345 · 손해배상 · 김철수 / 박영희')
 assert.equal(groups[0].runningCount, 1)

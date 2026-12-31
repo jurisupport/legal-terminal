@@ -1,0 +1,30 @@
+.wlog-search {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.wlog-search label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wlog-search input,
+.wlog-search select {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+
+.wlog-search input {
+  flex: 1 1 180px;
+  min-width: 0;
+}

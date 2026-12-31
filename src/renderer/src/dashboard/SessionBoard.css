@@ -178,6 +178,27 @@
   flex-shrink: 0;
 }
 
+.sb-search-group {
+  display: flex;
+  flex: 1 1 310px;
+  min-width: min(230px, 100%);
+}
+
+.sb-search-group select {
+  background: var(--bg-alt);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-right: 0;
+  border-radius: 6px 0 0 6px;
+  padding: 0 6px;
+  font-size: 12px;
+}
+
+.sb-search-group .sb-search {
+  min-width: 0;
+  border-radius: 0 6px 6px 0;
+}
+
 .sb-search {
   flex: 1 1 220px;
   min-width: 160px;

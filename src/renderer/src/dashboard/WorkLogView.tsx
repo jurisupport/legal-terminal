@@ -1,5 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import type { SessionTranscript, SshProfile, WorkLogDay, WorkLogFile, WorkLogItem, WorkLogStatus } from '../env'
+import { matchesSessionSearch, sessionProviderOptions } from '../../../shared/sessionBoard'
+import './WorkLogFilters.css'
 import { WorkTimeConnection } from './WorkTimeConnection'
 import { BoardMarkdown } from './BoardMarkdown'
 
@@ -42,6 +44,12 @@ function caseLabel(e: WorkLogItem): string {
   const base = [e.caseNumber, e.caseName].filter(Boolean).join(' · ')
   if (base) return [base, parties].filter(Boolean).join(' · ')
   return [e.folderName, parties].filter(Boolean).join(' · ') || '(사건 미지정)'
+}
+
+function matchesTitle(item: WorkLogItem, provider: string, query: string): boolean {
+  const matches = (title: string): boolean => matchesSessionSearch(item.provider, title, provider, query)
+  return matches(item.title || '') || !!(item.firstText && matches(item.firstText)) ||
+    !!item.board?.children.some(child => matches(child.title))
 }
 
 function usd(n?: number): string {
@@ -160,6 +168,8 @@ export default function WorkLogView({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all')
   const [caseFilter, setCaseFilter] = useState('')
+  const [providerFilter, setProviderFilter] = useState('')
+  const [titleQuery, setTitleQuery] = useState('')
   const [selected, setSelected] = useState<{ key: string; date: string } | null>(null)
 
   useEffect(() => {
@@ -250,11 +260,18 @@ export default function WorkLogView({
           (e) =>
             (statusFilter === 'all' || e.status === statusFilter) &&
             (sourceFilter === 'all' || (sourceFilter === 'board' ? !!e.board : !e.board)) &&
-            (!caseFilter || caseLabel(e) === caseFilter)
+            (!caseFilter || caseLabel(e) === caseFilter) &&
+            matchesTitle(e, providerFilter, titleQuery)
         )
       }))
       .filter((d) => !full || d.items.length > 0)
-  }, [daysData, period, statusFilter, sourceFilter, caseFilter, full])
+  }, [daysData, period, statusFilter, sourceFilter, caseFilter, providerFilter, titleQuery, full])
+  const selectedItem = selected
+    ? shown.find((d) => d.date === selected.date)?.items.find((e) => itemKey(e) === selected.key)
+    : undefined
+  useEffect(() => {
+    if (selected && !selectedItem) setSelected(null)
+  }, [selected, selectedItem])
   const summary = useMemo(() => {
     const items = shown.flatMap((d) => d.items)
     const count = (status: WorkLogStatus): number => items.filter((e) => e.status === status).length
@@ -315,9 +332,13 @@ export default function WorkLogView({
                 </div>
                 <div className="wlog-who">
                   <span className="wlog-dept">{e.board ? '업무 보드' : 'AI 대화'}</span>
+                  {full && e.provider && (
+                    <span className="wlog-muted">{sessionProviderOptions.find(p => p.value === e.provider)?.label ?? e.provider}</span>
+                  )}
                 </div>
                 <div className="wlog-what">
                   <div className="wlog-asked">
+                    {full && e.title && e.firstText && e.title !== e.firstText && <strong>{e.title} · </strong>}
                     <BoardMarkdown text={e.firstText || e.title || '(지시 없음)'} variant="inline" />
                     {!e.board && e.count > 1 && <span className="wlog-muted"> 외 지시 {e.count - 1}건</span>}
                   </div>
@@ -387,10 +408,6 @@ export default function WorkLogView({
   if (!full) return list
 
   const chip = (on: boolean): string => `wlog-chip${on ? ' on' : ''}`
-  const selectedItem = selected
-    ? (shown.find((d) => d.date === selected.date)?.items.find((e) => itemKey(e) === selected.key) ??
-      (daysData ?? []).find((d) => d.date === selected.date)?.items.find((e) => itemKey(e) === selected.key))
-    : undefined
   return (
     <div className="wlog-page">
       <div className="wlog-main">
@@ -447,6 +464,29 @@ export default function WorkLogView({
               ))}
             </select>
           </label>
+          <div className="wlog-search">
+            <label>
+              AI 제공자
+              <select value={providerFilter} onChange={(event) => setProviderFilter(event.target.value)}>
+                {sessionProviderOptions.map(({ value, label }) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+            </label>
+            <input
+              type="search"
+              aria-label="세션 제목 검색"
+              placeholder="세션 제목 검색 · 첫 지시 포함"
+              value={titleQuery}
+              onChange={(event) => setTitleQuery(event.target.value)}
+            />
+            {(providerFilter || titleQuery) && (
+              <button type="button" className="wlog-chip" onClick={() => {
+                setProviderFilter('')
+                setTitleQuery('')
+              }}>검색 초기화</button>
+            )}
+          </div>
         </div>
         <div className="wlog-summary" aria-label="요약">
           <div>

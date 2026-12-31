@@ -903,16 +903,39 @@ export function buildSessionBoardItems(
   })
 }
 
+export const sessionProviderOptions = [
+  { value: '', label: '모든 AI' },
+  { value: 'claude', label: 'Claude' },
+  { value: 'codex', label: 'Codex' },
+  { value: 'antigravity', label: 'Antigravity' },
+  { value: 'other', label: '기타·미확인' }
+]
+
+function searchKey(text: string): string {
+  return text.normalize('NFC').trim().toLowerCase()
+}
+
+export function matchesSessionSearch(provider: string | undefined, title: string, filter: string, query: string): boolean {
+  if (filter) {
+    const key = provider?.toLowerCase()
+    const known = key && sessionProviderOptions.some(o => o.value === key)
+    if (filter !== (known ? key : 'other')) return false
+  }
+  return !query || searchKey(title).includes(searchKey(query))
+}
+
 export function filterSessionBoardItems(
   items: SessionBoardItem[],
   opts: {
     query?: string
+    titleOnly?: boolean
+    provider?: string
     source?: SessionBoardSourceFilter
     caseKey?: string
     quickFilter?: SessionBoardQuickFilter
   }
 ): SessionBoardItem[] {
-  const q = (opts.query ?? '').trim().toLocaleLowerCase()
+  const q = searchKey(opts.query ?? '')
   return items.filter((item) => {
     if (opts.source === 'live' && !item.isLive) return false
     if (opts.source === 'local' && (item.profileId || item.originDevice === 'android')) return false
@@ -922,7 +945,8 @@ export function filterSessionBoardItems(
     if (opts.quickFilter === 'running' && item.lane !== 'running') return false
     if (opts.quickFilter === 'review' && item.lane !== 'review') return false
     if (opts.quickFilter === 'done' && item.lane !== 'done') return false
-    if (q) {
+    if (!matchesSessionSearch(item.provider, item.title, opts.provider ?? '', opts.titleOnly ? q : '')) return false
+    if (q && !opts.titleOnly) {
       const hay = [
         item.title,
         item.caseLabel,
@@ -937,8 +961,7 @@ export function filterSessionBoardItems(
       ]
         .filter(Boolean)
         .join(' ')
-        .toLocaleLowerCase()
-      if (!hay.includes(q)) return false
+      if (!searchKey(hay).includes(q)) return false
     }
     return true
   })

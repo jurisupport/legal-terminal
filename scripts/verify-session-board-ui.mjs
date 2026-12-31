@@ -306,6 +306,21 @@ window.uiCheck = async () => {
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(search, value)
     search.dispatchEvent(new Event('input', { bubbles: true }))
   }
+  const selectFilter = (label, value) => {
+    const field = document.querySelector('.sb-toolbar select[aria-label="' + label + '"]')
+    field.value = value
+    field.dispatchEvent(new Event('change', { bubbles: true }))
+  }
+  selectFilter('AI 제공자', 'antigravity')
+  await wait(() => document.querySelectorAll('.sb-card').length === 1 && deckBoard?.counts.review === 1, 'AI scope on board and deck')
+  selectFilter('검색 범위', 'title')
+  setSearch('일반 질문'.normalize('NFD'))
+  await wait(() => document.querySelector('.sb-card-title')?.textContent.includes('일반 질문'), 'normalized title')
+  setSearch('없는 제목')
+  await wait(() => !document.querySelector('.sb-card') && deckBoard?.counts.review === 0, 'no title match')
+  const reset = [...document.querySelectorAll('.sb-toolbar button')].find(b => b.textContent === '필터 초기화')
+  reset.click()
+  await wait(() => !search.value && document.querySelectorAll('.sb-card').length === 6, 'reset provider and title')
   setSearch('증거설명서 정리')
   await wait(() => deckBoard?.counts.review === 1 && document.querySelectorAll('.sb-lane-review .sb-card').length === 1, 'deck matches filtered lane')
   check(deckBoard.items[0].sessionId === 'sess-unfinished', 'same review after search')

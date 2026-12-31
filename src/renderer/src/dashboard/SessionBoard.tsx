@@ -7,6 +7,7 @@ import {
   mergeLiveSessionSnapshots,
   mergeSessionBoardOverrides,
   sanitizeLiveSnapshotsList,
+  sessionProviderOptions,
   setSessionBoardOverride,
   summarizeSessionBoard,
   type LiveSessionSnapshot,
@@ -103,7 +104,7 @@ interface PersistedBoardUi {
 let cachedWorkLogDays: WorkLogDay[] | null = null
 let cachedWindowDays = 0
 let cachedCaseDirectory: SessionBoardCaseRef[] | null = null
-let cachedBoardUi: (PersistedBoardUi & { query: string }) | null = null
+let cachedBoardUi: (PersistedBoardUi & { query: string; provider: string; titleOnly: boolean }) | null = null
 let cachedRemoteLiveSnapshots: LiveSessionSnapshot[] | null = null
 
 function sanitizeBoardUi(raw: unknown): PersistedBoardUi | null {
@@ -250,7 +251,8 @@ export function useWorkspaceBoard(
       live, cachedWorkLogDays ?? [], ui?.period ?? 'week', Date.now(), cachedCaseDirectory ?? [], loadOverrides()
     )
     const scoped = filterSessionBoardItems(items, {
-      query: cachedBoardUi?.query, source: ui?.sourceFilter, caseKey: ui?.caseFilter
+      query: cachedBoardUi?.query, provider: cachedBoardUi?.provider, titleOnly: cachedBoardUi?.titleOnly,
+      source: ui?.sourceFilter, caseKey: ui?.caseFilter
     })
     return buildDeckBoardSnapshot(
       scoped, summarizeSessionBoard(scoped), false, ui?.view ?? 'kanban', ui?.quickFilter ?? 'all',
@@ -965,6 +967,8 @@ export default function SessionBoard({
   const [quickFilter, setQuickFilter] = useState<SessionBoardQuickFilter>(() => initialBoardUi?.quickFilter ?? 'all')
   const [caseFilter, setCaseFilter] = useState(() => initialBoardUi?.caseFilter ?? '')
   const [query, setQuery] = useState(() => cachedBoardUi?.query ?? '')
+  const [provider, setProvider] = useState(() => cachedBoardUi?.provider ?? '')
+  const [titleOnly, setTitleOnly] = useState(() => cachedBoardUi?.titleOnly ?? false)
   const [workLogDays, setWorkLogDays] = useState<WorkLogDay[]>(() => cachedWorkLogDays ?? [])
   const [caseDirectory, setCaseDirectory] = useState<SessionBoardCaseRef[]>(() => cachedCaseDirectory ?? [])
   const [overrides, setOverrides] = useState<SessionBoardOverrides>(() => loadOverrides())
@@ -1028,7 +1032,7 @@ export default function SessionBoard({
   }, [initialView])
   useEffect(() => {
     const persisted: PersistedBoardUi = { view, period, sourceFilter, quickFilter, caseFilter, collapsedCases }
-    cachedBoardUi = { ...persisted, query }
+    cachedBoardUi = { ...persisted, query, provider, titleOnly }
     saveBoardUiLocal(persisted)
     const saveActivity = window.lt?.sessions?.saveActivityState
     if (!saveActivity) return
@@ -1036,7 +1040,7 @@ export default function SessionBoard({
       void saveActivity({ boardUi: persisted }).catch(() => {})
     }, 250)
     return () => window.clearTimeout(timer)
-  }, [view, period, sourceFilter, quickFilter, caseFilter, query, collapsedCases])
+  }, [view, period, sourceFilter, quickFilter, caseFilter, query, provider, titleOnly, collapsedCases])
   useLayoutEffect(() => {
     if (view !== 'kanban') return
     for (const lane of LANES) {
@@ -1182,8 +1186,8 @@ export default function SessionBoard({
   // Apply the same search, case and source filters to the workspace, counts and deck.
   // Quick filter only switches lanes. The deck has its own completed-items page.
   const scopedItems = useMemo(() => filterSessionBoardItems(allItems, {
-    query, source: sourceFilter, caseKey: caseFilter || undefined
-  }), [allItems, query, sourceFilter, caseFilter])
+    query, provider, titleOnly, source: sourceFilter, caseKey: caseFilter || undefined
+  }), [allItems, query, provider, titleOnly, sourceFilter, caseFilter])
   const summary = useMemo(() => summarizeSessionBoard(scopedItems), [scopedItems])
 
   const caseOptions = useMemo(() => {
@@ -1437,14 +1441,23 @@ export default function SessionBoard({
           </div>
 
           <div className="sb-toolbar">
-            <input
-              type="search"
-              className="sb-search"
-              aria-label="세션 검색"
-              placeholder="사건·당사자·세션 제목·요약·파일·서버 검색"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
+            <select className="sb-case-select" aria-label="AI 제공자" value={provider} onChange={(e) => setProvider(e.target.value)}>
+              {sessionProviderOptions.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+            </select>
+            <div className="sb-search-group">
+              <select aria-label="검색 범위" value={titleOnly ? 'title' : 'all'} onChange={(e) => setTitleOnly(e.target.value === 'title')}>
+                <option value="all">통합 검색</option>
+                <option value="title">제목만</option>
+              </select>
+              <input
+                type="search"
+                className="sb-search"
+                aria-label={titleOnly ? '세션 제목 검색' : '세션 검색'}
+                placeholder={titleOnly ? '세션 제목 검색' : '세션 제목·사건·당사자·요약·파일·서버'}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
             <div className="sb-source-chips" role="group" aria-label="세션 출처 필터">
               {(
                 [
@@ -1479,13 +1492,15 @@ export default function SessionBoard({
                 </option>
               ))}
             </select>
-            {(quickFilter !== 'all' || sourceFilter !== 'all' || caseFilter || query) && (
+            {(quickFilter !== 'all' || sourceFilter !== 'all' || caseFilter || provider || titleOnly || query) && (
               <button
                 type="button"
                 className="sb-btn sb-btn-ghost"
                 onClick={() => {
                   setQuickFilter('all')
                   setSourceFilter('all')
+                  setProvider('')
+                  setTitleOnly(false)
                   setCaseFilter('')
                   setQuery('')
                 }}
