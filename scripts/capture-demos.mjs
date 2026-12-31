@@ -44,14 +44,13 @@ let rec = null
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 async function prepareApp() {
-  // 부트스트랩을 임시 앱 폴더로 복사한다. 번들 스킬 경로(app.getAppPath()/resources)는 심볼릭 링크로 연결.
+  // 부트스트랩을 임시 앱 폴더로 복사한다.
   const appDir = path.join(work, 'app')
   await fs.rm(appDir, { recursive: true, force: true })
   await fs.mkdir(appDir, { recursive: true })
   for (const f of ['package.json', 'main.cjs']) {
     await fs.copyFile(path.join(repo, 'scripts', 'demo-bootstrap', f), path.join(appDir, f))
   }
-  await fs.symlink(path.join(repo, 'resources'), path.join(appDir, 'resources'))
   await fs.rm(path.join(work, 'profile'), { recursive: true, force: true })
   return appDir
 }

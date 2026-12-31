@@ -113,7 +113,6 @@ prompt      → Not logged in · Please run /login
 
 기본 사용을 위해 외부 `claude plugin` 설치나 marketplace bootstrap을 요구하지 않게 한다.
 
-- 현재 `resources/skills` 패턴을 우선 재사용한다.
 - Agent SDK가 지원하는 plugin path가 있으면 앱 번들 경로를 직접 전달한다.
 - 직접 경로가 지원되지 않을 때만 앱 전용 Claude 설정 디렉터리에 번들 플러그인을 최초 1회 등록한다.
 - 사용자 전역 Claude 설정을 불필요하게 수정하지 않는다.

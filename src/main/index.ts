@@ -36,7 +36,6 @@ import {
   safeDownloadsPath
 } from './downloadPaths'
 import { checkUpdate, compareVersions, fetchLatestRelease } from './update'
-import { promptBundledSkillInstall } from './skillInstall'
 import { imageInfo } from './imageSize'
 import {
   readKey as readSpeechKey,
@@ -579,13 +578,7 @@ function createWindow(setMain = true, opts?: { docOnly?: boolean; termOnly?: boo
     win.moveTop()
     win.focus()
     if (process.platform === 'darwin') app.focus({ steal: true })
-    if (setMain && !detached) {
-      scheduleUpdateCheck(win)
-      // 업데이트 대화상자와 겹치지 않게 잠시 뒤 번들 스킬 설치를 물어본다.
-      setTimeout(() => {
-        if (!win.isDestroyed()) void promptBundledSkillInstall(win)
-      }, 8000)
-    }
+    if (setMain && !detached) scheduleUpdateCheck(win)
   }
   win.on('ready-to-show', revealWindow)
   win.webContents.on('did-finish-load', () => {

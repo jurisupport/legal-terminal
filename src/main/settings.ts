@@ -110,8 +110,6 @@ export interface Settings {
   openaiApiKeyEnc?: string
   /** 사용자가 건너뛴 최신 릴리스 버전. 더 높은 버전이 나오면 다시 알린다. */
   ignoredUpdateVersion?: string
-  /** 설치 환경+스킬 이름 → 사용자가 "다시 묻지 않기"한 SKILL.md 해시. */
-  dismissedSkillHash?: Record<string, string>
 }
 
 function configPath(): string {

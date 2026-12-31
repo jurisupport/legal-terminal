@@ -30,7 +30,7 @@ export interface BoardDraft {
   todoScope?: BoardTodoScope
   title: string
   body: string
-  /** Skill names (e.g. 'court-doc-format', 'lbox-search', 'korean-law') explicitly highlighted for this task. */
+  /** Skill names (e.g. 'lbox-search', 'korean-law') explicitly highlighted for this task. */
   skills?: string[]
   /** Preferred model for this task ('opus' | 'sonnet' | 'haiku'). */
   model?: string

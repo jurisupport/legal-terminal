@@ -4,7 +4,6 @@ import { JS_TOKEN_UPDATED_EVENT } from '../dashboard/CasesDashboard'
 
 // 시작하기 탭의 "준비 상태": Claude Code·플러그인·연결 키·선택 도구를 한 번에 보여 주고,
 // 빠진 것은 설치기나 연결 명령을 복사해 이 컴퓨터의 터미널에 붙여넣게 안내한다.
-// 앱이 직접 설치하지 않는 점은 번들 스킬 안내(skillInstall.ts)와 같다.
 
 const STATE_ICON: Record<SetupItem['state'], string> = {
   ok: '✓',

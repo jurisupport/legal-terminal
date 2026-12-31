@@ -53,7 +53,6 @@
     "verify:agent-rate-limit-labels": "node --experimental-strip-types --no-warnings scripts/verify-agent-rate-limit-labels.mjs",
     "verify:terminal-status": "node --experimental-strip-types --no-warnings scripts/verify-terminal-status.mjs",
     "verify:renderer-recovery": "electron-vite build && node scripts/verify-renderer-recovery.mjs",
-    "verify:skill-install": "node --experimental-strip-types --no-warnings scripts/verify-skill-install.mjs",
     "verify:hearing-ime": "node --experimental-strip-types --no-warnings scripts/verify-hearing-ime.mjs",
     "verify:hearing-dictation": "node --experimental-strip-types --no-warnings scripts/verify-hearing-dictation.mjs",
     "verify:hearing-load-policy": "node --experimental-strip-types --no-warnings scripts/verify-hearing-load-policy.mjs",

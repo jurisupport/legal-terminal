@@ -1,7 +1,7 @@
 // Run only on a disposable GitHub Windows runner: NSIS writes uninstall/shortcut registration.
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -28,14 +28,8 @@ try {
   // The assisted NSIS installer does not launch the app silently without --force-run.
   powershell(`$installer = Start-Process -FilePath ${psQuote(path.join(root, 'dist/legal-terminal-Setup.exe'))} -ArgumentList ${psQuote(`/S /currentuser /D=${installDir}`)} -PassThru; if (-not $installer.WaitForExit(120000)) { Stop-Process -Id $installer.Id -Force; throw 'NSIS installation timed out' }; if ($installer.ExitCode -ne 0) { throw "NSIS installation failed: $($installer.ExitCode)" }`, 150000)
   await fs.access(executable)
-  const dismissedSkillHash = {}
-  const skills = path.join(installDir, 'resources/skills')
-  for (const name of await fs.readdir(skills)) {
-    if (name.startsWith('.')) continue
-    dismissedSkillHash[`local:${name}`] = createHash('sha256').update(await fs.readFile(path.join(skills, name, 'SKILL.md'))).digest('hex')
-  }
   const sentinel = randomUUID()
-  await fs.writeFile(path.join(profile, 'config.json'), JSON.stringify({ dismissedSkillHash, notifyDone: false, ignoredUpdateVersion: sentinel }))
+  await fs.writeFile(path.join(profile, 'config.json'), JSON.stringify({ notifyDone: false, ignoredUpdateVersion: sentinel }))
   // Block this binary's outbound traffic, including its native Node HTTPS update check.
   powershell(`New-NetFirewallRule -DisplayName ${psQuote(ruleName)} -Direction Outbound -Program ${psQuote(executable)} -Action Block -Profile Any | Out-Null`)
   firewallAdded = true
