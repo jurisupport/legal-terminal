@@ -1,4 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { matchesSearch } from '../search/sessionSearch'
+import { caseParties, useTodoCases } from './useTodoCases'
 import { filterTodos, summarizeTodos, type TodoFilter } from '../../../shared/todoSummary'
 import { buildCaseManagement, emptyCaseManagementUi } from '../../../shared/caseManagement'
 import { todoFolderDisplayName, todoFolderGroupKey } from '../../../shared/todoFolder'
@@ -27,6 +29,8 @@ export default function TodoSidebar({
   onSelectFilter,
   onSelectCase
 }: Props): JSX.Element {
+  const [search, setSearch] = useState('')
+  const casesById = useTodoCases(snapshot)
   const todos = snapshot.todos ?? []
   const counts = useMemo(() => summarizeTodos(todos), [todos])
   const focusCount = useMemo(() => {
@@ -34,10 +38,10 @@ export default function TodoSidebar({
     return model.focusTasks.length
   }, [todos, caseUi?.state?.ui])
 
-  const caseGroups = useMemo(() => {
+  const groups = useMemo(() => {
     const open = filterTodos(todos, 'open')
     const overdueIds = new Set(filterTodos(todos, 'overdue').map((t) => t.id))
-    const map = new Map<string, { id: string; label: string; count: number; overdue: number }>()
+    const map = new Map<string, { id: string; label: string; detail: string; count: number; overdue: number }>()
     for (const todo of open) {
       const linkedFolder = todoFolderLinks[todo.id]
       const id = todo.caseId
@@ -45,12 +49,14 @@ export default function TodoSidebar({
         : linkedFolder
           ? todoFolderGroupKey(linkedFolder.path)
           : '__unlinked__'
-      const label = todo.caseId
-        ? [todo.caseNumber, todo.caseName].filter(Boolean).join(' · ') || todo.client || '사건'
+      const linked = todo.caseId ? casesById.get(todo.caseId) : undefined
+      const label = linked
+        ? [linked.caseName, linked.caseNumber].filter(Boolean).join(' · ') || '사건명 미등록'
         : linkedFolder
           ? `📁 ${todoFolderDisplayName(linkedFolder)}`
           : '사건·폴더 미연결'
-      const cur = map.get(id) ?? { id, label, count: 0, overdue: 0 }
+      const detail = linked ? [caseParties(linked), linked.court].filter(Boolean).join(' · ') : ''
+      const cur = map.get(id) ?? { id, label, detail, count: 0, overdue: 0 }
       cur.count += 1
       if (overdueIds.has(todo.id)) cur.overdue += 1
       map.set(id, cur)
@@ -60,7 +66,8 @@ export default function TodoSidebar({
       if (b.id === '__unlinked__') return -1
       return b.overdue - a.overdue || b.count - a.count || a.label.localeCompare(b.label, 'ko')
     })
-  }, [todos, todoFolderLinks])
+  }, [todos, todoFolderLinks, casesById])
+  const caseGroups = groups.filter((group) => matchesSearch([group.label, group.detail], search))
 
   const smartItems: { filter: TodoFilter; label: string; count: number; tone?: 'danger' | 'warn' | 'accent' }[] = [
     { filter: 'open', label: '전체 열린 할일', count: counts.openCount },
@@ -75,7 +82,7 @@ export default function TodoSidebar({
 
   const sidebarRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
-    const reset = (): void => { savedSidebarScrollTop = 0 }
+    const reset = (): void => { savedSidebarScrollTop = 0; setSearch('') }
     window.addEventListener('lt-js-token-updated', reset)
     return () => window.removeEventListener('lt-js-token-updated', reset)
   }, [])
@@ -124,8 +131,16 @@ export default function TodoSidebar({
             </button>
           )}
         </div>
+        <input
+          type="search"
+          className="todo-sidebar-search"
+          aria-label="할일 사건·폴더 검색"
+          placeholder="사건명·당사자명·번호·폴더 검색"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
         {caseGroups.length === 0 ? (
-          <p className="muted small pad">열린 할일이 없습니다.</p>
+          <p className="muted small pad">{search.trim() ? '일치하는 사건·폴더가 없습니다.' : '열린 할일이 없습니다.'}</p>
         ) : (
           <div className="todo-sidebar-list">
             {caseGroups.map((group) => {
@@ -136,7 +151,7 @@ export default function TodoSidebar({
                   key={group.id}
                   type="button"
                   className={`todo-sidebar-item${active ? ' active' : ''}`}
-                  title={group.label}
+                  title={[group.label, group.detail].filter(Boolean).join(' · ')}
                   disabled={isUnlinked}
                   aria-pressed={active}
                   onClick={() => {
@@ -145,7 +160,10 @@ export default function TodoSidebar({
                 >
                   <span className="todo-sidebar-label">
                     {group.overdue > 0 && <i className="todo-sidebar-dot" aria-label={`기한 도과 ${group.overdue}건`} />}
-                    {group.label}
+                    <span className="todo-sidebar-case">
+                      <span>{group.label}</span>
+                      {group.detail && <small>{group.detail}</small>}
+                    </span>
                   </span>
                   <span className="todo-sidebar-badge">{group.count}</span>
                 </button>

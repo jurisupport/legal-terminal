@@ -1,3 +1,4 @@
+import TodoCasePicker from './TodoCasePicker'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { JsCase, JsTodo, TaskRecurrence, TodoCapabilities, TodoEvidence, TodoFolderInput, TodoFolderLink } from '../env'
 import { addDaysKst, formatRecurrenceEndHint, kstDateKey, setTodoDate } from '../../../shared/todoSummary'
@@ -632,17 +633,16 @@ export default function TodoDetails({
             </label>
           )}
           {caseEditable && (
-            <label>
+            <div className="todo-case-field">
               사건 연결
-              <select value={editCaseId} onChange={(e) => setEditCaseId(e.target.value)}>
-                <option value="">변경 안 함</option>
-                {cases.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {[c.caseNumber, c.caseName].filter(Boolean).join(' · ') || c.id}
-                  </option>
-                ))}
-              </select>
-            </label>
+              <TodoCasePicker
+                label="사건 연결"
+                cases={cases}
+                value={editCaseId}
+                onChange={(id) => setEditCaseId(id || todo.caseId || '')}
+                clearLabel={editCaseId !== todo.caseId ? '사건 변경 취소' : undefined}
+              />
+            </div>
           )}
           {onSetFolder && (
             <div className="todo-folder-edit-field">

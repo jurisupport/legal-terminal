@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MutableRefObject } from 'react'
-import type { JsCase, JsParty, JsTodo, SshProfile, TaskRecurrence, TodoCapabilities, TodoFolderInput, TodoFolderLink } from '../env'
+import type { JsCase, JsTodo, SshProfile, TaskRecurrence, TodoCapabilities, TodoFolderInput, TodoFolderLink } from '../env'
+import { matchesSearch } from '../search/sessionSearch'
+import TodoCasePicker from './TodoCasePicker'
+import { caseLabel, caseParties, todoToCase, useTodoCases } from './useTodoCases'
 import CaseContextMenu, { type CaseContextMenuState } from './CaseContextMenu'
 import {
   isTodoFolderGroupKey,
@@ -108,54 +111,9 @@ function fmtDate(value?: string | null): string {
   return `${kstDateKey(value)} ${d.toLocaleTimeString('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit' })}`
 }
 
-function namesFrom(value?: string | null): string[] {
-  return (value ?? '')
-    .split(/[,/]/)
-    .map((name) => name.trim())
-    .filter(Boolean)
-}
-
-function todoParties(todo: JsTodo): JsParty[] {
-  const parties: JsParty[] = []
-  for (const name of namesFrom(todo.client)) {
-    parties.push({ role: 'client', position: null, party: { name, type: 'person' } })
-  }
-  for (const name of namesFrom(todo.opponent)) {
-    parties.push({ role: 'opponent', position: null, party: { name, type: 'person' } })
-  }
-  if (parties.length === 0) {
-    for (const name of namesFrom(todo.partyNames)) {
-      parties.push({ role: 'client', position: null, party: { name, type: 'person' } })
-    }
-  }
-  return parties
-}
-
-function todoToCase(todo: JsTodo): JsCase | null {
-  const hasCase =
-    !!todo.caseId ||
-    !!todo.court ||
-    !!todo.caseNumber ||
-    !!todo.caseName ||
-    !!todo.client ||
-    !!todo.opponent ||
-    !!todo.partyNames
-  if (!hasCase) return null
-  return {
-    id: todo.caseId ?? '',
-    court: todo.court ?? null,
-    caseNumber: todo.caseNumber ?? null,
-    caseName: todo.caseName ?? null,
-    division: null,
-    caseType: null,
-    status: 'active',
-    parties: todoParties(todo),
-    hearings: []
-  }
-}
-
-function todoCaseTitle(todo: JsTodo): string {
-  return [todo.court, todo.caseNumber, todo.caseName, todo.partyNames ?? todo.client]
+function todoCaseTitle(todo: JsTodo, linked?: JsCase): string {
+  if (linked) return caseLabel(linked)
+  return [todo.court, todo.caseNumber, todo.caseName, todo.partyNames || [todo.client, todo.opponent].filter(Boolean).join(', ')]
     .filter(Boolean)
     .join(' · ')
 }
@@ -271,7 +229,7 @@ function TodosDashboardContent({
     }
   }, [viewStateRef, status, history, todayCompleted, search, sortMode, groupMode, assigneeFilter, collapsed, filterNonce])
   const [capabilities, setCapabilities] = useState<TodoCapabilities | null>(null)
-  const [availableCases, setAvailableCases] = useState<JsCase[]>([])
+  const casesById = useTodoCases(snapshot)
   const newTitleRef = useRef<HTMLInputElement>(null)
   const [newTitle, setNewTitle] = useState('')
   const [newCaseId, setNewCaseId] = useState(initialCaseId && !isTodoFolderGroupKey(initialCaseId) ? initialCaseId : '')
@@ -355,6 +313,7 @@ function TodosDashboardContent({
 
   const folderFilterPath = isTodoFolderGroupKey(caseFilter) ? todoFolderPathFromGroupKey(caseFilter) : null
   const activeCaseFilter = folderFilterPath ? '' : caseFilter
+  const activeCase = casesById.get(activeCaseFilter)
 
   const quickFolders = useMemo<TodoFolderLink[]>(() => {
     const byKey = new Map<string, TodoFolderLink>()
@@ -381,33 +340,13 @@ function TodosDashboardContent({
     }
   }, [activeCaseFilter, folderFilterPath])
 
-  useEffect(() => {
-    if (!tokenReady) {
-      setAvailableCases([])
-      return
-    }
-    let alive = true
-    void window.lt.js?.listCases?.().then((r) => {
-      if (alive && r?.ok && Array.isArray(r.cases)) setAvailableCases(r.cases)
-    }).catch(() => {})
-    return () => { alive = false }
-  }, [tokenReady])
-
-  const caseOptions = useMemo(() => {
-    const map = new Map<string, JsCase>()
-    for (const c of availableCases) if (c.id) map.set(c.id, c)
-    for (const todo of snapshot.todos ?? []) {
-      if (!todo.caseId || map.has(todo.caseId)) continue
-      const c = todoToCase(todo)
-      if (c && c.id) map.set(c.id, c)
-    }
-    return [...map.values()].sort((a, b) =>
-      ([a.caseNumber, a.caseName].filter(Boolean).join(' ') || a.id).localeCompare(
-        [b.caseNumber, b.caseName].filter(Boolean).join(' ') || b.id,
-        'ko'
-      )
-    )
-  }, [availableCases, snapshot.todos])
+  const caseOptions = useMemo(() =>
+    [...casesById.values()].sort((a, b) =>
+      (a.caseName || '').localeCompare(b.caseName || '', 'ko') ||
+      (a.caseNumber || '').localeCompare(b.caseNumber || '', 'ko')
+    ),
+    [casesById]
+  )
 
   const assignees = useMemo(() => {
     const names = new Set<string>()
@@ -434,11 +373,12 @@ function TodosDashboardContent({
     const source = isOpenView
       ? filterTodos(filterInput, filter).filter((todo) => status === 'open' || todo.status === status)
       : filterInput
-    const q = search.trim().toLocaleLowerCase()
+    const q = search.trim()
     return source
       .filter(
         (todo) => {
           const linkedFolder = todoFolderLinks[todo.id]
+          const linkedCase = todo.caseId ? casesById.get(todo.caseId) : undefined
           return (
             (!activeCaseFilter || todo.caseId === activeCaseFilter) &&
             (!folderFilterPath || sameTodoFolderPath(linkedFolder?.path, folderFilterPath)) &&
@@ -448,25 +388,22 @@ function TodosDashboardContent({
             (status !== 'completed' ||
               (['completed', 'done'].includes(todo.status) && (!todayCompleted || kstDateKey(todo.completedAt) === todayKey))) &&
             (status !== 'closed' || ['closed', 'archived'].includes(todo.status)) &&
-            (!q ||
-              [
-                todo.title,
-                todo.notes,
-                todo.waitingFor,
-                todo.assigneeName,
-                todo.caseNumber,
-                todo.caseName,
-                todo.client,
-                todo.opponent,
-                todo.partyNames,
-                linkedFolder?.name,
-                linkedFolder?.path,
-                ...(todo.progress ?? []).map((p) => p.text)
-              ]
-                .filter(Boolean)
-                .join(' ')
-                .toLocaleLowerCase()
-                .includes(q))
+            (!q || matchesSearch([
+              todo.title,
+              todo.notes ?? undefined,
+              todo.waitingFor ?? undefined,
+              todo.assigneeName ?? undefined,
+              todo.court ?? undefined,
+              todo.caseNumber ?? undefined,
+              todo.caseName ?? undefined,
+              todo.client ?? undefined,
+              todo.opponent ?? undefined,
+              todo.partyNames ?? undefined,
+              caseLabel(linkedCase),
+              linkedFolder?.name,
+              linkedFolder?.path,
+              ...(todo.progress ?? []).map((p) => p.text)
+            ], q))
           )
         }
       )
@@ -476,7 +413,7 @@ function TodosDashboardContent({
       })
       .slice()
       .sort((a, b) => compareTodosBy(a, b, sortMode))
-  }, [todos, rawTodos, exitingTodos, isOpenView, filter, status, search, activeCaseFilter, folderFilterPath, todoFolderLinks, assigneeFilter, todayCompleted, todayKey, sortMode])
+  }, [todos, casesById, exitingTodos, isOpenView, filter, status, search, activeCaseFilter, folderFilterPath, todoFolderLinks, assigneeFilter, todayCompleted, todayKey, sortMode])
 
   useEffect(() => {
     const visible = new Set(filteredTodos.map((t) => t.id))
@@ -529,7 +466,7 @@ function TodosDashboardContent({
         caseId: entry.caseId,
         folder: entry.folder,
         label: entry.caseId
-          ? todoCaseTitle(entry.items[0]) || '사건'
+          ? todoCaseTitle(entry.items[0], casesById.get(entry.caseId)) || '사건'
           : entry.folder
             ? `📁 ${todoFolderDisplayName(entry.folder)}${sshLabel ? ` (${sshLabel})` : ''}`
             : '사건·폴더 미연결',
@@ -537,7 +474,7 @@ function TodosDashboardContent({
         items: entry.items
       }
     })
-  }, [filteredTodos, groupMode, isOpenView, todoFolderLinks, sshProfiles])
+  }, [filteredTodos, casesById, groupMode, isOpenView, todoFolderLinks, sshProfiles])
 
   const openDefault = (todo: JsTodo): void => {
     const linkedFolder = todoFolderLinks[todo.id]
@@ -674,8 +611,8 @@ function TodosDashboardContent({
     const title = newTitle.trim()
     if (!title) return
     setErr('')
-    const chosenCaseId = newCaseId || activeCaseFilter || undefined
-    const chosenCase = chosenCaseId ? caseOptions.find((c) => c.id === chosenCaseId) : undefined
+    const chosenCaseId = newCaseId || undefined
+    const chosenCase = chosenCaseId ? casesById.get(chosenCaseId) : undefined
     const chosenFolder = newFolder
     void runMutation('create', async () => {
       const r = await window.lt.todo.create({
@@ -1157,7 +1094,8 @@ function TodosDashboardContent({
       <div className="dash-bar todo-bar">
         <input
           className="dash-search"
-          placeholder="할일·메모·진행기록·사건·폴더·의뢰인 검색"
+          aria-label="할일 검색"
+          placeholder="할일·사건명·당사자명·사건번호·메모·진행기록·폴더 검색"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           onKeyDown={(e) => {
@@ -1173,7 +1111,7 @@ function TodosDashboardContent({
         <p className="todo-filter-count">
           {folderFilterPath
             ? `선택한 폴더의 업무 (📁 ${todoFolderDisplayName(quickFolders.find((f) => sameTodoFolderPath(f.path, folderFilterPath)) ?? { path: folderFilterPath, name: todoFolderLeafName(folderFilterPath) })})`
-            : '선택한 사건의 업무'}{' '}
+            : `선택한 사건의 업무 · ${caseLabel(activeCase) || '사건명 미등록'}`}{' '}
           <button className="todo-small" onClick={() => { setCaseFilter(''); onCaseFilterChange?.('') }}>
             {folderFilterPath ? '모든 사건·폴더 보기' : '모든 사건 보기'}
           </button>
@@ -1195,17 +1133,10 @@ function TodosDashboardContent({
           추가
         </button>
         {caseOptions.length > 0 && (
-          <label>
+          <div className="todo-case-field">
             사건
-            <select aria-label="새 할일 사건" value={newCaseId} onChange={(e) => setNewCaseId(e.target.value)}>
-              <option value="">사건 미연결</option>
-              {caseOptions.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {[c.caseNumber, c.caseName].filter(Boolean).join(' · ') || c.id}
-                </option>
-              ))}
-            </select>
-          </label>
+            <TodoCasePicker label="새 할일 사건" cases={caseOptions} value={newCaseId} onChange={setNewCaseId} clearLabel="사건 미연결" />
+          </div>
         )}
         {(onPickTodoFolder || onSetTodoFolder) && (
           <div className="todo-folder-control">
@@ -1505,7 +1436,9 @@ function TodosDashboardContent({
                   const remoteProfile = linkedFolder ? parseTodoFolderRemote(linkedFolder.path) : null
                   const folderSshLabel = remoteProfile ? sshProfiles.find((p) => p.id === remoteProfile.profileId)?.label : undefined
                   const hasWorkspace = !!caseContext || !!linkedFolder
-                  const caseTitle = todoCaseTitle(todo)
+                  const linkedCase = todo.caseId ? casesById.get(todo.caseId) : undefined
+                  const caseTitle = todoCaseTitle(todo, linkedCase)
+                  const parties = caseParties(linkedCase) || todo.partyNames
                   const dday = ['pending', 'in_progress', 'open'].includes(todo.status) ? todoDDay(todo.dueDate) : { text: '', tone: 'none' as const }
                   const isFocused = focusIds.includes(todo.id)
                   const isSelected = selectedIds.has(todo.id)
@@ -1608,10 +1541,10 @@ function TodosDashboardContent({
                         {todo.priority && <span>중요도 {priorityKo(todo.priority)}</span>}
                         {todo.court && <span>{todo.court}</span>}
                         {todo.caseNumber && <span>{todo.caseNumber}</span>}
-                        {todo.caseName && <span>{todo.caseName}</span>}
+                        {(todo.caseName || linkedCase?.caseName) && <span>{todo.caseName || linkedCase?.caseName}</span>}
                         {todo.client && <span>의뢰인 {todo.client}</span>}
                         {todo.opponent && <span>상대 {todo.opponent}</span>}
-                        {!todo.client && !todo.opponent && todo.partyNames && <span>당사자 {todo.partyNames}</span>}
+                        {!todo.client && !todo.opponent && parties && <span>당사자 {parties}</span>}
                       </div>
                       {recent && <div className="todo-recent">진행 기록 · {recent.text}</div>}
                       {['completed', 'done'].includes(todo.status) && (

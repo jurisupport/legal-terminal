@@ -206,7 +206,11 @@ window.uiCheck = async () => {
   // Check 1: Create weekly Friday recurring task linked to case-1, complete it, verify nextTask (2회차, 2026-12-18, case-1) & notice!
   const createForm = document.querySelector('.todo-create')
   await input(createForm.querySelector('.todo-create-input'), '주간 사건 점검')
-  await input(createForm.querySelector('select[aria-label="새 할일 사건"]'), 'case-1')
+  const casePicker = createForm.querySelector('input[role="combobox"][aria-label="새 할일 사건"]')
+  casePicker.focus()
+  await input(casePicker, '2026가단100')
+  casePicker.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  await wait(() => casePicker.getAttribute('aria-expanded') === 'false')
   await input(createForm.querySelector('input[type=date]'), '2026-12-11')
   await input(createForm.querySelector('select[aria-label="반복 주기"]'), 'weekly')
   // Default day of 2026-12-11 is Friday (5)

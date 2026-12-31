@@ -8259,6 +8259,21 @@ fieldset.todo-card { margin: 0; min-width: 0; max-width: 100%; box-sizing: borde
 .todo-create-input { min-width: 180px; }
 .todo-create label, .todo-details label, .todo-dialog label { display: flex; align-items: center; gap: 6px; font-size: 12px; flex-wrap: wrap; }
 .todo-create input[type=date], .todo-create select, .todo-details input, .todo-details select, .todo-dialog input, .todo-dialog select, .todo-dialog textarea { background: var(--bg-input); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 6px; max-width: 100%; min-width: 0; color-scheme: inherit; }
+.todo-case-field { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; font-size: 12px; }
+.todo-create .todo-case-field { flex: 1 1 270px; }
+.todo-edit-row .todo-case-field { grid-column: 1 / -1; flex-direction: column; align-items: stretch; gap: 4px; color: var(--fg-muted); }
+.todo-case-picker { position: relative; flex: 1; min-width: 0; }
+.todo-case-picker > input, .todo-sidebar-search { width: 100%; min-width: 0; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-input); color: var(--fg); font: inherit; padding: 6px 8px; text-overflow: ellipsis; }
+.todo-case-picker > input[role="combobox"] { padding-right: 25px; }
+.todo-case-clear { position: absolute; top: 50%; right: 3px; transform: translateY(-50%); padding: 2px 5px; border: 0; background: transparent; color: var(--fg-muted); cursor: pointer; font-size: 16px; }
+.todo-case-clear:hover { color: var(--fg); }
+.todo-case-results { position: absolute; z-index: 20; inset: calc(100% + 4px) 0 auto; display: block; max-height: min(290px, 38vh); overflow-y: auto; overscroll-behavior: contain; padding: 4px; background: var(--bg-alt); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 6px 18px #0003; }
+.todo-case-results > span { display: block; padding: 7px 8px; border-radius: 4px; overflow-wrap: anywhere; line-height: 1.45; }
+.todo-case-results [role="option"] { cursor: pointer; }
+.todo-case-results strong { display: block; font-weight: 600; }
+.todo-case-results [role="option"] > span { color: var(--fg-muted); font-size: 11px; }
+.todo-case-results [role="option"].active { background: var(--accent-soft, #0e639c38); outline: 1px solid var(--accent); }
+.todo-case-results [role="option"]:hover { background: var(--bg-activity); }
 .todo-warning { color: var(--warn); font-size: 11px; margin: 4px 0; }
 .todo-details { display: flex; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%; }
 .todo-details .muted.small { overflow-wrap: anywhere; }
@@ -8305,6 +8320,10 @@ fieldset.todo-card { margin: 0; min-width: 0; max-width: 100%; box-sizing: borde
 .todo-sidebar-item.active { background: var(--accent-soft, rgba(14, 99, 156, 0.22)); border-color: var(--accent); color: var(--fg-strong, var(--fg)); font-weight: 600; }
 .todo-sidebar-item:disabled { opacity: 0.65; cursor: default; }
 .todo-sidebar-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: flex; align-items: center; gap: 5px; }
+.todo-sidebar-search { font-size: 12px; margin: 3px 0; }
+.todo-sidebar-case { display: grid; min-width: 0; gap: 2px; }
+.todo-sidebar-case > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.todo-sidebar-case small { color: var(--fg-muted); font-size: 11px; }
 .todo-sidebar-badge { flex: none; font-size: 11px; padding: 1px 6px; border-radius: 99px; background: var(--bg-alt); color: var(--fg-muted); border: 1px solid var(--border); }
 .todo-sidebar-item.tone-danger .todo-sidebar-badge { background: rgba(220, 38, 38, 0.16); color: var(--danger, #f87171); border-color: rgba(220, 38, 38, 0.45); font-weight: 650; }
 .todo-sidebar-item.tone-warn .todo-sidebar-badge { background: rgba(217, 119, 6, 0.16); color: var(--warn, #fbbf24); border-color: rgba(217, 119, 6, 0.45); font-weight: 650; }
