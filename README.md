@@ -25,7 +25,7 @@ legal-terminal은 사건 폴더, 전자소송기록 뷰어, 문서 에디터, AI
 | **일반 질문** | 사건을 선택하지 않고 질문하거나 글을 다듬을 때 | 앱 시작 시 열린 대화창 또는 사이드바 **일반 질문** |
 | **개별 사건** | 한 사건의 기록을 검토하고 서면을 작성할 때 | **사건 추가** 또는 사건 목록 |
 
-[빠른 설치](#빠른-설치) · [처음 쓰는 순서](#처음-쓰는-순서) · [문서 인용](#문서-인용) · [v0.1.426 주요 변경](#이번-업데이트)
+[빠른 설치](#빠른-설치) · [처음 쓰는 순서](#처음-쓰는-순서) · [문서 인용](#문서-인용) · [v0.1.427 주요 변경](#이번-업데이트)
 
 ## 미디어 작업
 
@@ -211,7 +211,15 @@ JuriSupport에 연결하면 등록된 사건·기일·당사자·할일을 가�
 
 ## 이번 업데이트
 
-[v0.1.426 다운로드](https://github.com/jurisupport/legal-terminal/releases/tag/v0.1.426) · [이전 버전과 변경 사항 비교](https://github.com/jurisupport/legal-terminal/compare/v0.1.425...v0.1.426)
+[v0.1.427 다운로드](https://github.com/jurisupport/legal-terminal/releases/tag/v0.1.427) · [이전 버전과 변경 사항 비교](https://github.com/jurisupport/legal-terminal/compare/v0.1.426...v0.1.427)
+
+### Antigravity 작업일지와 시간 산정
+
+- 로컬 Antigravity 앱과 CLI의 작업 기록을 함께 찾습니다. 전체본과 축약본이 함께 있으면 전체본을 우선하며, 두 위치에 같은 세션 ID가 있으면 연결을 보류합니다.
+- 일부 활동 시각이 앞선 기록보다 이르면 해당 구간만 제외하고 앞뒤의 정상적인 검토 구간은 보존합니다. 오류로 끝난 응답도 검토 시작점에서 제외합니다.
+- [시간 산정 방법과 확인 사항](docs/advisory-time.md)을 참고해 실제 업무 시간과 대조한 뒤 승인하세요.
+
+### v0.1.426 변경 사항
 
 ### 기존 작업 세션의 시간 산정
 
@@ -240,7 +248,7 @@ JuriSupport에 연결하면 등록된 사건·기일·당사자·할일을 가�
 
 작업을 저장한 뒤 기존 앱과 덱, Ulanzi Studio를 종료하세요. v0.1.423 정식판에서 전환하는 경우 버튼 변경을 적용하려면 앱과 덱을 모두 업데이트하세요. 덱을 쓰지 않는 분은 앱만 설치하면 됩니다.
 
-- **Windows x64**는 [리걸터미널](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.426/legal-terminal-Setup.exe)과 [울란지 덱](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.425/Ulanzi-Deck-Tasks-x64.exe)을 순서대로 설치한 뒤 리걸터미널과 **Ulanzi Deck Tasks**를 실행합니다.
+- **Windows x64**는 [리걸터미널](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.427/legal-terminal-Setup.exe)과 [울란지 덱](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.425/Ulanzi-Deck-Tasks-x64.exe)을 순서대로 설치한 뒤 리걸터미널과 **Ulanzi Deck Tasks**를 실행합니다.
 - **Mac**은 리걸터미널 v0.1.425 이상을 먼저 실행합니다. [울란지 덱 ZIP](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.425/Ulanzi-Deck-Tasks-macOS.zip)을 풀고 안에 있는 **Start-Ulanzi.command**를 실행하세요. Python 3.11~3.15와 첫 실행 시 인터넷 연결이 필요합니다.
 
 | 버튼 | 짧게 누르기 | 길게 누르기 |
@@ -336,12 +344,12 @@ legal-terminal의 Claude Agent는 Claude Code 기반으로 동작합니다. [`ju
 
 ## 개발
 
-이 README의 사용자 기능 설명은 **배포 v0.1.426 기준**입니다. 같은 소스로 실행하려면 해당 릴리스 태그를 사용합니다.
+이 README의 사용자 기능 설명은 **배포 v0.1.427 기준**입니다. 같은 소스로 실행하려면 해당 릴리스 태그를 사용합니다.
 
 ```bash
 git clone https://github.com/jurisupport/legal-terminal.git
 cd legal-terminal
-git switch --detach v0.1.426
+git switch --detach v0.1.427
 npm ci
 npm run dev
 ```
