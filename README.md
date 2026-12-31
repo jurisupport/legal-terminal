@@ -25,7 +25,7 @@ legal-terminal은 사건 폴더, 전자소송기록 뷰어, 문서 에디터, AI
 | **일반 질문** | 사건을 선택하지 않고 질문하거나 글을 다듬을 때 | 앱 시작 시 열린 대화창 또는 사이드바 **일반 질문** |
 | **개별 사건** | 한 사건의 기록을 검토하고 서면을 작성할 때 | **사건 추가** 또는 사건 목록 |
 
-[빠른 설치](#빠른-설치) · [처음 쓰는 순서](#처음-쓰는-순서) · [문서 인용](#문서-인용) · [v0.1.428 주요 변경](#이번-업데이트)
+[빠른 설치](#빠른-설치) · [처음 쓰는 순서](#처음-쓰는-순서) · [문서 인용](#문서-인용) · [v0.1.429 주요 변경](#이번-업데이트)
 
 ## 미디어 작업
 
@@ -211,7 +211,20 @@ JuriSupport에 연결하면 등록된 사건·기일·당사자·할일을 가�
 
 ## 이번 업데이트
 
-[v0.1.428 다운로드](https://github.com/jurisupport/legal-terminal/releases/tag/v0.1.428) · [이전 버전과 변경 사항 비교](https://github.com/jurisupport/legal-terminal/compare/v0.1.427...v0.1.428)
+[v0.1.429 다운로드](https://github.com/jurisupport/legal-terminal/releases/tag/v0.1.429) · [이전 버전과 변경 사항 비교](https://github.com/jurisupport/legal-terminal/compare/v0.1.428...v0.1.429)
+
+### 사건명과 당사자명으로 할 일 찾기
+
+- **할일** 화면에서 사건명, 사건번호, 의뢰인·상대방 등 당사자 이름으로 검색할 수 있습니다. `대여금 김민수`처럼 여러 단어를 함께 입력해도 됩니다.
+- 왼쪽 **사건·폴더별 할일**에서 사건을 검색하면 사건번호, 당사자, 법원이 함께 표시됩니다.
+- 할 일을 추가하거나 수정할 때, 또는 다른 사건으로 이관할 때 검색으로 사건을 고를 수 있습니다. 방향키로 이동하고 Enter로 선택하거나 Esc로 취소하세요.
+
+### 시작 화면과 울란지 연결
+
+- 시작할 때 법원 문서 서식 스킬 설치를 묻는 창을 없앴습니다. 기존에 설치한 스킬은 그대로 유지됩니다.
+- macOS용 울란지 실행 스크립트가 실행 중인 앱의 버전과 연결 상태를 확인합니다. Windows용 덱 패키징 도구도 소스에 포함했습니다. 별도 덱 설치 파일은 기존 버전을 사용하세요.
+
+### v0.1.428 변경 사항
 
 ### AI 제공자와 제목으로 세션 찾기
 
@@ -256,7 +269,7 @@ JuriSupport에 연결하면 등록된 사건·기일·당사자·할일을 가�
 
 작업을 저장한 뒤 기존 앱과 덱, Ulanzi Studio를 종료하세요. v0.1.423 정식판에서 전환하는 경우 버튼 변경을 적용하려면 앱과 덱을 모두 업데이트하세요. 덱을 쓰지 않는 분은 앱만 설치하면 됩니다.
 
-- **Windows x64**는 [리걸터미널](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.428/legal-terminal-Setup.exe)과 [울란지 덱](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.425/Ulanzi-Deck-Tasks-x64.exe)을 순서대로 설치한 뒤 리걸터미널과 **Ulanzi Deck Tasks**를 실행합니다.
+- **Windows x64**는 [리걸터미널](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.429/legal-terminal-Setup.exe)과 [울란지 덱](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.425/Ulanzi-Deck-Tasks-x64.exe)을 순서대로 설치한 뒤 리걸터미널과 **Ulanzi Deck Tasks**를 실행합니다.
 - **Mac**은 리걸터미널 v0.1.425 이상을 먼저 실행합니다. [울란지 덱 ZIP](https://github.com/jurisupport/legal-terminal/releases/download/v0.1.425/Ulanzi-Deck-Tasks-macOS.zip)을 풀고 안에 있는 **Start-Ulanzi.command**를 실행하세요. Python 3.11~3.15와 첫 실행 시 인터넷 연결이 필요합니다.
 
 | 버튼 | 짧게 누르기 | 길게 누르기 |
@@ -352,12 +365,12 @@ legal-terminal의 Claude Agent는 Claude Code 기반으로 동작합니다. [`ju
 
 ## 개발
 
-이 README의 사용자 기능 설명은 **배포 v0.1.428 기준**입니다. 같은 소스로 실행하려면 해당 릴리스 태그를 사용합니다.
+이 README의 사용자 기능 설명은 **배포 v0.1.429 기준**입니다. 같은 소스로 실행하려면 해당 릴리스 태그를 사용합니다.
 
 ```bash
 git clone https://github.com/jurisupport/legal-terminal.git
 cd legal-terminal
-git switch --detach v0.1.428
+git switch --detach v0.1.429
 npm ci
 npm run dev
 ```
